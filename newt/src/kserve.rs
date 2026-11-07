@@ -232,770 +232,910 @@ pub(crate) fn decode_image(expected: &TensorInfo, raw: &[u8]) -> Result<Tensor, 
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::response::Response;
+    use tower::ServiceExt;
 
-    mod kserve_v2 {
+    async fn send(state: crate::AppState, request: Request<Body>) -> Response {
+        crate::app(state).oneshot(request).await.unwrap()
+    }
 
-        use crate::test_support::{exchange, exchange_bytes, exchange_state, split, state};
-        use tokio::sync::mpsc;
+    async fn get(state: crate::AppState, path: &str) -> Response {
+        send(state, Request::get(path).body(Body::empty()).unwrap()).await
+    }
 
-        async fn get(path: &str) -> (u16, Option<serde_json::Value>) {
-            get_ready(path, false).await
-        }
+    async fn post(state: crate::AppState, path: &str, body: impl Into<Body>) -> Response {
+        send(state, Request::post(path).body(body.into()).unwrap()).await
+    }
 
-        async fn get_ready(path: &str, ready: bool) -> (u16, Option<serde_json::Value>) {
-            let (sender, _jobs) = mpsc::channel(1);
-            let raw = exchange_state("GET", path, &[], b"", state(sender, ready)).await;
-            split(&String::from_utf8_lossy(&raw))
+    async fn bytes(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    async fn json(response: Response) -> serde_json::Value {
+        serde_json::from_slice(&bytes(response).await).unwrap()
+    }
+
+    fn le_bytes(floats: &[f32]) -> Vec<u8> {
+        floats.iter().flat_map(|f| f.to_le_bytes()).collect()
+    }
+
+    fn from_le_bytes(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
+
+    /// Binary tensor framing: the JSON head, then the raw bytes; the header says where the JSON ends.
+    fn binary_request(path: &str, head: &serde_json::Value, raw: &[u8]) -> Request<Body> {
+        let head = head.to_string();
+        Request::post(path)
+            .header("Inference-Header-Content-Length", head.len())
+            .body(Body::from([head.as_bytes(), raw].concat()))
+            .unwrap()
+    }
+
+    mod model_ready {
+        use super::{get, json};
+        use crate::AppState;
+        use crate::model::{Load, Model, ModelInfo};
+        use axum::http::StatusCode;
+        use rstest::rstest;
+
+        #[rstest]
+        #[case::loaded(Load::Loaded(ModelInfo::resnet()), StatusCode::OK)]
+        #[case::loading(Load::Loading, StatusCode::SERVICE_UNAVAILABLE)]
+        #[case::failed(Load::Failed("bad onnx"), StatusCode::SERVICE_UNAVAILABLE)]
+        #[tokio::test]
+        async fn status_follows_the_model_load(#[case] load: Load, #[case] expected: StatusCode) {
+            let (model, _jobs) = Model::stub("resnet", load);
+            let state = AppState::with(vec![model]);
+
+            let response = get(state, "/v2/models/resnet/ready").await;
+
+            assert_eq!(response.status(), expected);
         }
 
         #[tokio::test]
-        async fn live_answers_200_even_before_the_model_loads() {
-            assert_eq!(get_ready("/v2/health/live", false).await.0, 200);
+        async fn unknown_model_is_404_with_an_error_body() {
+            let (model, _jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+
+            let response = get(state, "/v2/models/mobilenet/ready").await;
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(json(response).await["error"], "unknown model: mobilenet");
         }
+    }
+
+    mod model_metadata {
+        use super::{get, json};
+        use crate::AppState;
+        use crate::model::{Load, Model, ModelInfo};
+        use axum::http::StatusCode;
+        use rstest::rstest;
 
         #[tokio::test]
-        async fn ready_follows_the_model_flag() {
-            assert_eq!(
-                get_ready("/v2/health/ready", false).await.0,
-                503,
-                "ready before model load"
-            );
-            assert_eq!(
-                get_ready("/v2/health/ready", true).await.0,
-                200,
-                "not ready after model load"
-            );
-        }
-
-        #[tokio::test]
-        async fn server_metadata_has_name_version_and_extensions() {
-            let (status, body) = get("/v2").await;
-            assert_eq!(status, 200);
-            let body = body.expect("GET /v2 must return JSON");
-            assert!(
-                body["name"].as_str().is_some_and(|s| !s.is_empty()),
-                "{body}"
-            );
-            assert!(
-                body["version"].as_str().is_some_and(|s| !s.is_empty()),
-                "{body}"
-            );
-            assert!(
-                body["extensions"].is_array(),
-                "extensions must be an array: {body}"
-            );
-        }
-
-        #[tokio::test]
-        async fn model_metadata_describes_image_classifier() {
-            let (status, body) = get_ready("/v2/models/image_classifier", true).await;
-            assert_eq!(status, 200);
-            let body = body.expect("model metadata must be JSON");
-            assert_eq!(body["name"], "image_classifier", "{body}");
-            assert!(
-                body["versions"]
-                    .as_array()
-                    .is_some_and(|v| v.contains(&"1".into())),
-                "{body}"
-            );
-            assert!(body["platform"].is_string(), "{body}");
-            let tensor = |side: &str| {
-                body[side]
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            let (input, output) = (tensor("inputs"), tensor("outputs"));
-            assert_eq!(input["name"], "image");
-            assert_eq!(input["datatype"], "FP32");
-            assert_eq!(input["shape"], serde_json::json!([-1, 3, 224, 224]));
-            assert_eq!(output["name"], "logits");
-            assert_eq!(output["datatype"], "FP32");
-            assert_eq!(output["shape"], serde_json::json!([-1, 1000]));
-        }
-
-        #[tokio::test]
-        async fn model_metadata_reports_the_loaded_signature_not_constants() {
-            let mut info = crate::test_support::resnet_info();
+        async fn describes_the_signature_the_model_loaded_with() {
+            let mut info = ModelInfo::resnet();
             info.input.name = "pixels".to_string();
             info.output.shape = vec![-1, 10];
-            let (sender, _jobs) = mpsc::channel(1);
-            let app_state =
-                crate::test_support::single_model_state(sender, std::sync::OnceLock::from(info));
-            let raw =
-                exchange_state("GET", "/v2/models/image_classifier", &[], b"", app_state).await;
-            let (status, body) = split(&String::from_utf8_lossy(&raw));
-            assert_eq!(status, 200);
-            let body = body.unwrap();
-            assert_eq!(body["inputs"][0]["name"], "pixels", "{body}");
+            let (model, _jobs) = Model::stub("resnet", Load::Loaded(info));
+            let state = AppState::with(vec![model]);
+
+            let response = get(state, "/v2/models/resnet").await;
+
+            assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
-                body["outputs"][0]["shape"],
-                serde_json::json!([-1, 10]),
-                "{body}"
+                json(response).await,
+                serde_json::json!({
+                    "name": "resnet",
+                    "versions": ["1"],
+                    "platform": "onnxruntime_onnx",
+                    "inputs": [{"name": "pixels", "datatype": "FP32", "shape": [-1, 3, 224, 224]}],
+                    "outputs": [{"name": "logits", "datatype": "FP32", "shape": [-1, 10]}],
+                })
             );
         }
 
+        #[rstest]
+        #[case::loading(
+            Load::Loading,
+            "/v2/models/resnet",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model resnet is not ready"
+        )]
+        #[case::failed(
+            Load::Failed("bad onnx"),
+            "/v2/models/resnet",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model resnet failed to load: bad onnx"
+        )]
+        #[case::unknown(
+            Load::Loaded(ModelInfo::resnet()),
+            "/v2/models/mobilenet",
+            StatusCode::NOT_FOUND,
+            "unknown model: mobilenet"
+        )]
         #[tokio::test]
-        async fn model_metadata_before_load_is_503_with_an_error_body() {
-            let (status, body) = get_ready("/v2/models/image_classifier", false).await;
-            assert_eq!(status, 503);
-            let error = body.and_then(|b| b["error"].as_str().map(str::to_owned));
-            assert!(
-                error.is_some_and(|e| e.contains("not ready")),
-                "missing 'not ready' error body"
-            );
-        }
+        async fn errors_carry_a_status_and_a_reason(
+            #[case] load: Load,
+            #[case] path: &str,
+            #[case] expected_status: StatusCode,
+            #[case] expected_error: &str,
+        ) {
+            let (model, _jobs) = Model::stub("resnet", load);
+            let state = AppState::with(vec![model]);
 
-        #[tokio::test]
-        async fn model_ready_follows_the_flag_for_the_known_model() {
-            assert_eq!(
-                get_ready("/v2/models/image_classifier/ready", false)
-                    .await
-                    .0,
-                503
-            );
-            assert_eq!(
-                get_ready("/v2/models/image_classifier/ready", true).await.0,
-                200
-            );
-        }
+            let response = get(state, path).await;
 
-        #[tokio::test]
-        async fn unknown_model_gets_a_4xx_with_an_error_body() {
-            for path in ["/v2/models/typo_model", "/v2/models/typo_model/ready"] {
-                let (status, body) = get_ready(path, true).await;
-                assert!((400..500).contains(&status), "{path}: got {status}");
-                let error = body.and_then(|b| b["error"].as_str().map(str::to_owned));
-                assert!(
-                    error.is_some_and(|e| !e.is_empty()),
-                    "{path}: missing {{\"error\"}} body"
-                );
-            }
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(json(response).await["error"], expected_error);
         }
+    }
+
+    mod model_infer {
+        use super::{get, json, post};
+        use crate::AppState;
+        use crate::engine::Job;
+        use crate::model::{Load, Model, ModelInfo};
+        use axum::http::StatusCode;
+        use rstest::rstest;
+        use serde_json::json;
+        use tokio::sync::mpsc;
 
         const IMAGE: usize = 3 * 224 * 224;
-        const INFER: &str = "/v2/models/image_classifier/infer";
 
-        fn body(
-            id: Option<&str>,
-            name: &str,
-            datatype: &str,
-            shape: &str,
-            floats: usize,
-        ) -> String {
-            let data = vec!["0"; floats].join(",");
-            let id = id.map(|i| format!("\"id\":\"{i}\",")).unwrap_or_default();
-            format!(
-                "{{{id}\"inputs\":[{{\"name\":\"{name}\",\"shape\":{shape},\"datatype\":\"{datatype}\",\"data\":[{data}]}}]}}"
-            )
-        }
-
-        fn valid(id: Option<&str>) -> String {
-            body(id, "image", "FP32", "[1,3,224,224]", IMAGE)
-        }
-
-        fn answer_one(mut jobs: mpsc::Receiver<crate::engine::Job>) -> tokio::task::JoinHandle<()> {
-            tokio::spawn(async move {
-                let job = jobs.recv().await.expect("valid request was not queued");
-                assert_eq!(job.tensor.len(), IMAGE);
-                job.reply
-                    .send(Ok((0..1000).map(|i| i as f32).collect()))
-                    .unwrap();
+        fn valid_request() -> String {
+            json!({
+                "inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}],
             })
+            .to_string()
         }
 
         #[tokio::test]
-        async fn infer_returns_logits_and_echoes_the_id() {
-            let (sender, jobs) = mpsc::channel(1);
-            let worker = answer_one(jobs);
-            let (status, body) =
-                split(&exchange("POST", INFER, &valid(Some("req-42")), sender).await);
+        async fn answers_with_the_logits_and_echoes_the_id() {
+            let logits: Vec<f32> = (0..1000).map(|i| i as f32).collect();
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+            let reply = logits.clone();
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                assert_eq!(job.tensor, vec![0.0; IMAGE]);
+                job.reply.send(Ok(reply)).unwrap();
+            });
+            let request = json!({
+                "id": "req-42",
+                "inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}],
+            });
+
+            let response = post(state, "/v2/models/resnet/infer", request.to_string()).await;
+
             worker.await.unwrap();
-            assert_eq!(status, 200);
-            let body = body.expect("infer must return JSON");
-            assert_eq!(body["model_name"], "image_classifier", "{body}");
-            assert_eq!(body["model_version"], "1", "{body}");
-            assert_eq!(body["id"], "req-42", "{body}");
-            let output = &body["outputs"][0];
-            assert_eq!(output["name"], "logits");
-            assert_eq!(output["datatype"], "FP32");
-            assert_eq!(output["shape"], serde_json::json!([1, 1000]));
-            let data = output["data"].as_array().expect("data must be an array");
-            assert_eq!(data.len(), 1000);
-            assert_eq!(data[999], 999.0);
-        }
-
-        #[tokio::test]
-        async fn infer_without_id_omits_the_key() {
-            let (sender, jobs) = mpsc::channel(1);
-            let worker = answer_one(jobs);
-            let (status, body) = split(&exchange("POST", INFER, &valid(None), sender).await);
-            worker.await.unwrap();
-            assert_eq!(status, 200);
-            let body = body.unwrap();
-            assert!(
-                body.get("id").is_none(),
-                "id must be omitted, not null: {body}"
-            );
-        }
-
-        #[tokio::test]
-        async fn malformed_v2_requests_get_400_with_error_and_never_queue() {
-            let two_inputs = valid(None).replacen(
-                "\"inputs\":[",
-                "\"inputs\":[{\"name\":\"extra\",\"shape\":[1],\"datatype\":\"FP32\",\"data\":[0]},",
-                1,
-            );
-            let cases = [
-                (
-                    "wrong input name",
-                    body(None, "picture", "FP32", "[1,3,224,224]", IMAGE),
-                ),
-                (
-                    "wrong datatype",
-                    body(None, "image", "FP16", "[1,3,224,224]", IMAGE),
-                ),
-                (
-                    "batch of two",
-                    body(None, "image", "FP32", "[2,3,224,224]", 2 * IMAGE),
-                ),
-                (
-                    "wrong shape",
-                    body(None, "image", "FP32", "[1,224,224,3]", IMAGE),
-                ),
-                (
-                    "data shorter than shape",
-                    body(None, "image", "FP32", "[1,3,224,224]", IMAGE - 1),
-                ),
-                ("two inputs", two_inputs),
-                ("no inputs", "{\"inputs\":[]}".to_string()),
-            ];
-            for (case, request) in cases {
-                let (sender, mut jobs) = mpsc::channel(1);
-                let (status, body) = split(&exchange("POST", INFER, &request, sender).await);
-                assert_eq!(status, 400, "{case}");
-                let error = body.and_then(|b| b["error"].as_str().map(str::to_owned));
-                assert!(
-                    error.is_some_and(|e| !e.is_empty()),
-                    "{case}: missing {{\"error\"}} body"
-                );
-                assert!(
-                    jobs.recv().await.is_none(),
-                    "{case}: invalid request was queued"
-                );
-            }
-        }
-
-        #[tokio::test]
-        async fn infer_on_unknown_model_is_404_with_error() {
-            let (sender, mut jobs) = mpsc::channel(1);
-            let (status, body) =
-                split(&exchange("POST", "/v2/models/typo_model/infer", &valid(None), sender).await);
-            assert_eq!(status, 404);
-            assert!(body.is_some_and(|b| b["error"].is_string()));
-            assert!(
-                jobs.recv().await.is_none(),
-                "unknown model request was queued"
-            );
-        }
-
-        #[tokio::test]
-        async fn admission_failures_keep_their_status_with_an_error_body() {
-            // 429: queue of one, already full.
-            let (sender, _jobs) = mpsc::channel(1);
-            let (reply, _rx) = tokio::sync::oneshot::channel();
-            let now = std::time::Instant::now();
-            sender
-                .try_send(crate::engine::Job {
-                    reply,
-                    tensor: vec![],
-                    deadline: now + std::time::Duration::from_secs(30),
-                    admission_timestamp: now,
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json(response).await,
+                json!({
+                    "model_name": "resnet",
+                    "model_version": "1",
+                    "id": "req-42",
+                    "outputs": [{"name": "logits", "shape": [1, 1000], "datatype": "FP32", "data": logits}],
                 })
-                .unwrap();
-            let (status, body) = split(&exchange("POST", INFER, &valid(None), sender).await);
-            assert_eq!(status, 429);
-            assert!(
-                body.is_some_and(|b| b["error"].is_string()),
-                "429 needs an error body"
-            );
-
-            // 503: queue closed.
-            let (sender, jobs) = mpsc::channel(1);
-            drop(jobs);
-            let (status, body) = split(&exchange("POST", INFER, &valid(None), sender).await);
-            assert_eq!(status, 503);
-            assert!(
-                body.is_some_and(|b| b["error"].is_string()),
-                "503 needs an error body"
             );
         }
 
-        // Ported from the retired /infer tests (http_handler.rs, http_router.rs).
+        #[tokio::test]
+        async fn omits_the_id_when_the_request_has_none() {
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+            tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                job.reply.send(Ok(vec![0.0; 1000])).unwrap();
+            });
 
-        fn job_with(value: f32) -> String {
-            let data = std::iter::once(value.to_string())
-                .chain(std::iter::repeat_n("0".to_string(), IMAGE - 1))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!(
-                "{{\"inputs\":[{{\"name\":\"image\",\"shape\":[1,3,224,224],\"datatype\":\"FP32\",\"data\":[{data}]}}]}}"
-            )
-        }
+            let response = post(state, "/v2/models/resnet/infer", valid_request()).await;
 
-        fn error_of(body: Option<serde_json::Value>) -> String {
-            body.and_then(|b| b["error"].as_str().map(str::to_owned))
-                .unwrap_or_default()
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json(response).await.get("id"), None);
         }
 
         #[tokio::test]
         async fn concurrent_requests_each_get_their_own_reply() {
-            let (sender, mut jobs) = mpsc::channel::<crate::engine::Job>(2);
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
             let worker = tokio::spawn(async move {
                 let first = jobs.recv().await.unwrap();
                 let second = jobs.recv().await.unwrap();
                 // Answer in reverse order: routing must follow the job, not arrival.
                 for job in [second, first] {
-                    let tag = job.tensor[0] + 100.0;
+                    let tag = job.tensor[0];
                     job.reply.send(Ok(vec![tag; 1000])).unwrap();
                 }
             });
-            let (one, two) = (job_with(1.0), job_with(2.0));
-            let (a, b) = tokio::join!(
-                exchange("POST", INFER, &one, sender.clone()),
-                exchange("POST", INFER, &two, sender),
-            );
-            worker.await.unwrap();
-            let first_score = |r: &str| {
-                split(r).1.unwrap()["outputs"][0]["data"][0]
-                    .as_f64()
-                    .unwrap()
+            let tagged = |tag: f32| {
+                let mut data = vec![0.0; IMAGE];
+                data[0] = tag;
+                json!({"inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": data}]})
+                    .to_string()
             };
-            assert_eq!(first_score(&a), 101.0);
-            assert_eq!(first_score(&b), 102.0);
+
+            let (one, two) = tokio::join!(
+                post(state.clone(), "/v2/models/resnet/infer", tagged(1.0)),
+                post(state, "/v2/models/resnet/infer", tagged(2.0)),
+            );
+
+            worker.await.unwrap();
+            assert_eq!(json(one).await["outputs"][0]["data"][0], 1.0);
+            assert_eq!(json(two).await["outputs"][0]["data"][0], 2.0);
+        }
+
+        #[rstest]
+        #[case::unknown_model(
+            Load::Loaded(ModelInfo::resnet()),
+            "/v2/models/mobilenet/infer",
+            StatusCode::NOT_FOUND,
+            "unknown model: mobilenet"
+        )]
+        #[case::model_loading(
+            Load::Loading,
+            "/v2/models/resnet/infer",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model resnet is not ready"
+        )]
+        #[case::model_failed(
+            Load::Failed("bad onnx"),
+            "/v2/models/resnet/infer",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model resnet failed to load: bad onnx"
+        )]
+        #[tokio::test]
+        async fn a_model_that_cannot_serve_is_refused_before_queueing(
+            #[case] load: Load,
+            #[case] path: &str,
+            #[case] expected_status: StatusCode,
+            #[case] expected_error: &str,
+        ) {
+            let (model, mut jobs) = Model::stub("resnet", load);
+            let state = AppState::with(vec![model]);
+
+            let response = post(state, path, valid_request()).await;
+
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(json(response).await["error"], expected_error);
+            assert!(jobs.try_recv().is_err(), "the request was queued");
+        }
+
+        #[rstest]
+        #[case::wrong_input_name(
+            json!({"inputs": [{"name": "picture", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}]}).to_string(),
+            "wrong name. expected image"
+        )]
+        #[case::wrong_datatype(
+            json!({"inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP16", "data": vec![0.0; IMAGE]}]}).to_string(),
+            "expected datatype FP32, got FP16"
+        )]
+        #[case::wrong_shape(
+            json!({"inputs": [{"name": "image", "shape": [1, 224, 224, 3], "datatype": "FP32", "data": vec![0.0; IMAGE]}]}).to_string(),
+            "wrong shape"
+        )]
+        #[case::batch_of_two(
+            json!({"inputs": [{"name": "image", "shape": [2, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; 2 * IMAGE]}]}).to_string(),
+            "wrong shape"
+        )]
+        #[case::data_shorter_than_shape(
+            json!({"inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE - 1]}]}).to_string(),
+            "data length does not match shape"
+        )]
+        #[case::two_inputs(
+            json!({"inputs": [
+                {"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]},
+                {"name": "extra", "shape": [1], "datatype": "FP32", "data": [0.0]},
+            ]}).to_string(),
+            "expected exactly one input"
+        )]
+        #[case::no_inputs(json!({"inputs": []}).to_string(), "expected exactly one input")]
+        #[case::truncated_json("{".to_string(), "invalid JSON")]
+        #[case::inputs_not_a_list(json!({"inputs": "wrong type"}).to_string(), "invalid JSON")]
+        #[tokio::test]
+        async fn a_malformed_request_is_400_and_never_queued(
+            #[case] request: String,
+            #[case] error_contains: &str,
+        ) {
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+
+            let response = post(state, "/v2/models/resnet/infer", request).await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = json(response).await["error"].to_string();
+            assert!(error.contains(error_contains), "{error}");
+            assert!(jobs.try_recv().is_err(), "the request was queued");
+        }
+
+        enum Worker {
+            IsGone,
+            IsBusy,
+            Fails(&'static str),
+            DropsTheReply,
+            Stalls,
+        }
+
+        impl Worker {
+            fn start(
+                self,
+                model: &Model,
+                mut jobs: mpsc::Receiver<Job>,
+            ) -> tokio::task::JoinHandle<()> {
+                match self {
+                    Worker::IsGone => {
+                        drop(jobs);
+                        tokio::spawn(async {})
+                    }
+                    Worker::IsBusy => {
+                        while model.job_tx.try_send(parked_job()).is_ok() {}
+                        tokio::spawn(async move {
+                            let _jobs = jobs;
+                            std::future::pending::<()>().await;
+                        })
+                    }
+                    Worker::Fails(reason) => tokio::spawn(async move {
+                        let job = jobs.recv().await.unwrap();
+                        job.reply.send(Err(reason.to_string())).unwrap();
+                    }),
+                    Worker::DropsTheReply => tokio::spawn(async move {
+                        drop(jobs.recv().await.unwrap());
+                    }),
+                    Worker::Stalls => tokio::spawn(async move {
+                        let _job = jobs.recv().await.unwrap();
+                        std::future::pending::<()>().await;
+                    }),
+                }
+            }
+        }
+
+        fn parked_job() -> Job {
+            let (reply, _) = tokio::sync::oneshot::channel();
+            let now = std::time::Instant::now();
+            Job {
+                reply,
+                tensor: vec![],
+                deadline: now + std::time::Duration::from_secs(30),
+                admission_timestamp: now,
+            }
+        }
+
+        #[rstest]
+        #[case::worker_is_gone(
+            Worker::IsGone,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "worker unavailable"
+        )]
+        #[case::queue_is_full(Worker::IsBusy, StatusCode::TOO_MANY_REQUESTS, "queue is full")]
+        #[case::inference_fails(
+            Worker::Fails("inference failed"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "inference failed"
+        )]
+        #[case::reply_dropped(
+            Worker::DropsTheReply,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "worker unavailable"
+        )]
+        #[case::worker_stalls(Worker::Stalls, StatusCode::GATEWAY_TIMEOUT, "request timed out")]
+        // Paused: the stalled case would otherwise wait out the real 500 ms deadline.
+        #[tokio::test(start_paused = true)]
+        async fn a_worker_failure_maps_to_a_status(
+            #[case] worker: Worker,
+            #[case] expected_status: StatusCode,
+            #[case] expected_error: &str,
+        ) {
+            let (model, jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let _worker = worker.start(&model, jobs);
+            let state = AppState::with(vec![model]);
+
+            let response = post(state, "/v2/models/resnet/infer", valid_request()).await;
+
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(json(response).await["error"], expected_error);
         }
 
         #[tokio::test]
-        async fn worker_error_is_500_with_its_message() {
-            let (sender, mut jobs) = mpsc::channel::<crate::engine::Job>(1);
+        async fn get_is_405() {
+            let (model, _jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+
+            let response = get(state, "/v2/models/resnet/infer").await;
+
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
+    }
+
+    mod binary_input {
+        use super::{binary_request, json, le_bytes, send};
+        use crate::AppState;
+        use crate::model::{Load, Model, ModelInfo};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use rstest::rstest;
+        use serde_json::{Value, json};
+
+        const IMAGE: usize = 3 * 224 * 224;
+
+        fn head(binary_data_size: usize) -> Value {
+            json!({
+                "id": "bin-1",
+                "inputs": [{
+                    "name": "image",
+                    "shape": [1, 3, 224, 224],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": binary_data_size},
+                }],
+            })
+        }
+
+        #[tokio::test]
+        async fn is_decoded_little_endian_in_order() {
+            // Distinct first and last values catch offset and byte-order mistakes.
+            let mut image = vec![0.0f32; IMAGE];
+            image[0] = 1.5;
+            image[IMAGE - 1] = -7.25;
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+            let expected = image.clone();
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                job.reply.send(Err("inference failed".to_string())).unwrap();
+                assert_eq!(job.tensor, expected);
+                job.reply.send(Ok(vec![0.0; 1000])).unwrap();
             });
-            let (status, body) = split(&exchange("POST", INFER, &valid(None), sender).await);
-            worker.await.unwrap();
-            assert_eq!(status, 500);
-            assert_eq!(error_of(body), "inference failed");
-        }
-
-        #[tokio::test]
-        async fn dropped_reply_sender_is_503() {
-            let (sender, mut jobs) = mpsc::channel::<crate::engine::Job>(1);
-            let worker = tokio::spawn(async move {
-                drop(jobs.recv().await.unwrap());
-            });
-            let (status, body) = split(&exchange("POST", INFER, &valid(None), sender).await);
-            worker.await.unwrap();
-            assert_eq!(status, 503);
-            assert!(!error_of(body).is_empty());
-        }
-
-        #[tokio::test]
-        async fn stalled_worker_is_504_and_the_reply_receiver_is_dropped() {
-            let (sender, mut jobs) = mpsc::channel::<crate::engine::Job>(1);
-            // Hold the job without answering, as a stalled worker would.
-            let worker = tokio::spawn(async move { jobs.recv().await.unwrap() });
-            let (status, body) = split(&exchange("POST", INFER, &valid(None), sender).await);
-            let job = worker.await.unwrap();
-            assert_eq!(status, 504);
-            assert!(!error_of(body).is_empty());
-            assert!(
-                std::time::Instant::now() >= job.deadline,
-                "timed out before the deadline"
+            let request = binary_request(
+                "/v2/models/resnet/infer",
+                &head(4 * IMAGE),
+                &le_bytes(&image),
             );
-            assert!(job.reply.is_closed(), "timed-out receiver must be dropped");
+
+            let response = send(state, request).await;
+
+            worker.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json(response).await["id"], "bin-1");
         }
 
+        #[rstest]
+        #[case::header_past_the_body(
+            head(4 * IMAGE),
+            vec![0; 4 * IMAGE],
+            Some("100000000"),
+            "header length exceeds body"
+        )]
+        #[case::header_not_a_number(
+            head(4 * IMAGE),
+            vec![0; 4 * IMAGE],
+            Some("abc"),
+            "invalid Inference-Header-Content-Length"
+        )]
+        #[case::fewer_bytes_than_announced(
+            head(4 * IMAGE),
+            vec![0; 4 * IMAGE - 4],
+            None,
+            "expected 602112 bytes, got 602108"
+        )]
+        #[case::announced_size_is_not_one_image(
+            head(4 * IMAGE - 4),
+            vec![0; 4 * IMAGE - 4],
+            None,
+            "binary_data_size must match the shape"
+        )]
+        #[case::data_and_binary_together(
+            json!({"inputs": [{
+                "name": "image",
+                "shape": [1, 3, 224, 224],
+                "datatype": "FP32",
+                "parameters": {"binary_data_size": 4 * IMAGE},
+                "data": vec![0.0; IMAGE],
+            }]}),
+            vec![0; 4 * IMAGE],
+            None,
+            "unknown field `data`"
+        )]
+        #[case::json_data_plus_unannounced_bytes(
+            json!({"inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}]}),
+            vec![0; 4],
+            None,
+            "invalid JSON"
+        )]
         #[tokio::test]
-        async fn unparseable_bodies_and_wrong_methods_never_queue() {
-            for (method, body, expected) in [
-                ("POST", "{", 400),
-                ("POST", "{\"inputs\":\"wrong type\"}", 400),
-                ("GET", "", 405),
-            ] {
-                let (sender, mut jobs) = mpsc::channel(1);
-                let (status, json) = split(&exchange(method, INFER, body, sender).await);
-                assert_eq!(status, expected, "{method} {body}");
-                if method == "POST" {
-                    assert!(
-                        !error_of(json).is_empty(),
-                        "{body}: parse errors need an error body"
-                    );
-                }
-                assert!(jobs.recv().await.is_none(), "{method} {body}: was queued");
-            }
+        async fn an_inconsistent_request_is_400_and_never_queued(
+            #[case] head: Value,
+            #[case] raw: Vec<u8>,
+            #[case] header: Option<&str>,
+            #[case] error_contains: &str,
+        ) {
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+            let head = head.to_string();
+            let request = Request::post("/v2/models/resnet/infer")
+                .header(
+                    "Inference-Header-Content-Length",
+                    header.map_or(head.len().to_string(), str::to_string),
+                )
+                .body(Body::from([head.as_bytes(), &raw].concat()))
+                .unwrap();
+
+            let response = send(state, request).await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = json(response).await["error"].to_string();
+            assert!(error.contains(error_contains), "{error}");
+            assert!(jobs.try_recv().is_err(), "the request was queued");
         }
+    }
 
-        // Binary tensor extension, request side.
+    mod binary_output {
+        use super::{bytes, from_le_bytes, json, post};
+        use crate::AppState;
+        use crate::model::{Load, Model, ModelInfo};
+        use axum::http::StatusCode;
+        use rstest::rstest;
+        use serde_json::{Value, json};
 
-        const HEADER: &str = "Inference-Header-Content-Length";
+        const IMAGE: usize = 3 * 224 * 224;
 
-        // JSON header announcing `size` binary bytes, followed by `raw`.
-        fn binary_body(size: usize, raw: &[u8], with_data: bool) -> (String, Vec<u8>) {
-            let data = if with_data {
-                format!(",\"data\":[{}]", vec!["0"; IMAGE].join(","))
-            } else {
-                String::new()
-            };
-            let json = format!(
-                "{{\"id\":\"bin-1\",\"inputs\":[{{\"name\":\"image\",\"shape\":[1,3,224,224],\"datatype\":\"FP32\",\"parameters\":{{\"binary_data_size\":{size}}}{data}}}]}}"
-            );
-            let mut body = json.clone().into_bytes();
-            body.extend_from_slice(raw);
-            (json.len().to_string(), body)
-        }
-
-        fn image_bytes() -> Vec<u8> {
-            // Distinct first and last values catch offset and byte-order mistakes.
-            let mut floats = vec![0.0f32; IMAGE];
-            floats[0] = 1.5;
-            floats[IMAGE - 1] = -7.25;
-            floats.iter().flat_map(|f| f.to_le_bytes()).collect()
-        }
-
-        #[tokio::test]
-        async fn binary_input_is_decoded_little_endian_in_order() {
-            let (sender, mut jobs) = mpsc::channel::<crate::engine::Job>(1);
-            let worker = tokio::spawn(async move {
-                let job = jobs.recv().await.expect("binary request was not queued");
-                assert_eq!(job.tensor.len(), IMAGE);
-                assert_eq!(
-                    job.tensor[0], 1.5,
-                    "first float wrong: offset or byte order"
-                );
-                assert_eq!(job.tensor[IMAGE - 1], -7.25, "last float wrong");
-                job.reply.send(Ok(vec![0.5; 1000])).unwrap();
+        fn valid_request_with(field: &str, value: Value) -> String {
+            let mut request = json!({
+                "inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}],
             });
-            let raw = image_bytes();
-            let (length, body) = binary_body(raw.len(), &raw, false);
-            // tritonclient sends no Content-Type on binary requests.
-            let response = exchange_bytes("POST", INFER, &[(HEADER, &length)], &body, sender).await;
-            worker.await.unwrap();
-            let (status, json) = split(&String::from_utf8_lossy(&response));
-            assert_eq!(status, 200);
-            assert_eq!(json.unwrap()["id"], "bin-1");
+            request[field] = value;
+            request.to_string()
         }
 
+        #[rstest]
+        #[case::every_output_binary("parameters", json!({"binary_data_output": true}))]
+        #[case::our_output_binary(
+            "outputs",
+            json!([{"name": "logits", "parameters": {"binary_data": true}}])
+        )]
         #[tokio::test]
-        async fn inconsistent_binary_requests_get_400_and_never_queue() {
-            let raw = image_bytes();
-            let (_, good_body) = binary_body(raw.len(), &raw, false);
-            let (short_length, short_body) = binary_body(raw.len(), &raw[..raw.len() - 4], false);
-            let (both_length, both_body) = binary_body(raw.len(), &raw, true);
-            let (wrong_size_length, wrong_size_body) =
-                binary_body(raw.len() - 4, &raw[..raw.len() - 4], false);
-            let mut trailing = valid(None).into_bytes();
-            let trailing_length = trailing.len().to_string();
-            trailing.extend_from_slice(&[0, 0, 0, 0]);
-            let too_long = (good_body.len() + 1).to_string();
-            let cases: [(&str, String, &[u8]); 6] = [
-                ("header past the body", too_long, &good_body),
-                ("header not a number", "abc".to_string(), &good_body),
-                ("fewer bytes than announced", short_length, &short_body),
-                ("data and binary together", both_length, &both_body),
-                (
-                    "announced size is not one image",
-                    wrong_size_length,
-                    &wrong_size_body,
-                ),
-                (
-                    "JSON data plus unannounced bytes",
-                    trailing_length,
-                    &trailing,
-                ),
-            ];
-            for (case, length, body) in cases {
-                let (sender, mut jobs) = mpsc::channel(1);
-                let response =
-                    exchange_bytes("POST", INFER, &[(HEADER, &length)], body, sender).await;
-                let (status, json) = split(&String::from_utf8_lossy(&response));
-                assert_eq!(status, 400, "{case}");
-                assert!(!error_of(json).is_empty(), "{case}: missing error body");
-                assert!(jobs.recv().await.is_none(), "{case}: was queued");
-            }
-        }
+        async fn is_the_raw_logits_after_the_json_head(#[case] field: &str, #[case] value: Value) {
+            let logits: Vec<f32> = (0..1000).map(|i| i as f32).collect();
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+            let reply = logits.clone();
+            tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                job.reply.send(Ok(reply)).unwrap();
+            });
 
-        // Split a raw HTTP response into (lowercased head, body bytes).
-        fn head_and_body(response: &[u8]) -> (String, Vec<u8>) {
-            let end = response
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .expect("no end of headers");
-            let head = String::from_utf8_lossy(&response[..end]).to_lowercase();
-            (head, response[end + 4..].to_vec())
-        }
+            let response = post(
+                state,
+                "/v2/models/resnet/infer",
+                valid_request_with(field, value),
+            )
+            .await;
 
-        fn header_value(head: &str, name: &str) -> Option<String> {
-            head.lines()
-                .find_map(|l| l.strip_prefix(&format!("{name}: ")).map(str::to_string))
-        }
-
-        // A valid JSON request with `extra` fields (e.g. `"parameters":{..},`) prepended.
-        fn valid_with(extra: &str) -> String {
-            format!("{{{extra}{}", &valid(None)[1..])
-        }
-
-        async fn infer_raw(body: &str) -> (String, Vec<u8>) {
-            let (sender, jobs) = mpsc::channel(1);
-            let worker = answer_one(jobs);
-            // exchange() decodes the body as UTF-8; raw floats need exchange_bytes.
-            let headers = [("Content-Type", "application/json")];
-            let response = exchange_bytes("POST", INFER, &headers, body.as_bytes(), sender).await;
-            worker.await.unwrap();
-            head_and_body(&response)
-        }
-
-        // Binary answer: JSON header of the announced length, then 1000 LE floats.
-        fn assert_binary_logits(head: &str, body: &[u8]) {
-            assert!(head.starts_with("http/1.1 200"), "{head}");
+            assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
-                header_value(head, "content-type").as_deref(),
-                Some("application/octet-stream"),
-                "{head}"
+                response.headers()["content-type"],
+                "application/octet-stream"
             );
-            let length: usize = header_value(head, "inference-header-content-length")
-                .expect("binary response must carry Inference-Header-Content-Length")
+            let head_len: usize = response.headers()["inference-header-content-length"]
+                .to_str()
+                .unwrap()
                 .parse()
                 .unwrap();
-            assert_eq!(body.len(), length + 4000, "JSON header + 4000 raw bytes");
-            let json: serde_json::Value = serde_json::from_slice(&body[..length])
-                .expect("header length must cover exactly the JSON");
-            let output = &json["outputs"][0];
-            assert_eq!(output["name"], "logits", "{json}");
-            assert_eq!(output["parameters"]["binary_data_size"], 4000, "{json}");
-            assert!(
-                output.get("data").is_none(),
-                "no data next to binary: {json}"
+            let body = bytes(response).await;
+            let (head, raw) = body.split_at(head_len);
+            assert_eq!(
+                serde_json::from_slice::<Value>(head).unwrap(),
+                json!({
+                    "model_name": "resnet",
+                    "model_version": "1",
+                    "outputs": [{
+                        "name": "logits",
+                        "shape": [1, 1000],
+                        "datatype": "FP32",
+                        "parameters": {"binary_data_size": 4000},
+                    }],
+                })
             );
-            let floats: Vec<f32> = body[length..]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            assert_eq!(floats[0], 0.0);
-            assert_eq!(floats[1], 1.0, "byte order or offset wrong");
-            assert_eq!(floats[999], 999.0);
+            assert_eq!(from_le_bytes(raw), logits);
         }
 
+        #[rstest]
+        #[case::every_output_not_binary("parameters", json!({"binary_data_output": false}))]
+        #[case::our_output_not_binary(
+            "outputs",
+            json!([{"name": "logits", "parameters": {"binary_data": false}}])
+        )]
+        #[case::our_output_without_parameters("outputs", json!([{"name": "logits"}]))]
+        #[case::another_output_binary(
+            "outputs",
+            json!([{"name": "other", "parameters": {"binary_data": true}}])
+        )]
         #[tokio::test]
-        async fn binary_data_output_returns_raw_logits_after_the_json() {
-            let (head, body) =
-                infer_raw(&valid_with("\"parameters\":{\"binary_data_output\":true},")).await;
-            assert_binary_logits(&head, &body);
-        }
+        async fn stays_json_unless_our_output_is_asked_as_binary(
+            #[case] field: &str,
+            #[case] value: Value,
+        ) {
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+            tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                job.reply.send(Ok(vec![0.0; 1000])).unwrap();
+            });
 
-        #[tokio::test]
-        async fn per_output_binary_data_returns_raw_logits() {
-            let extra =
-                "\"outputs\":[{\"name\":\"logits\",\"parameters\":{\"binary_data\":true}}],";
-            let (head, body) = infer_raw(&valid_with(extra)).await;
-            assert_binary_logits(&head, &body);
-        }
+            let response = post(
+                state,
+                "/v2/models/resnet/infer",
+                valid_request_with(field, value),
+            )
+            .await;
 
-        #[tokio::test]
-        async fn binary_false_or_other_output_stays_json() {
-            for extra in [
-                "\"parameters\":{\"binary_data_output\":false},",
-                "\"outputs\":[{\"name\":\"logits\",\"parameters\":{\"binary_data\":false}}],",
-                "\"outputs\":[{\"name\":\"logits\"}],",
-            ] {
-                let (head, body) = infer_raw(&valid_with(extra)).await;
-                assert!(
-                    header_value(&head, "inference-header-content-length").is_none(),
-                    "{extra}: {head}"
-                );
-                let json: serde_json::Value = serde_json::from_slice(&body).expect(extra);
-                assert_eq!(
-                    json["outputs"][0]["data"].as_array().map(Vec::len),
-                    Some(1000),
-                    "{extra}"
-                );
-            }
-        }
-
-        #[tokio::test]
-        async fn server_metadata_advertises_binary_tensor_data() {
-            let (_, body) = get("/v2").await;
-            let body = body.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
             assert!(
-                body["extensions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|e| e == "binary_tensor_data"),
-                "{body}"
+                !response
+                    .headers()
+                    .contains_key("inference-header-content-length")
+            );
+            assert_eq!(
+                json(response).await["outputs"][0]["data"],
+                json!(vec![0.0; 1000])
             );
         }
     }
 
     mod multi_model {
+        use super::{get, json, post};
+        use crate::AppState;
+        use crate::model::{Load, Model, ModelInfo};
+        use axum::http::StatusCode;
+        use rstest::rstest;
+        use serde_json::json;
 
-        use crate::test_support::{exchange_state, split};
-        use tokio::sync::mpsc;
+        const IMAGE: usize = 3 * 224 * 224;
 
-        fn model(
-            name: &str,
-            input: &str,
-            version: u64,
-            sender: mpsc::Sender<crate::engine::Job>,
-        ) -> crate::model::Model {
-            let mut info = crate::test_support::resnet_info();
-            info.input.name = input.to_string();
-            crate::model::Model {
-                name: name.to_string(),
-                job_tx: sender,
-                info: std::sync::Arc::new(std::sync::OnceLock::from(Ok(info))),
-                version,
-                platform: "tensorrt_plan".to_string(),
-            }
-        }
-
-        fn state(models: Vec<crate::model::Model>) -> crate::AppState {
-            crate::AppState {
-                models: std::sync::Arc::new(crate::models::Models::with_running(models)),
-            }
-        }
-
-        fn body(input: &str) -> Vec<u8> {
-            let data = vec!["0"; 3 * 224 * 224].join(",");
-            format!(r#"{{"inputs":[{{"name":"{input}","shape":[1,3,224,224],"datatype":"FP32","data":[{data}]}}]}}"#)
-                .into_bytes()
+        fn mobilenet_info() -> ModelInfo {
+            let mut info = ModelInfo::resnet();
+            info.input.name = "input".to_string();
+            info
         }
 
         #[tokio::test]
         async fn each_model_gets_its_own_requests_and_answers_as_itself() {
-            let (a_tx, mut a_jobs) = mpsc::channel(4);
-            let (b_tx, mut b_jobs) = mpsc::channel(4);
-            let app = state(vec![
-                model("resnet", "image", 1, a_tx),
-                model("mobilenet", "input", 3, b_tx),
-            ]);
-
+            let (resnet, mut resnet_jobs) =
+                Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let (mut mobilenet, mut mobilenet_jobs) =
+                Model::stub("mobilenet", Load::Loaded(mobilenet_info()));
+            mobilenet.version = 3;
+            let state = AppState::with(vec![resnet, mobilenet]);
             let worker = tokio::spawn(async move {
-                let job = b_jobs
-                    .recv()
-                    .await
-                    .expect("mobilenet request did not reach mobilenet's queue");
-                job.reply.send(Ok(vec![0.5; 1000])).unwrap();
-                assert!(
-                    a_jobs.try_recv().is_err(),
-                    "resnet's queue received mobilenet's request"
-                );
+                let job = mobilenet_jobs.recv().await.unwrap();
+                job.reply.send(Ok(vec![0.0; 1000])).unwrap();
             });
-            let raw = exchange_state(
-                "POST",
-                "/v2/models/mobilenet/infer",
-                &[],
-                &body("input"),
-                app,
-            )
-            .await;
+            let request = json!({
+                "inputs": [{"name": "input", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}],
+            });
+
+            let response = post(state, "/v2/models/mobilenet/infer", request.to_string()).await;
+
             worker.await.unwrap();
-            let (status, body) = split(&String::from_utf8_lossy(&raw));
-            assert_eq!(status, 200);
-            let body = body.unwrap();
-            assert_eq!(body["model_name"], "mobilenet", "{body}");
-            assert_eq!(body["model_version"], "3", "{body}");
+            assert!(
+                resnet_jobs.try_recv().is_err(),
+                "resnet's queue got mobilenet's request"
+            );
+            let body = json(response).await;
+            assert_eq!(body["model_name"], "mobilenet");
+            assert_eq!(body["model_version"], "3");
         }
 
         #[tokio::test]
         async fn metadata_is_per_model() {
-            let (a_tx, _a) = mpsc::channel(1);
-            let (b_tx, _b) = mpsc::channel(1);
-            let app = state(vec![
-                model("resnet", "image", 1, a_tx),
-                model("mobilenet", "input", 3, b_tx),
-            ]);
-            let raw = exchange_state("GET", "/v2/models/mobilenet", &[], b"", app.clone()).await;
-            let (status, body) = split(&String::from_utf8_lossy(&raw));
-            assert_eq!(status, 200);
-            let body = body.unwrap();
-            assert_eq!(body["name"], "mobilenet");
-            assert_eq!(body["versions"], serde_json::json!(["3"]));
-            assert_eq!(body["platform"], "tensorrt_plan");
-            assert_eq!(body["inputs"][0]["name"], "input");
+            let (resnet, _resnet_jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let (mut mobilenet, _mobilenet_jobs) =
+                Model::stub("mobilenet", Load::Loaded(mobilenet_info()));
+            mobilenet.version = 3;
+            let state = AppState::with(vec![resnet, mobilenet]);
 
-            let raw = exchange_state("GET", "/v2/models/resnet", &[], b"", app).await;
+            let (resnet, mobilenet) = tokio::join!(
+                get(state.clone(), "/v2/models/resnet"),
+                get(state, "/v2/models/mobilenet"),
+            );
+
+            let (resnet, mobilenet) = (json(resnet).await, json(mobilenet).await);
+            assert_eq!(resnet["versions"], json!(["1"]));
+            assert_eq!(resnet["inputs"][0]["name"], "image");
+            assert_eq!(mobilenet["versions"], json!(["3"]));
+            assert_eq!(mobilenet["inputs"][0]["name"], "input");
+        }
+
+        #[rstest]
+        #[case::other_still_loading(Load::Loading)]
+        #[case::other_failed(Load::Failed("no engine for compute capability 8.9"))]
+        #[tokio::test]
+        async fn readiness_is_per_model(#[case] other: Load) {
+            let (resnet, _resnet_jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let (mobilenet, _mobilenet_jobs) = Model::stub("mobilenet", other);
+            let state = AppState::with(vec![resnet, mobilenet]);
+
+            let (resnet, mobilenet) = tokio::join!(
+                get(state.clone(), "/v2/models/resnet/ready"),
+                get(state, "/v2/models/mobilenet/ready"),
+            );
+
+            assert_eq!(resnet.status(), StatusCode::OK);
+            assert_eq!(mobilenet.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    /// The handler must follow the loaded signature, not ResNet's constants.
+    mod another_signature {
+        use super::{binary_request, bytes, from_le_bytes, json, le_bytes, post, send};
+        use crate::AppState;
+        use crate::model::{Load, Model, ModelInfo};
+        use axum::http::StatusCode;
+        use rstest::rstest;
+        use serde_json::json;
+
+        #[tokio::test]
+        async fn json_infer_uses_the_model_tensors() {
+            let probs: Vec<f32> = (0..10).map(|i| i as f32).collect();
+            let (model, mut jobs) = Model::stub("mnist", Load::Loaded(ModelInfo::mnist()));
+            let state = AppState::with(vec![model]);
+            let reply = probs.clone();
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                assert_eq!(job.tensor.len(), 784);
+                job.reply.send(Ok(reply)).unwrap();
+            });
+            let request = json!({
+                "inputs": [{"name": "pixels", "shape": [1, 784], "datatype": "FP32", "data": vec![0.0; 784]}],
+            });
+
+            let response = post(state, "/v2/models/mnist/infer", request.to_string()).await;
+
+            worker.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
-                split(&String::from_utf8_lossy(&raw)).1.unwrap()["inputs"][0]["name"],
-                "image"
+                json(response).await["outputs"],
+                json!([{"name": "probs", "shape": [1, 10], "datatype": "FP32", "data": probs}])
             );
         }
 
+        #[rstest]
+        #[case::resnet_request(json!({
+            "inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; 3 * 224 * 224]}],
+        }))]
+        #[case::resnet_shape(json!({
+            "inputs": [{"name": "pixels", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; 3 * 224 * 224]}],
+        }))]
+        #[case::short_data(json!({
+            "inputs": [{"name": "pixels", "shape": [1, 784], "datatype": "FP32", "data": vec![0.0; 783]}],
+        }))]
         #[tokio::test]
-        async fn unknown_model_is_404_and_readiness_is_per_model() {
-            let (a_tx, _a) = mpsc::channel(1);
-            let (b_tx, _b) = mpsc::channel(1);
-            let mut loading = model("mobilenet", "input", 1, b_tx);
-            loading.info = std::sync::Arc::new(std::sync::OnceLock::new());
-            let app = state(vec![model("resnet", "image", 1, a_tx), loading]);
+        async fn a_request_shaped_for_another_model_is_400_and_never_queued(
+            #[case] request: serde_json::Value,
+        ) {
+            let (model, mut jobs) = Model::stub("mnist", Load::Loaded(ModelInfo::mnist()));
+            let state = AppState::with(vec![model]);
 
-            let status = |raw: Vec<u8>| split(&String::from_utf8_lossy(&raw)).0;
-            assert_eq!(
-                status(exchange_state("GET", "/v2/models/nope/ready", &[], b"", app.clone()).await),
-                404
-            );
-            assert_eq!(
-                status(
-                    exchange_state("GET", "/v2/models/resnet/ready", &[], b"", app.clone()).await
-                ),
-                200
-            );
-            assert_eq!(
-                status(
-                    exchange_state("GET", "/v2/models/mobilenet/ready", &[], b"", app.clone())
-                        .await
-                ),
-                503
-            );
-            assert_eq!(
-                status(exchange_state("GET", "/v2/health/ready", &[], b"", app).await),
-                503,
-                "a model still loading keeps the server unready"
-            );
+            let response = post(state, "/v2/models/mnist/infer", request.to_string()).await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(jobs.try_recv().is_err(), "the request was queued");
         }
 
         #[tokio::test]
-        async fn a_failed_model_reports_why_and_does_not_block_readiness() {
-            let (a_tx, _a) = mpsc::channel(1);
-            let (b_tx, _b) = mpsc::channel(1);
-            let mut broken = model("mobilenet", "input", 1, b_tx);
-            broken.info = std::sync::Arc::new(std::sync::OnceLock::from(Err(
-                "no engine for compute capability 8.9".to_string(),
-            )));
-            let app = state(vec![model("resnet", "image", 1, a_tx), broken]);
+        async fn binary_in_and_out_use_the_model_tensor_names() {
+            let probs: Vec<f32> = (0..10).map(|i| i as f32).collect();
+            let (model, mut jobs) = Model::stub("mnist", Load::Loaded(ModelInfo::mnist()));
+            let state = AppState::with(vec![model]);
+            let reply = probs.clone();
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                job.reply.send(Ok(reply)).unwrap();
+            });
+            let head = json!({
+                "outputs": [{"name": "probs", "parameters": {"binary_data": true}}],
+                "inputs": [{
+                    "name": "pixels",
+                    "shape": [1, 784],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 4 * 784},
+                }],
+            });
+            let request = binary_request("/v2/models/mnist/infer", &head, &le_bytes(&[0.0; 784]));
 
-            let get = |path: &'static str, app: crate::AppState| async move {
-                split(&String::from_utf8_lossy(
-                    &exchange_state("GET", path, &[], b"", app).await,
-                ))
-            };
-            assert_eq!(get("/v2/models/mobilenet/ready", app.clone()).await.0, 503);
-            let (status, body) = get("/v2/models/mobilenet", app.clone()).await;
-            assert_eq!(status, 503);
-            assert!(
-                body.unwrap()
-                    .to_string()
-                    .contains("no engine for compute capability"),
-                "metadata should say why"
-            );
-            assert_eq!(get("/v2/models/resnet/ready", app.clone()).await.0, 200);
+            let response = send(state, request).await;
+
+            worker.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = bytes(response).await;
+            assert_eq!(from_le_bytes(&body[body.len() - 40..]), probs);
+        }
+    }
+
+    mod live {
+        use super::get;
+        use crate::AppState;
+        use crate::model::{Load, Model};
+        use axum::http::StatusCode;
+
+        #[tokio::test]
+        async fn is_200_while_the_model_is_still_loading() {
+            let (model, _jobs) = Model::stub("resnet", Load::Loading);
+            let state = AppState::with(vec![model]);
+
+            let response = get(state, "/v2/health/live").await;
+
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+
+    mod ready {
+        use super::get;
+        use crate::AppState;
+        use crate::model::{Load, Model, ModelInfo};
+        use axum::http::StatusCode;
+        use rstest::rstest;
+
+        #[rstest]
+        // Deliberate: an empty repository has nothing left to load, so it is ready.
+        #[case::no_models(vec![], StatusCode::OK)]
+        #[case::all_loaded(
+            vec![Load::Loaded(ModelInfo::resnet()), Load::Loaded(ModelInfo::resnet())],
+            StatusCode::OK
+        )]
+        #[case::one_still_loading(
+            vec![Load::Loaded(ModelInfo::resnet()), Load::Loading],
+            StatusCode::SERVICE_UNAVAILABLE
+        )]
+        #[case::one_failed(
+            vec![Load::Loaded(ModelInfo::resnet()), Load::Failed("bad onnx")],
+            StatusCode::OK
+        )]
+        #[tokio::test]
+        async fn waits_until_every_model_has_settled(
+            #[case] loads: Vec<Load>,
+            #[case] expected: StatusCode,
+        ) {
+            let (models, _jobs): (Vec<_>, Vec<_>) = loads
+                .into_iter()
+                .enumerate()
+                .map(|(i, load)| Model::stub(&format!("model_{i}"), load))
+                .unzip();
+            let state = AppState::with(models);
+
+            let response = get(state, "/v2/health/ready").await;
+
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    mod server_metadata {
+        use super::{get, json};
+        use crate::AppState;
+        use axum::http::StatusCode;
+
+        #[tokio::test]
+        async fn names_the_server_and_advertises_binary_tensor_data() {
+            let state = AppState::with(vec![]);
+
+            let response = get(state, "/v2").await;
+
+            assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
-                get("/v2/health/ready", app).await.0,
-                200,
-                "a settled failure must not keep the server unready"
+                json(response).await,
+                serde_json::json!({
+                    "name": "newt",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "extensions": ["binary_tensor_data"],
+                })
             );
         }
     }
@@ -1007,27 +1147,16 @@ mod tests {
             self, grpc_inference_service_client::GrpcInferenceServiceClient,
             grpc_inference_service_server::GrpcInferenceServiceServer,
         };
-        use crate::test_support::{exchange_state, split};
         use tokio::sync::mpsc;
 
         const PIXELS: usize = 784;
         const CLASSES: usize = 10;
-        const INFER: &str = "/v2/models/image_classifier/infer";
-
-        fn mnist() -> crate::model::ModelInfo {
-            let tensor = |name: &str, shape: &[i64]| crate::model::TensorInfo {
-                name: name.to_string(),
-                datatype: "FP32".to_string(),
-                shape: shape.to_vec(),
-            };
-            crate::model::ModelInfo {
-                input: tensor("pixels", &[-1, PIXELS as i64]),
-                output: tensor("probs", &[-1, CLASSES as i64]),
-            }
-        }
 
         fn state(sender: mpsc::Sender<crate::engine::Job>) -> crate::AppState {
-            crate::test_support::single_model_state(sender, std::sync::OnceLock::from(mnist()))
+            crate::test_support::single_model_state(
+                sender,
+                std::sync::OnceLock::from(crate::model::ModelInfo::mnist()),
+            )
         }
 
         // Fake worker: one job of PIXELS floats, answered with CLASSES scores.
@@ -1039,107 +1168,6 @@ mod tests {
                     .send(Ok((0..CLASSES).map(|i| i as f32).collect()))
                     .unwrap();
             })
-        }
-
-        fn json_body(name: &str, shape: &str, floats: usize, extra: &str) -> String {
-            let data = vec!["0"; floats].join(",");
-            format!(
-                "{{{extra}\"inputs\":[{{\"name\":\"{name}\",\"shape\":{shape},\"datatype\":\"FP32\",\"data\":[{data}]}}]}}"
-            )
-        }
-
-        async fn post(
-            body: &[u8],
-            headers: &[(&str, &str)],
-            sender: mpsc::Sender<crate::engine::Job>,
-        ) -> Vec<u8> {
-            exchange_state("POST", INFER, headers, body, state(sender)).await
-        }
-
-        #[tokio::test]
-        async fn rest_json_infer_follows_the_model() {
-            let (sender, jobs) = mpsc::channel(1);
-            let worker = answer_one(jobs);
-            let body = json_body("pixels", "[1,784]", PIXELS, "");
-            let raw = post(
-                body.as_bytes(),
-                &[("Content-Type", "application/json")],
-                sender,
-            )
-            .await;
-            worker.await.unwrap();
-            let (status, json) = split(&String::from_utf8_lossy(&raw));
-            assert_eq!(status, 200);
-            let output = &json.unwrap()["outputs"][0];
-            assert_eq!(output["name"], "probs", "{output}");
-            assert_eq!(output["shape"], serde_json::json!([1, CLASSES]), "{output}");
-            assert_eq!(
-                output["data"].as_array().map(Vec::len),
-                Some(CLASSES),
-                "{output}"
-            );
-        }
-
-        #[tokio::test]
-        async fn rest_rejects_resnet_requests_for_another_model() {
-            let resnet = json_body("image", "[1,3,224,224]", 3 * 224 * 224, "");
-            let wrong_shape = json_body("pixels", "[1,3,224,224]", 3 * 224 * 224, "");
-            let short = json_body("pixels", "[1,784]", PIXELS - 1, "");
-            for (label, body) in [
-                ("resnet", resnet),
-                ("wrong shape", wrong_shape),
-                ("short data", short),
-            ] {
-                let (sender, mut jobs) = mpsc::channel(1);
-                let raw = post(
-                    body.as_bytes(),
-                    &[("Content-Type", "application/json")],
-                    sender,
-                )
-                .await;
-                let (status, _) = split(&String::from_utf8_lossy(&raw));
-                assert_eq!(status, 400, "{label}");
-                assert!(
-                    jobs.try_recv().is_err(),
-                    "{label}: an invalid request was queued"
-                );
-            }
-        }
-
-        #[tokio::test]
-        async fn rest_binary_input_and_per_output_binary_use_the_model_names() {
-            let (sender, jobs) = mpsc::channel(1);
-            let worker = answer_one(jobs);
-            let raw_input: Vec<u8> = vec![0.0f32; PIXELS]
-                .iter()
-                .flat_map(|f| f.to_le_bytes())
-                .collect();
-            let head = format!(
-                "{{\"outputs\":[{{\"name\":\"probs\",\"parameters\":{{\"binary_data\":true}}}}],\
-                 \"inputs\":[{{\"name\":\"pixels\",\"shape\":[1,784],\"datatype\":\"FP32\",\
-                 \"parameters\":{{\"binary_data_size\":{}}}}}]}}",
-                raw_input.len()
-            );
-            let mut body = head.clone().into_bytes();
-            body.extend(&raw_input);
-            let length = head.len().to_string();
-            let raw = post(
-                &body,
-                &[("Inference-Header-Content-Length", &length)],
-                sender,
-            )
-            .await;
-            worker.await.unwrap();
-            let text = String::from_utf8_lossy(&raw).to_lowercase();
-            assert!(text.starts_with("http/1.1 200"), "{text}");
-            assert!(
-                text.contains("inference-header-content-length"),
-                "probs was asked as binary: {text}"
-            );
-            assert!(
-                raw.ends_with(&(CLASSES as f32 - 1.0).to_le_bytes()),
-                "last raw float is the last score"
-            );
         }
 
         async fn grpc_client(
@@ -1217,7 +1245,7 @@ mod tests {
         #[test]
         #[cfg(any(feature = "ort", feature = "tract"))]
         fn pack_and_split_follow_the_model() {
-            let info = mnist();
+            let info = crate::model::ModelInfo::mnist();
             let (shape, packed) = crate::backend::pack_inputs(
                 &info.input,
                 vec![vec![1.0; PIXELS], vec![2.0; PIXELS]],

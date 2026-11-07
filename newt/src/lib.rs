@@ -28,6 +28,15 @@ pub(crate) struct AppState {
     pub(crate) models: std::sync::Arc<models::Models>,
 }
 
+#[cfg(test)]
+impl AppState {
+    pub(crate) fn with(models: Vec<model::Model>) -> Self {
+        Self {
+            models: std::sync::Arc::new(models::Models::with_running(models)),
+        }
+    }
+}
+
 pub(crate) fn app(state: AppState) -> axum::Router {
     use axum::routing::{get, post};
     axum::Router::new()

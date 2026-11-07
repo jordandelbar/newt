@@ -39,3 +39,8 @@ ort-cpu = ["ort"]
 ort-cuda = ["ort", "ort/cuda"]
 tract = ["dep:tract-onnx", "dep:tract-linalg"]
 tensorrt = ["dep:cxx", "dep:cxx-build"]
+
+[dev-dependencies]
+rstest = { version = "0.28.0", default-features = false }
+tokio = { version = "1.54.1", features = ["test-util"] }
+tower = { version = "0.5.3", features = ["util"] }

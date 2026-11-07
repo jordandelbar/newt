@@ -142,6 +142,61 @@ fn exactly_one(tensors: Vec<TensorInfo>, kind: &str) -> Result<TensorInfo, Error
 }
 
 #[cfg(test)]
+pub(crate) enum Load {
+    Loading,
+    Loaded(ModelInfo),
+    Failed(&'static str),
+}
+
+#[cfg(test)]
+impl Model {
+    /// Dropping the returned receiver closes the queue, as a dead pipeline would.
+    pub(crate) fn stub(name: &str, load: Load) -> (Model, tokio::sync::mpsc::Receiver<Job>) {
+        let (job_tx, jobs) = tokio::sync::mpsc::channel(100);
+        let info = match load {
+            Load::Loading => std::sync::OnceLock::new(),
+            Load::Loaded(info) => std::sync::OnceLock::from(Ok(info)),
+            Load::Failed(reason) => std::sync::OnceLock::from(Err(reason.to_string())),
+        };
+        let model = Model {
+            name: name.to_string(),
+            job_tx,
+            info: std::sync::Arc::new(info),
+            version: 1,
+            platform: "onnxruntime_onnx".to_string(),
+        };
+        (model, jobs)
+    }
+}
+
+#[cfg(test)]
+impl ModelInfo {
+    pub(crate) fn resnet() -> Self {
+        let tensor = |name: &str, shape: &[i64]| TensorInfo {
+            name: name.to_string(),
+            datatype: "FP32".to_string(),
+            shape: shape.to_vec(),
+        };
+        ModelInfo {
+            input: tensor("image", &[-1, 3, 224, 224]),
+            output: tensor("logits", &[-1, 1000]),
+        }
+    }
+
+    pub(crate) fn mnist() -> Self {
+        let tensor = |name: &str, shape: &[i64]| TensorInfo {
+            name: name.to_string(),
+            datatype: "FP32".to_string(),
+            shape: shape.to_vec(),
+        };
+        ModelInfo {
+            input: tensor("pixels", &[-1, 784]),
+            output: tensor("probs", &[-1, 10]),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
