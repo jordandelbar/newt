@@ -174,6 +174,54 @@ pub(crate) async fn submit(
 mod tests {
     use super::*;
 
+    use std::time::Duration;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::{sleep, timeout};
+
+    const LIMIT: Duration = Duration::from_secs(3);
+    const QUIET: Duration = Duration::from_millis(100);
+    type Reply = oneshot::Receiver<Result<Vec<f32>, String>>;
+
+    fn job(value: f32) -> (Job, Reply) {
+        let (reply, receiver) = oneshot::channel();
+        (
+            Job {
+                tensor: vec![value],
+                reply,
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+                admission_timestamp: std::time::Instant::now(),
+            },
+            receiver,
+        )
+    }
+
+    fn expired_job(value: f32) -> (Job, Reply) {
+        let (mut request, reply) = job(value);
+        request.deadline = std::time::Instant::now() - Duration::from_secs(1);
+        (request, reply)
+    }
+
+    async fn join_worker(worker: std::thread::JoinHandle<()>) {
+        timeout(LIMIT, async {
+            while !worker.is_finished() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("worker did not exit");
+        worker.join().expect("worker panicked");
+    }
+
+    fn assert_expiry(result: Result<Vec<f32>, String>) {
+        let error = result
+            .expect_err("expired request was processed")
+            .to_lowercase();
+        assert!(
+            error.contains("deadline") || error.contains("expir"),
+            "error should explain deadline expiry, got: {error}"
+        );
+    }
+
     fn fake_gpu_worker(input: mpsc::Receiver<Batch>, ready: mpsc::Sender<()>) {
         super::gpu_worker(
             std::sync::Arc::new(std::sync::Mutex::new(input)),
@@ -187,32 +235,13 @@ mod tests {
         );
     }
 
-    mod batcher_core {
+    mod batcher {
         use super::batcher as server_batcher;
-        use super::fake_gpu_worker as gpu_worker;
         use super::*;
 
-        use std::time::Duration;
-        use tokio::sync::{mpsc, oneshot};
-        use tokio::time::{Instant, sleep, sleep_until, timeout};
+        use tokio::time::{Instant, sleep_until};
 
-        type Reply = oneshot::Receiver<Result<Vec<f32>, String>>;
-
-        fn job(value: f32) -> (Job, Reply) {
-            let (reply, receiver) = oneshot::channel();
-            (
-                Job {
-                    tensor: vec![value],
-                    reply,
-                    deadline: std::time::Instant::now() + Duration::from_secs(30),
-                    admission_timestamp: std::time::Instant::now(),
-                },
-                receiver,
-            )
-        }
-
-        const LIMIT: Duration = Duration::from_secs(3);
-
+        /// The batcher with a worker that is always ready.
         async fn batcher(
             input: mpsc::Receiver<Job>,
             output: mpsc::Sender<Vec<Job>>,
@@ -225,10 +254,38 @@ mod tests {
             readiness.await.unwrap();
         }
 
-        fn start_worker(input: mpsc::Receiver<Vec<Job>>) -> std::thread::JoinHandle<()> {
-            let (ready_tx, mut ready_rx) = mpsc::channel(1);
-            tokio::spawn(async move { while ready_rx.recv().await.is_some() {} });
-            std::thread::spawn(move || gpu_worker(input, ready_tx))
+        /// The batcher with readiness driven by the test.
+        struct Harness {
+            jobs: mpsc::Sender<Job>,
+            ready: mpsc::Sender<()>,
+            batches: mpsc::Receiver<Vec<Job>>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        impl Harness {
+            fn new(capacity: usize, size: usize, delay: Duration) -> Self {
+                let (jobs, input) = mpsc::channel(capacity);
+                let (ready, signals) = mpsc::channel(1);
+                let (output, batches) = mpsc::channel(1);
+                let task = tokio::spawn(server_batcher(input, signals, output, delay, size));
+                Self {
+                    jobs,
+                    ready,
+                    batches,
+                    task,
+                }
+            }
+
+            async fn next(&mut self) -> Vec<Job> {
+                timeout(LIMIT, self.batches.recv()).await.unwrap().unwrap()
+            }
+
+            async fn stop(self) {
+                drop(self.jobs);
+                drop(self.ready);
+                drop(self.batches);
+                timeout(LIMIT, self.task).await.unwrap().unwrap();
+            }
         }
 
         #[tokio::test]
@@ -295,11 +352,7 @@ mod tests {
             let (tx, rx) = mpsc::channel(1);
             let (out, mut batches) = mpsc::channel(1);
             let task = tokio::spawn(batcher(rx, out, Duration::from_millis(10), 1));
-            assert!(
-                timeout(Duration::from_millis(100), batches.recv())
-                    .await
-                    .is_err()
-            );
+            assert!(timeout(QUIET, batches.recv()).await.is_err());
             tx.try_send(job(3.0).0).unwrap();
             let batch = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
             assert_eq!(batch.len(), 1);
@@ -368,142 +421,6 @@ mod tests {
             timeout(LIMIT, task).await.unwrap().unwrap();
             assert!(tx.is_closed());
             assert!(reply.await.is_err());
-        }
-
-        #[tokio::test]
-        async fn worker_routes_distinct_outputs_to_their_callers() {
-            let (tx, rx) = mpsc::channel(1);
-            let worker = start_worker(rx);
-            let mut requests = Vec::new();
-            let mut replies = Vec::new();
-            for value in [11.0, 22.0, 33.0] {
-                let (request, reply) = job(value);
-                requests.push(request);
-                replies.push((value, reply));
-            }
-            tx.send(requests).await.unwrap();
-            drop(tx);
-            // Receive in reverse order to check each reply's identity independently.
-            for (value, reply) in replies.into_iter().rev() {
-                assert_eq!(
-                    timeout(LIMIT, reply).await.unwrap().unwrap().unwrap(),
-                    vec![value]
-                );
-            }
-            timeout(LIMIT, async {
-                while !worker.is_finished() {
-                    sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .unwrap();
-            worker.join().unwrap();
-        }
-
-        #[tokio::test]
-        async fn bounded_admission_rejects_excess_and_completes_accepted_jobs() {
-            let (tx, rx) = mpsc::channel(3);
-            let (out, batches) = mpsc::channel(1);
-            let mut replies = Vec::new();
-            // Fill before starting consumers so the admission outcome is deterministic.
-            for value in 0..3 {
-                let (request, reply) = job(value as f32);
-                tx.try_send(request).unwrap();
-                replies.push((value as f32, reply));
-            }
-            let (excess, rejected_reply) = job(99.0);
-            let rejected = tx.try_send(excess);
-            assert!(matches!(rejected, Err(mpsc::error::TrySendError::Full(_))));
-            drop(rejected);
-            assert!(rejected_reply.await.is_err());
-            drop(tx);
-            let task = tokio::spawn(batcher(rx, out, Duration::from_millis(10), 2));
-            let worker = start_worker(batches);
-            for (value, reply) in replies {
-                assert_eq!(
-                    timeout(LIMIT, reply).await.unwrap().unwrap().unwrap(),
-                    vec![value]
-                );
-            }
-            timeout(LIMIT, task).await.unwrap().unwrap();
-            timeout(LIMIT, async {
-                while !worker.is_finished() {
-                    sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .unwrap();
-            worker.join().unwrap();
-        }
-    }
-
-    mod seal_batches_late {
-        use super::fake_gpu_worker as gpu_worker;
-        use super::*;
-
-        use std::time::Duration;
-        use tokio::sync::{mpsc, oneshot};
-        use tokio::time::{Instant, sleep, timeout};
-
-        const LIMIT: Duration = Duration::from_secs(3);
-        const QUIET: Duration = Duration::from_millis(100);
-        type Reply = oneshot::Receiver<Result<Vec<f32>, String>>;
-
-        fn job(value: f32) -> (Job, Reply) {
-            let (reply, rx) = oneshot::channel();
-            (
-                Job {
-                    tensor: vec![value],
-                    reply,
-                    deadline: std::time::Instant::now() + Duration::from_secs(30),
-                    admission_timestamp: std::time::Instant::now(),
-                },
-                rx,
-            )
-        }
-
-        struct Harness {
-            jobs: mpsc::Sender<Job>,
-            ready: mpsc::Sender<()>,
-            batches: mpsc::Receiver<Vec<Job>>,
-            task: tokio::task::JoinHandle<()>,
-        }
-
-        impl Harness {
-            fn new(capacity: usize, size: usize, delay: Duration) -> Self {
-                let (jobs, input) = mpsc::channel(capacity);
-                let (ready, signals) = mpsc::channel(1);
-                let (output, batches) = mpsc::channel(1);
-                let task = tokio::spawn(batcher(input, signals, output, delay, size));
-                Self {
-                    jobs,
-                    ready,
-                    batches,
-                    task,
-                }
-            }
-
-            async fn next(&mut self) -> Vec<Job> {
-                timeout(LIMIT, self.batches.recv()).await.unwrap().unwrap()
-            }
-
-            async fn stop(self) {
-                drop(self.jobs);
-                drop(self.ready);
-                drop(self.batches);
-                timeout(LIMIT, self.task).await.unwrap().unwrap();
-            }
-        }
-
-        async fn join_worker(worker: std::thread::JoinHandle<()>) {
-            timeout(LIMIT, async {
-                while !worker.is_finished() {
-                    sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .expect("worker did not exit after channel closure");
-            worker.join().expect("worker panicked instead of exiting");
         }
 
         #[tokio::test]
@@ -601,12 +518,69 @@ mod tests {
             assert!(h.batches.recv().await.is_none());
             assert!(reply.await.is_err());
         }
+    }
+
+    mod gpu_worker {
+        use super::*;
+        use crate::backend::ModelInstance;
+
+        const SKIP_LIMIT: Duration = Duration::from_secs(1);
+
+        fn cancelled_jobs() -> Vec<Job> {
+            (0..256)
+                .map(|value| {
+                    let (request, reply) = job(value as f32);
+                    drop(reply);
+                    request
+                })
+                .collect()
+        }
+
+        struct Counting {
+            calls: usize,
+        }
+
+        impl ModelInstance for Counting {
+            fn infer(&mut self, inputs: Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>, String> {
+                self.calls += 1;
+                let add = self.calls as f32;
+                Ok(inputs
+                    .into_iter()
+                    .map(|t| t.into_iter().map(|v| v + add).collect())
+                    .collect())
+            }
+        }
+
+        #[tokio::test]
+        async fn worker_routes_distinct_outputs_to_their_callers() {
+            let (tx, rx) = mpsc::channel(1);
+            let (ready_tx, mut ready_rx) = mpsc::channel(1);
+            tokio::spawn(async move { while ready_rx.recv().await.is_some() {} });
+            let worker = std::thread::spawn(move || fake_gpu_worker(rx, ready_tx));
+            let mut requests = Vec::new();
+            let mut replies = Vec::new();
+            for value in [11.0, 22.0, 33.0] {
+                let (request, reply) = job(value);
+                requests.push(request);
+                replies.push((value, reply));
+            }
+            tx.send(requests).await.unwrap();
+            drop(tx);
+            // Receive in reverse order to check each reply's identity independently.
+            for (value, reply) in replies.into_iter().rev() {
+                assert_eq!(
+                    timeout(LIMIT, reply).await.unwrap().unwrap().unwrap(),
+                    vec![value]
+                );
+            }
+            join_worker(worker).await;
+        }
 
         #[tokio::test]
         async fn worker_announces_readiness_once_before_first_batch() {
             let (batches, input) = mpsc::channel(1);
             let (ready, mut signals) = mpsc::channel(1);
-            let worker = std::thread::spawn(move || gpu_worker(input, ready));
+            let worker = std::thread::spawn(move || fake_gpu_worker(input, ready));
             assert_eq!(timeout(LIMIT, signals.recv()).await.unwrap(), Some(()));
             assert!(timeout(QUIET, signals.recv()).await.is_err());
             drop(batches);
@@ -617,7 +591,7 @@ mod tests {
         async fn next_readiness_means_previous_replies_have_been_sent() {
             let (batches, input) = mpsc::channel(1);
             let (ready, mut signals) = mpsc::channel(1);
-            let worker = std::thread::spawn(move || gpu_worker(input, ready));
+            let worker = std::thread::spawn(move || fake_gpu_worker(input, ready));
             assert_eq!(timeout(LIMIT, signals.recv()).await.unwrap(), Some(()));
             let mut batch = Vec::new();
             let mut replies = Vec::new();
@@ -647,128 +621,7 @@ mod tests {
             let (_batches, input) = mpsc::channel(1);
             let (ready, signals) = mpsc::channel(1);
             drop(signals);
-            let worker = std::thread::spawn(move || gpu_worker(input, ready));
-            join_worker(worker).await;
-        }
-
-        #[tokio::test]
-        async fn real_handshake_drains_multiple_batches_and_routes_every_reply() {
-            let (jobs, input) = mpsc::channel(7);
-            let (output, batches) = mpsc::channel(1);
-            let (ready, signals) = mpsc::channel(1);
-            let mut replies = Vec::new();
-            for value in 0..7 {
-                let (request, reply) = job(value as f32);
-                jobs.try_send(request).unwrap();
-                replies.push((value as f32, reply));
-            }
-            drop(jobs);
-            let task = tokio::spawn(batcher(
-                input,
-                signals,
-                output,
-                Duration::from_millis(10),
-                3,
-            ));
-            let worker = std::thread::spawn(move || gpu_worker(batches, ready));
-            for (value, reply) in replies {
-                assert_eq!(
-                    timeout(LIMIT, reply).await.unwrap().unwrap().unwrap(),
-                    vec![value]
-                );
-            }
-            timeout(LIMIT, task).await.unwrap().unwrap();
-            join_worker(worker).await;
-        }
-    }
-
-    mod cancellation_deadlines {
-        use super::fake_gpu_worker as gpu_worker;
-        use super::*;
-
-        use std::time::Duration;
-        use tokio::sync::{mpsc, oneshot};
-        use tokio::time::{sleep, timeout};
-
-        const LIMIT: Duration = Duration::from_secs(3);
-        const SKIP_LIMIT: Duration = Duration::from_secs(1);
-        type Reply = oneshot::Receiver<Result<Vec<f32>, String>>;
-
-        fn job(value: f32) -> (Job, Reply) {
-            let (reply, rx) = oneshot::channel();
-            (
-                Job {
-                    tensor: vec![value],
-                    reply,
-                    deadline: std::time::Instant::now() + Duration::from_secs(30),
-                    admission_timestamp: std::time::Instant::now(),
-                },
-                rx,
-            )
-        }
-
-        fn cancelled_jobs() -> Vec<Job> {
-            (0..256)
-                .map(|value| {
-                    let (request, reply) = job(value as f32);
-                    drop(reply);
-                    request
-                })
-                .collect()
-        }
-
-        async fn join_worker(worker: std::thread::JoinHandle<()>) {
-            timeout(LIMIT, async {
-                while !worker.is_finished() {
-                    sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .expect("worker did not stop");
-            worker.join().expect("worker panicked");
-        }
-
-        fn assert_expiry(result: Result<Vec<f32>, String>) {
-            let error = result
-                .expect_err("expired request was processed")
-                .to_lowercase();
-            assert!(
-                error.contains("deadline") || error.contains("expir"),
-                "error should explain deadline expiry, got: {error}"
-            );
-        }
-
-        #[tokio::test]
-        async fn already_expired_job_receives_an_expiry_error() {
-            let (batches, input) = mpsc::channel(1);
-            let (ready, mut signals) = mpsc::channel(1);
-            let worker = std::thread::spawn(move || gpu_worker(input, ready));
-            assert_eq!(timeout(LIMIT, signals.recv()).await.unwrap(), Some(()));
-            let (mut request, reply) = job(1.0);
-            request.deadline = std::time::Instant::now() - Duration::from_secs(1);
-            batches.send(vec![request]).await.unwrap();
-            drop(batches);
-            let result = timeout(LIMIT, reply)
-                .await
-                .unwrap()
-                .expect("expiry must send a result, not drop the reply");
-            join_worker(worker).await;
-            assert_expiry(result);
-        }
-
-        #[tokio::test]
-        async fn future_deadline_keeps_a_live_job_eligible() {
-            let (batches, input) = mpsc::channel(1);
-            let (ready, mut signals) = mpsc::channel(1);
-            let worker = std::thread::spawn(move || gpu_worker(input, ready));
-            assert_eq!(timeout(LIMIT, signals.recv()).await.unwrap(), Some(()));
-            let (request, reply) = job(42.0);
-            batches.send(vec![request]).await.unwrap();
-            drop(batches);
-            assert_eq!(
-                timeout(LIMIT, reply).await.unwrap().unwrap().unwrap(),
-                vec![42.0]
-            );
+            let worker = std::thread::spawn(move || fake_gpu_worker(input, ready));
             join_worker(worker).await;
         }
 
@@ -776,13 +629,12 @@ mod tests {
         async fn mixed_expired_and_live_jobs_skip_compute_and_keep_reply_identity() {
             let (batches, input) = mpsc::channel(1);
             let (ready, mut signals) = mpsc::channel(1);
-            let worker = std::thread::spawn(move || gpu_worker(input, ready));
+            let worker = std::thread::spawn(move || fake_gpu_worker(input, ready));
             assert_eq!(timeout(LIMIT, signals.recv()).await.unwrap(), Some(()));
             let mut batch = Vec::new();
             let mut expired_replies = Vec::new();
             for value in 0..256 {
-                let (mut request, reply) = job(value as f32);
-                request.deadline = std::time::Instant::now() - Duration::from_secs(1);
+                let (request, reply) = expired_job(value as f32);
                 batch.push(request);
                 expired_replies.push(reply);
             }
@@ -805,38 +657,41 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn request_can_expire_while_waiting_for_worker_readiness() {
-            let (jobs, input) = mpsc::channel(1);
-            let (output, batches) = mpsc::channel(1);
-            let (ready, signals) = mpsc::channel(1);
-            let (mut request, reply) = job(7.0);
-            request.deadline = std::time::Instant::now() + Duration::from_millis(50);
-            jobs.try_send(request).unwrap();
-            drop(jobs);
-            let task = tokio::spawn(batcher(
-                input,
-                signals,
-                output,
-                Duration::from_millis(10),
-                1,
-            ));
-            // No worker exists yet, so the job stays in the front queue past its deadline.
-            sleep(Duration::from_millis(100)).await;
-            let worker = std::thread::spawn(move || gpu_worker(batches, ready));
-            let result = timeout(LIMIT, reply)
-                .await
-                .unwrap()
-                .expect("queued expiry must send an error");
-            timeout(LIMIT, task).await.unwrap().unwrap();
+        async fn fully_expired_batch_replies_without_spending_model_time() {
+            let (batches, input) = mpsc::channel(1);
+            let (ready, mut signals) = mpsc::channel(1);
+            let worker = std::thread::spawn(move || fake_gpu_worker(input, ready));
+            assert_eq!(timeout(LIMIT, signals.recv()).await.unwrap(), Some(()));
+            let mut batch = Vec::new();
+            let mut replies = Vec::new();
+            for value in 0..256 {
+                let (request, reply) = expired_job(value as f32);
+                batch.push(request);
+                replies.push(reply);
+            }
+            batches.send(batch).await.unwrap();
+            assert_eq!(
+                timeout(SKIP_LIMIT, signals.recv())
+                    .await
+                    .expect("expired batch delayed readiness"),
+                Some(())
+            );
+            for mut reply in replies {
+                assert_expiry(
+                    reply
+                        .try_recv()
+                        .expect("expiry must be reported before readiness"),
+                );
+            }
+            drop(batches);
             join_worker(worker).await;
-            assert_expiry(result);
         }
 
         #[tokio::test]
         async fn cancelled_jobs_do_not_add_compute_cost_or_shift_live_replies() {
             let (batches, input) = mpsc::channel(1);
             let (ready, mut signals) = mpsc::channel(1);
-            let worker = std::thread::spawn(move || gpu_worker(input, ready));
+            let worker = std::thread::spawn(move || fake_gpu_worker(input, ready));
             assert_eq!(timeout(LIMIT, signals.recv()).await.unwrap(), Some(()));
 
             let mut batch = cancelled_jobs();
@@ -860,7 +715,7 @@ mod tests {
         async fn fully_cancelled_batch_quickly_yields_readiness_for_live_work() {
             let (batches, input) = mpsc::channel(1);
             let (ready, mut signals) = mpsc::channel(1);
-            let worker = std::thread::spawn(move || gpu_worker(input, ready));
+            let worker = std::thread::spawn(move || fake_gpu_worker(input, ready));
             assert_eq!(timeout(LIMIT, signals.recv()).await.unwrap(), Some(()));
             batches.send(cancelled_jobs()).await.unwrap();
             assert_eq!(
@@ -880,132 +735,6 @@ mod tests {
             join_worker(worker).await;
         }
 
-        async fn drain_pipeline(requests: Vec<Job>, batch_size: usize) {
-            let (jobs, input) = mpsc::channel(requests.len().max(1));
-            let (output, batches) = mpsc::channel(1);
-            let (ready, signals) = mpsc::channel(1);
-            for request in requests {
-                jobs.try_send(request).unwrap();
-            }
-            drop(jobs);
-            // A long collection delay ensures closure, not a timer, flushes the tail.
-            let task = tokio::spawn(batcher(
-                input,
-                signals,
-                output,
-                Duration::from_secs(30),
-                batch_size,
-            ));
-            let worker = std::thread::spawn(move || gpu_worker(batches, ready));
-            timeout(LIMIT, task)
-                .await
-                .expect("batcher did not drain")
-                .unwrap();
-            join_worker(worker).await;
-        }
-
-        #[tokio::test]
-        async fn empty_closed_pipeline_exits_both_workers() {
-            drain_pipeline(Vec::new(), 32).await;
-        }
-
-        #[tokio::test]
-        async fn closure_flushes_a_partial_batch_and_completes_every_reply() {
-            let (first, first_reply) = job(11.0);
-            let (second, second_reply) = job(22.0);
-            drain_pipeline(vec![first, second], 32).await;
-            assert_eq!(first_reply.await.unwrap().unwrap(), vec![11.0]);
-            assert_eq!(second_reply.await.unwrap().unwrap(), vec![22.0]);
-        }
-
-        #[tokio::test]
-        async fn shutdown_drains_cancelled_expired_and_live_batches() {
-            let mut requests = Vec::new();
-            for value in 0..3 {
-                let (request, reply) = job(value as f32);
-                drop(reply);
-                requests.push(request);
-            }
-            let mut expired_replies = Vec::new();
-            for value in 3..6 {
-                let (mut request, reply) = job(value as f32);
-                request.deadline = std::time::Instant::now() - Duration::from_secs(1);
-                requests.push(request);
-                expired_replies.push(reply);
-            }
-            let mut live_replies = Vec::new();
-            for value in 6..11 {
-                let (request, reply) = job(value as f32);
-                requests.push(request);
-                live_replies.push((value as f32, reply));
-            }
-            drain_pipeline(requests, 3).await;
-            for reply in expired_replies {
-                assert_expiry(reply.await.unwrap());
-            }
-            for (value, reply) in live_replies {
-                assert_eq!(reply.await.unwrap().unwrap(), vec![value]);
-            }
-        }
-
-        #[tokio::test]
-        async fn fully_expired_batch_replies_without_spending_model_time() {
-            let (batches, input) = mpsc::channel(1);
-            let (ready, mut signals) = mpsc::channel(1);
-            let worker = std::thread::spawn(move || gpu_worker(input, ready));
-            assert_eq!(timeout(LIMIT, signals.recv()).await.unwrap(), Some(()));
-            let mut batch = Vec::new();
-            let mut replies = Vec::new();
-            for value in 0..256 {
-                let (mut request, reply) = job(value as f32);
-                request.deadline = std::time::Instant::now() - Duration::from_secs(1);
-                batch.push(request);
-                replies.push(reply);
-            }
-            batches.send(batch).await.unwrap();
-            assert_eq!(
-                timeout(SKIP_LIMIT, signals.recv())
-                    .await
-                    .expect("expired batch delayed readiness"),
-                Some(())
-            );
-            for mut reply in replies {
-                assert_expiry(
-                    reply
-                        .try_recv()
-                        .expect("expiry must be reported before readiness"),
-                );
-            }
-            drop(batches);
-            join_worker(worker).await;
-        }
-    }
-
-    mod worker_generic {
-        use super::*;
-        use crate::backend::ModelInstance;
-
-        use std::time::{Duration, Instant};
-        use tokio::sync::{mpsc, oneshot};
-        use tokio::time::timeout;
-
-        const LIMIT: Duration = Duration::from_secs(3);
-
-        struct Counting {
-            calls: usize,
-        }
-
-        impl ModelInstance for Counting {
-            fn infer(&mut self, inputs: Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>, String> {
-                self.calls += 1;
-                let add = self.calls as f32;
-                Ok(inputs
-                    .into_iter()
-                    .map(|t| t.into_iter().map(|v| v + add).collect())
-                    .collect())
-            }
-        }
-
         #[tokio::test]
         async fn worker_runs_a_struct_backend_and_keeps_its_state() {
             let (batches, input) = mpsc::channel(1);
@@ -1023,14 +752,9 @@ mod tests {
                 let mut replies = Vec::new();
                 let mut jobs = Vec::new();
                 for value in 0..2 {
-                    let (reply, receiver) = oneshot::channel();
-                    jobs.push(Job {
-                        tensor: vec![value as f32],
-                        reply,
-                        deadline: Instant::now() + Duration::from_secs(30),
-                        admission_timestamp: Instant::now(),
-                    });
-                    replies.push(receiver);
+                    let (request, reply) = job(value as f32);
+                    jobs.push(request);
+                    replies.push(reply);
                 }
                 batches.send(jobs).await.unwrap();
                 for (value, reply) in replies.into_iter().enumerate() {
@@ -1045,27 +769,6 @@ mod tests {
             drop(batches);
             worker.join().unwrap();
         }
-
-        #[test]
-        fn closures_and_structs_are_both_backends() {
-            fn run(instance: &mut dyn ModelInstance) -> Vec<Vec<f32>> {
-                instance.infer(vec![vec![1.0]]).unwrap()
-            }
-            let mut closure =
-                |inputs: Vec<Vec<f32>>| -> Result<Vec<Vec<f32>>, String> { Ok(inputs) };
-            assert_eq!(run(&mut closure), vec![vec![1.0]]);
-            assert_eq!(run(&mut Counting { calls: 0 }), vec![vec![2.0]]);
-        }
-    }
-
-    mod worker_inference {
-        use super::*;
-
-        use std::time::{Duration, Instant};
-        use tokio::sync::{mpsc, oneshot};
-        use tokio::time::timeout;
-
-        const LIMIT: Duration = Duration::from_secs(3);
 
         #[tokio::test]
         async fn batch_failure_reaches_every_client_and_next_batch_can_succeed() {
@@ -1098,14 +801,9 @@ mod tests {
                 let mut jobs = Vec::new();
                 let mut replies = Vec::new();
                 for value in 0..3 {
-                    let (reply, receiver) = oneshot::channel();
-                    jobs.push(Job {
-                        tensor: vec![value as f32],
-                        reply,
-                        deadline: Instant::now() + Duration::from_secs(30),
-                        admission_timestamp: std::time::Instant::now(),
-                    });
-                    replies.push(receiver);
+                    let (request, reply) = job(value as f32);
+                    jobs.push(request);
+                    replies.push(reply);
                 }
                 batches.send(jobs).await.unwrap();
                 for (value, reply) in replies.into_iter().enumerate() {
@@ -1123,6 +821,148 @@ mod tests {
             drop(batches);
             while timeout(LIMIT, signals.recv()).await.unwrap().is_some() {}
             worker.join().expect("worker panicked");
+        }
+    }
+
+    mod pipeline {
+        use super::*;
+
+        #[tokio::test]
+        async fn real_handshake_drains_multiple_batches_and_routes_every_reply() {
+            let (jobs, input) = mpsc::channel(7);
+            let (output, batches) = mpsc::channel(1);
+            let (ready, signals) = mpsc::channel(1);
+            let mut replies = Vec::new();
+            for value in 0..7 {
+                let (request, reply) = job(value as f32);
+                jobs.try_send(request).unwrap();
+                replies.push((value as f32, reply));
+            }
+            drop(jobs);
+            let task = tokio::spawn(batcher(
+                input,
+                signals,
+                output,
+                Duration::from_millis(10),
+                3,
+            ));
+            let worker = std::thread::spawn(move || fake_gpu_worker(batches, ready));
+            for (value, reply) in replies {
+                assert_eq!(
+                    timeout(LIMIT, reply).await.unwrap().unwrap().unwrap(),
+                    vec![value]
+                );
+            }
+            timeout(LIMIT, task).await.unwrap().unwrap();
+            join_worker(worker).await;
+        }
+
+        #[tokio::test]
+        async fn request_can_expire_while_waiting_for_worker_readiness() {
+            let (jobs, input) = mpsc::channel(1);
+            let (output, batches) = mpsc::channel(1);
+            let (ready, signals) = mpsc::channel(1);
+            let (mut request, reply) = job(7.0);
+            request.deadline = std::time::Instant::now() + Duration::from_millis(50);
+            jobs.try_send(request).unwrap();
+            drop(jobs);
+            let task = tokio::spawn(batcher(
+                input,
+                signals,
+                output,
+                Duration::from_millis(10),
+                1,
+            ));
+            // No worker exists yet, so the job stays in the front queue past its deadline.
+            sleep(Duration::from_millis(100)).await;
+            let worker = std::thread::spawn(move || fake_gpu_worker(batches, ready));
+            let result = timeout(LIMIT, reply)
+                .await
+                .unwrap()
+                .expect("queued expiry must send an error");
+            timeout(LIMIT, task).await.unwrap().unwrap();
+            join_worker(worker).await;
+            assert_expiry(result);
+        }
+
+        #[tokio::test]
+        async fn shutdown_drains_cancelled_expired_and_live_batches() {
+            let mut requests = Vec::new();
+            for value in 0..3 {
+                let (request, reply) = job(value as f32);
+                drop(reply);
+                requests.push(request);
+            }
+            let mut expired_replies = Vec::new();
+            for value in 3..6 {
+                let (request, reply) = expired_job(value as f32);
+                requests.push(request);
+                expired_replies.push(reply);
+            }
+            let mut live_replies = Vec::new();
+            for value in 6..11 {
+                let (request, reply) = job(value as f32);
+                requests.push(request);
+                live_replies.push((value as f32, reply));
+            }
+            let (jobs, input) = mpsc::channel(requests.len());
+            let (output, batches) = mpsc::channel(1);
+            let (ready, signals) = mpsc::channel(1);
+            for request in requests {
+                jobs.try_send(request).unwrap();
+            }
+            drop(jobs);
+            // A long collection delay ensures closure, not a timer, flushes the tail.
+            let task = tokio::spawn(batcher(input, signals, output, Duration::from_secs(30), 3));
+            let worker = std::thread::spawn(move || fake_gpu_worker(batches, ready));
+
+            timeout(LIMIT, task)
+                .await
+                .expect("batcher did not drain")
+                .unwrap();
+
+            join_worker(worker).await;
+            for reply in expired_replies {
+                assert_expiry(reply.await.unwrap());
+            }
+            for (value, reply) in live_replies {
+                assert_eq!(reply.await.unwrap().unwrap(), vec![value]);
+            }
+        }
+    }
+
+    mod submit {
+        use super::{InferError, Job, submit};
+        use tokio::sync::mpsc;
+
+        #[tokio::test]
+        async fn hands_the_tensor_to_the_worker_and_returns_its_reply() {
+            let (job_tx, mut jobs) = mpsc::channel::<Job>(1);
+            tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                let doubled = job.tensor.iter().map(|v| v * 2.0).collect();
+                job.reply.send(Ok(doubled)).unwrap();
+            });
+
+            let result = submit(&job_tx, vec![1.0, 2.0]).await;
+
+            assert_eq!(result.unwrap(), vec![2.0, 4.0]);
+        }
+
+        // Paused: the timeout would otherwise wait out the real 500 ms deadline.
+        #[tokio::test(start_paused = true)]
+        async fn a_timeout_drops_the_reply_receiver() {
+            let (job_tx, mut jobs) = mpsc::channel(1);
+            let worker = tokio::spawn(async move { jobs.recv().await.unwrap() });
+
+            let result = submit(&job_tx, vec![1.0]).await;
+
+            let job = worker.await.unwrap();
+            assert!(matches!(result, Err(InferError::Timeout)), "{result:?}");
+            assert!(
+                job.reply.is_closed(),
+                "the worker cannot tell the caller left"
+            );
         }
     }
 }

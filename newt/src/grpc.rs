@@ -489,6 +489,10 @@ mod tests {
             ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE - 4]], ..valid_request() },
             "expected 602112 bytes, got 602108"
         )]
+        #[case::too_many_raw_bytes(
+            ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE + 4]], ..valid_request() },
+            "expected 602112 bytes, got 602116"
+        )]
         #[case::wrong_input_name(
             ModelInferRequest { inputs: vec![tensor("pixels", "FP32", &[1, 3, 224, 224])], ..valid_request() },
             "wrong name. expected image"

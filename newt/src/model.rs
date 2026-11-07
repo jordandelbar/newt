@@ -254,35 +254,61 @@ impl ModelInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    mod from_lists {
+        use crate::model::{ModelInfo, TensorInfo};
+        use rstest::rstest;
 
-    #[test]
-    fn from_lists_enforces_one_batched_input_and_output() {
-        let t = |shape: &[i64]| TensorInfo {
-            name: "t".into(),
-            datatype: "FP32".into(),
-            shape: shape.to_vec(),
-        };
-        assert!(ModelInfo::from_lists(vec![t(&[-1, 4])], vec![t(&[-1, 2])]).is_ok());
-        assert!(
-            ModelInfo::from_lists(vec![], vec![t(&[-1, 2])]).is_err(),
-            "no input"
-        );
-        assert!(
-            ModelInfo::from_lists(vec![t(&[-1, 4]), t(&[-1, 4])], vec![t(&[-1, 2])]).is_err(),
-            "two inputs"
-        );
-        assert!(
-            ModelInfo::from_lists(vec![t(&[1, 4])], vec![t(&[-1, 2])]).is_err(),
-            "fixed batch"
-        );
-        assert!(
-            ModelInfo::from_lists(vec![t(&[-1])], vec![t(&[-1, 2])]).is_err(),
-            "no item dims"
-        );
-        assert!(
-            ModelInfo::from_lists(vec![t(&[-1, -1])], vec![t(&[-1, 2])]).is_err(),
-            "dynamic item dim"
-        );
+        fn tensor(name: &str, shape: &[i64]) -> TensorInfo {
+            TensorInfo {
+                name: name.to_string(),
+                datatype: "FP32".to_string(),
+                shape: shape.to_vec(),
+            }
+        }
+
+        #[test]
+        fn keeps_the_one_batched_input_and_output() {
+            let (input, output) = (tensor("image", &[-1, 4]), tensor("logits", &[-1, 2]));
+
+            let info = ModelInfo::from_lists(vec![input.clone()], vec![output.clone()]);
+
+            assert_eq!(info.unwrap(), ModelInfo { input, output });
+        }
+
+        #[rstest]
+        #[case::no_input(
+            vec![],
+            vec![tensor("logits", &[-1, 2])],
+            "this server serves models with one input, this one has 0"
+        )]
+        #[case::two_inputs(
+            vec![tensor("image", &[-1, 4]), tensor("mask", &[-1, 4])],
+            vec![tensor("logits", &[-1, 2])],
+            "this server serves models with one input, this one has 2"
+        )]
+        #[case::fixed_batch(
+            vec![tensor("image", &[1, 4])],
+            vec![tensor("logits", &[-1, 2])],
+            "image: expected a dynamic batch then fixed dimensions [-1, ...], got [1, 4]"
+        )]
+        #[case::no_item_dims(
+            vec![tensor("image", &[-1])],
+            vec![tensor("logits", &[-1, 2])],
+            "image: expected a dynamic batch then fixed dimensions [-1, ...], got [-1]"
+        )]
+        #[case::dynamic_item_dim(
+            vec![tensor("image", &[-1, -1])],
+            vec![tensor("logits", &[-1, 2])],
+            "image: expected a dynamic batch then fixed dimensions [-1, ...], got [-1, -1]"
+        )]
+        fn rejects_a_signature_this_server_cannot_serve(
+            #[case] inputs: Vec<TensorInfo>,
+            #[case] outputs: Vec<TensorInfo>,
+            #[case] expected_error: &str,
+        ) {
+            let info = ModelInfo::from_lists(inputs, outputs);
+
+            assert_eq!(info.unwrap_err(), expected_error);
+        }
     }
 }

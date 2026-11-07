@@ -136,6 +136,8 @@ mod tests {
     mod split_outputs {
 
         use crate::backend::split_outputs;
+        use crate::model::{ModelInfo, TensorInfo};
+        use rstest::rstest;
 
         #[test]
         fn single_image_keeps_its_thousand_scores() {
@@ -161,37 +163,6 @@ mod tests {
         }
 
         #[test]
-        fn zero_batch_size_is_rejected() {
-            assert!(
-                split_outputs(&crate::model::ModelInfo::resnet().output, Vec::new(), 0).is_err()
-            );
-        }
-
-        #[test]
-        fn missing_scores_are_rejected() {
-            assert!(
-                split_outputs(
-                    &crate::model::ModelInfo::resnet().output,
-                    vec![0.0; 1999],
-                    2
-                )
-                .is_err()
-            );
-        }
-
-        #[test]
-        fn extra_scores_are_rejected() {
-            assert!(
-                split_outputs(
-                    &crate::model::ModelInfo::resnet().output,
-                    vec![0.0; 2001],
-                    2
-                )
-                .is_err()
-            );
-        }
-
-        #[test]
         fn follows_another_model_signature() {
             let probs = crate::model::ModelInfo::mnist().output;
             let scores: Vec<f32> = (0..20).map(|value| value as f32).collect();
@@ -207,13 +178,35 @@ mod tests {
             );
         }
 
-        #[test]
-        fn rejects_scores_sized_for_another_model() {
-            let probs = crate::model::ModelInfo::mnist().output;
+        #[rstest]
+        #[case::zero_batch_size(ModelInfo::resnet().output, vec![], 0, "batch size is zero")]
+        #[case::missing_scores(
+            ModelInfo::resnet().output,
+            vec![0.0; 1999],
+            2,
+            "buffer length is incorrect"
+        )]
+        #[case::extra_scores(
+            ModelInfo::resnet().output,
+            vec![0.0; 2001],
+            2,
+            "buffer length is incorrect"
+        )]
+        #[case::scores_sized_for_another_model(
+            ModelInfo::mnist().output,
+            vec![0.0; 2000],
+            2,
+            "buffer length is incorrect"
+        )]
+        fn rejects_scores_that_do_not_fill_the_batch(
+            #[case] output: TensorInfo,
+            #[case] scores: Vec<f32>,
+            #[case] batch_size: usize,
+            #[case] expected_error: &str,
+        ) {
+            let outputs = split_outputs(&output, scores, batch_size);
 
-            let outputs = split_outputs(&probs, vec![0.0; 2 * 1000], 2);
-
-            assert!(outputs.is_err());
+            assert_eq!(outputs.unwrap_err(), expected_error);
         }
     }
 
@@ -221,6 +214,8 @@ mod tests {
     mod pack_inputs {
 
         use crate::backend::pack_inputs;
+        use crate::model::{ModelInfo, TensorInfo};
+        use rstest::rstest;
 
         const IMAGE_SIZE: usize = 3 * 224 * 224;
 
@@ -253,45 +248,6 @@ mod tests {
         }
 
         #[test]
-        fn empty_batch_is_rejected() {
-            assert!(pack_inputs(&crate::model::ModelInfo::resnet().input, Vec::new()).is_err());
-        }
-
-        #[test]
-        fn short_image_is_rejected() {
-            assert!(
-                pack_inputs(
-                    &crate::model::ModelInfo::resnet().input,
-                    vec![vec![0.0; IMAGE_SIZE - 1]]
-                )
-                .is_err()
-            );
-        }
-
-        #[test]
-        fn oversized_image_is_rejected() {
-            assert!(
-                pack_inputs(
-                    &crate::model::ModelInfo::resnet().input,
-                    vec![vec![0.0; IMAGE_SIZE + 1]]
-                )
-                .is_err()
-            );
-        }
-
-        #[test]
-        fn valid_total_length_does_not_hide_invalid_individual_images() {
-            // The total fits two images, but neither individual image has the right size.
-            assert!(
-                pack_inputs(
-                    &crate::model::ModelInfo::resnet().input,
-                    vec![vec![0.0; IMAGE_SIZE - 1], vec![0.0; IMAGE_SIZE + 1],]
-                )
-                .is_err()
-            );
-        }
-
-        #[test]
         fn follows_another_model_signature() {
             let pixels = crate::model::ModelInfo::mnist().input;
 
@@ -306,13 +262,37 @@ mod tests {
             assert_eq!(packed.len(), 2 * 784);
         }
 
-        #[test]
-        fn rejects_an_image_sized_for_another_model() {
-            let pixels = crate::model::ModelInfo::mnist().input;
+        #[rstest]
+        #[case::empty_batch(ModelInfo::resnet().input, vec![], "inputs is empty")]
+        #[case::short_image(
+            ModelInfo::resnet().input,
+            vec![vec![0.0; IMAGE_SIZE - 1]],
+            "image size is incorrect"
+        )]
+        #[case::oversized_image(
+            ModelInfo::resnet().input,
+            vec![vec![0.0; IMAGE_SIZE + 1]],
+            "image size is incorrect"
+        )]
+        // The total fits two images, but neither individual image has the right size.
+        #[case::valid_total_with_invalid_images(
+            ModelInfo::resnet().input,
+            vec![vec![0.0; IMAGE_SIZE - 1], vec![0.0; IMAGE_SIZE + 1]],
+            "image size is incorrect"
+        )]
+        #[case::image_sized_for_another_model(
+            ModelInfo::mnist().input,
+            vec![vec![0.0; IMAGE_SIZE]],
+            "image size is incorrect"
+        )]
+        fn rejects_images_that_do_not_match_the_input(
+            #[case] input: TensorInfo,
+            #[case] images: Vec<Vec<f32>>,
+            #[case] expected_error: &str,
+        ) {
+            let packed = pack_inputs(&input, images);
 
-            let packed = pack_inputs(&pixels, vec![vec![0.0; IMAGE_SIZE]]);
-
-            assert!(packed.is_err());
+            assert_eq!(packed.unwrap_err(), expected_error);
         }
     }
 }
