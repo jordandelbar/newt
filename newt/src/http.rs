@@ -1,18 +1,36 @@
-use crate::model::Model;
 use axum::http::StatusCode;
 
 use crate::{
     AppState,
     engine::{InferError, Tensor, submit},
-    kserve::response::TensorMetadata,
-    model::TensorInfo,
 };
 
 mod request;
 mod response;
 
 use request::WireRequest;
-use response::{ErrorBody, ModelMetadata, ServerMetadata};
+use response::{Encoding, ErrorBody, ModelMetadata, ServerMetadata, TensorMetadata};
+
+pub(crate) fn app(state: AppState) -> axum::Router {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/v2/models/{name}/infer", post(model_infer))
+        .layer(axum::middleware::from_fn(crate::metrics::count_requests))
+        .route("/metrics", get(crate::metrics::metrics))
+        .route("/v2", get(server_metadata))
+        .route("/v2/health/live", get(live))
+        .route("/v2/health/ready", get(ready))
+        .route("/v2/models/{name}", get(model_metadata))
+        .route("/v2/models/{name}/ready", get(model_ready))
+        .route("/v2/repository/index", post(repository_index))
+        .route("/v2/repository/models/{name}/load", post(repository_load))
+        .route(
+            "/v2/repository/models/{name}/unload",
+            post(repository_unload),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)) // worst case ~25 chars per f32 x 150528 = 3.8 MB
+        .with_state(state)
+}
 
 pub(crate) async fn ready(
     axum::extract::State(state): axum::extract::State<AppState>,
@@ -70,47 +88,6 @@ struct InferRequest {
     encoding: Encoding,
 }
 
-enum Encoding {
-    Json,
-    Binary,
-}
-
-impl Encoding {
-    fn encode(
-        self,
-        model: &Model,
-        id: Option<String>,
-        logits: Vec<f32>,
-        output: &TensorInfo,
-    ) -> response::InferResponse {
-        let body = |data: Option<Vec<f32>>,
-                    parameters: Option<response::OutputTensorParameters>| {
-            response::ModelInferResponse {
-                model_name: model.name.clone(),
-                model_version: model.version.to_string(),
-                id,
-                outputs: vec![response::InferOutputTensor {
-                    name: output.name.clone(),
-                    shape: output.item_shape(),
-                    datatype: output.datatype.clone(),
-                    data,
-                    parameters,
-                }],
-            }
-        };
-        match self {
-            Encoding::Json => response::InferResponse::Json(body(Some(logits), None)),
-            Encoding::Binary => {
-                let bytes: Vec<u8> = logits.iter().flat_map(|f| f.to_le_bytes()).collect();
-                let parameters = response::OutputTensorParameters {
-                    binary_data_size: bytes.len(),
-                };
-                response::InferResponse::Binary(body(None, Some(parameters)), bytes)
-            }
-        }
-    }
-}
-
 impl axum::response::IntoResponse for InferError {
     fn into_response(self) -> axum::response::Response {
         let error = self.to_string();
@@ -142,15 +119,6 @@ pub(crate) async fn model_infer(
     Ok(request
         .encoding
         .encode(&model, request.id, logits, &info.output))
-}
-
-pub(crate) fn single_input<T>(inputs: Vec<T>) -> Result<T, InferError> {
-    if inputs.len() != 1 {
-        return Err(InferError::BadRequest(
-            "expected exactly one input".to_string(),
-        ));
-    }
-    Ok(inputs.into_iter().next().unwrap())
 }
 
 pub(crate) async fn repository_index(
@@ -187,49 +155,6 @@ pub(crate) async fn repository_unload(
     Ok(StatusCode::OK)
 }
 
-pub(crate) fn check_input(
-    expected: &TensorInfo,
-    name: &str,
-    datatype: &str,
-    shape: &[i64],
-) -> Result<(), InferError> {
-    if name != expected.name {
-        return Err(InferError::BadRequest(format!(
-            "wrong name. expected {}",
-            expected.name
-        )));
-    }
-    if datatype != expected.datatype {
-        return Err(InferError::BadRequest(format!(
-            "expected datatype {}, got {datatype}",
-            expected.datatype
-        )));
-    }
-    if shape != expected.item_shape() {
-        return Err(InferError::BadRequest(format!(
-            "wrong shape, expected {:?}",
-            expected.item_shape()
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn decode_image(expected: &TensorInfo, raw: &[u8]) -> Result<Tensor, InferError> {
-    let image_bytes = 4 * expected.item_len();
-    if raw.len() != image_bytes {
-        return Err(InferError::BadRequest(format!(
-            "expected {image_bytes} bytes, got {}",
-            raw.len()
-        )));
-    }
-    Ok(raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -238,7 +163,7 @@ mod tests {
     use tower::ServiceExt;
 
     async fn send(state: crate::AppState, request: Request<Body>) -> Response {
-        crate::app(state).oneshot(request).await.unwrap()
+        super::app(state).oneshot(request).await.unwrap()
     }
 
     async fn get(state: crate::AppState, path: &str) -> Response {

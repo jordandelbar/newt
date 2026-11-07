@@ -1,5 +1,5 @@
 use crate::engine::{InferError, Tensor, submit};
-use crate::kserve::{check_input, decode_image, single_input};
+use crate::input::{check_input, decode_image, single_input};
 use crate::model::TensorInfo;
 use crate::{AppState, EXTENSIONS, SERVER_NAME, SERVER_VERSION};
 

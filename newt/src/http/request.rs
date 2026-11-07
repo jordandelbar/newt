@@ -1,8 +1,9 @@
 use axum::body::Bytes;
 
-use super::{Encoding, InferRequest};
+use super::InferRequest;
+use super::response::Encoding;
 use crate::engine::InferError;
-use crate::kserve::{check_input, decode_image, single_input};
+use crate::input::{check_input, decode_image, single_input};
 use crate::model::ModelInfo;
 
 #[derive(serde::Deserialize)]

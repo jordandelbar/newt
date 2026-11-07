@@ -1,6 +1,6 @@
 use axum::response::IntoResponse;
 
-use crate::model::TensorInfo;
+use crate::model::{Model, TensorInfo};
 
 #[derive(serde::Serialize)]
 pub(crate) struct ServerMetadata {
@@ -88,6 +88,46 @@ impl IntoResponse for InferResponse {
                     ("content-type", "application/octet-stream".to_string()),
                 ];
                 (headers, out).into_response()
+            }
+        }
+    }
+}
+
+pub(super) enum Encoding {
+    Json,
+    Binary,
+}
+
+impl Encoding {
+    pub(super) fn encode(
+        self,
+        model: &Model,
+        id: Option<String>,
+        logits: Vec<f32>,
+        output: &TensorInfo,
+    ) -> InferResponse {
+        let body = |data: Option<Vec<f32>>, parameters: Option<OutputTensorParameters>| {
+            ModelInferResponse {
+                model_name: model.name.clone(),
+                model_version: model.version.to_string(),
+                id,
+                outputs: vec![InferOutputTensor {
+                    name: output.name.clone(),
+                    shape: output.item_shape(),
+                    datatype: output.datatype.clone(),
+                    data,
+                    parameters,
+                }],
+            }
+        };
+        match self {
+            Encoding::Json => InferResponse::Json(body(Some(logits), None)),
+            Encoding::Binary => {
+                let bytes: Vec<u8> = logits.iter().flat_map(|f| f.to_le_bytes()).collect();
+                let parameters = OutputTensorParameters {
+                    binary_data_size: bytes.len(),
+                };
+                InferResponse::Binary(body(None, Some(parameters)), bytes)
             }
         }
     }
