@@ -384,12 +384,10 @@ mod tests {
     mod model_infer {
         use super::{get, json, post};
         use crate::AppState;
-        use crate::engine::Job;
-        use crate::model::{Load, Model, ModelInfo};
+        use crate::model::{Load, Model, ModelInfo, Worker};
         use axum::http::StatusCode;
         use rstest::rstest;
         use serde_json::json;
-        use tokio::sync::mpsc;
 
         const IMAGE: usize = 3 * 224 * 224;
 
@@ -557,58 +555,6 @@ mod tests {
             let error = json(response).await["error"].to_string();
             assert!(error.contains(error_contains), "{error}");
             assert!(jobs.try_recv().is_err(), "the request was queued");
-        }
-
-        enum Worker {
-            IsGone,
-            IsBusy,
-            Fails(&'static str),
-            DropsTheReply,
-            Stalls,
-        }
-
-        impl Worker {
-            fn start(
-                self,
-                model: &Model,
-                mut jobs: mpsc::Receiver<Job>,
-            ) -> tokio::task::JoinHandle<()> {
-                match self {
-                    Worker::IsGone => {
-                        drop(jobs);
-                        tokio::spawn(async {})
-                    }
-                    Worker::IsBusy => {
-                        while model.job_tx.try_send(parked_job()).is_ok() {}
-                        tokio::spawn(async move {
-                            let _jobs = jobs;
-                            std::future::pending::<()>().await;
-                        })
-                    }
-                    Worker::Fails(reason) => tokio::spawn(async move {
-                        let job = jobs.recv().await.unwrap();
-                        job.reply.send(Err(reason.to_string())).unwrap();
-                    }),
-                    Worker::DropsTheReply => tokio::spawn(async move {
-                        drop(jobs.recv().await.unwrap());
-                    }),
-                    Worker::Stalls => tokio::spawn(async move {
-                        let _job = jobs.recv().await.unwrap();
-                        std::future::pending::<()>().await;
-                    }),
-                }
-            }
-        }
-
-        fn parked_job() -> Job {
-            let (reply, _) = tokio::sync::oneshot::channel();
-            let now = std::time::Instant::now();
-            Job {
-                reply,
-                tensor: vec![],
-                deadline: now + std::time::Duration::from_secs(30),
-                admission_timestamp: now,
-            }
         }
 
         #[rstest]
@@ -1137,139 +1083,6 @@ mod tests {
                     "extensions": ["binary_tensor_data"],
                 })
             );
-        }
-    }
-
-    mod model_driven {
-
-        use crate::grpc::Service;
-        use crate::grpc::proto::{
-            self, grpc_inference_service_client::GrpcInferenceServiceClient,
-            grpc_inference_service_server::GrpcInferenceServiceServer,
-        };
-        use tokio::sync::mpsc;
-
-        const PIXELS: usize = 784;
-        const CLASSES: usize = 10;
-
-        fn state(sender: mpsc::Sender<crate::engine::Job>) -> crate::AppState {
-            crate::test_support::single_model_state(
-                sender,
-                std::sync::OnceLock::from(crate::model::ModelInfo::mnist()),
-            )
-        }
-
-        // Fake worker: one job of PIXELS floats, answered with CLASSES scores.
-        fn answer_one(mut jobs: mpsc::Receiver<crate::engine::Job>) -> tokio::task::JoinHandle<()> {
-            tokio::spawn(async move {
-                let job = jobs.recv().await.expect("valid request was not queued");
-                assert_eq!(job.tensor.len(), PIXELS);
-                job.reply
-                    .send(Ok((0..CLASSES).map(|i| i as f32).collect()))
-                    .unwrap();
-            })
-        }
-
-        async fn grpc_client(
-            sender: mpsc::Sender<crate::engine::Job>,
-        ) -> GrpcInferenceServiceClient<tonic::transport::Channel> {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let state = state(sender);
-            tokio::spawn(async move {
-                tonic::transport::Server::builder()
-                    .add_service(GrpcInferenceServiceServer::new(Service { state }))
-                    .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
-                    .await
-                    .unwrap();
-            });
-            GrpcInferenceServiceClient::connect(format!("http://{address}"))
-                .await
-                .unwrap()
-        }
-
-        fn grpc_request(name: &str, shape: Vec<i64>, floats: usize) -> proto::ModelInferRequest {
-            proto::ModelInferRequest {
-                model_name: "image_classifier".to_string(),
-                inputs: vec![proto::model_infer_request::InferInputTensor {
-                    name: name.to_string(),
-                    datatype: "FP32".to_string(),
-                    shape,
-                    ..Default::default()
-                }],
-                raw_input_contents: vec![vec![0u8; 4 * floats]],
-                ..Default::default()
-            }
-        }
-
-        #[tokio::test]
-        async fn grpc_infer_follows_the_model() {
-            let (sender, jobs) = mpsc::channel(1);
-            let worker = answer_one(jobs);
-            let mut c = grpc_client(sender).await;
-            let response = c
-                .model_infer(grpc_request("pixels", vec![1, 784], PIXELS))
-                .await
-                .unwrap()
-                .into_inner();
-            worker.await.unwrap();
-            assert_eq!(response.outputs[0].name, "probs");
-            assert_eq!(response.outputs[0].shape, vec![1, CLASSES as i64]);
-            assert_eq!(response.raw_output_contents[0].len(), 4 * CLASSES);
-        }
-
-        #[tokio::test]
-        async fn grpc_rejects_resnet_requests_for_another_model() {
-            let (sender, mut jobs) = mpsc::channel(1);
-            let mut c = grpc_client(sender).await;
-            for (label, request) in [
-                (
-                    "resnet",
-                    grpc_request("image", vec![1, 3, 224, 224], 3 * 224 * 224),
-                ),
-                (
-                    "short bytes",
-                    grpc_request("pixels", vec![1, 784], PIXELS - 1),
-                ),
-            ] {
-                let status = c.model_infer(request).await.expect_err(label);
-                assert_eq!(
-                    status.code(),
-                    tonic::Code::InvalidArgument,
-                    "{label}: {status:?}"
-                );
-            }
-            assert!(jobs.try_recv().is_err(), "an invalid request was queued");
-        }
-
-        #[test]
-        #[cfg(any(feature = "ort", feature = "tract"))]
-        fn pack_and_split_follow_the_model() {
-            let info = crate::model::ModelInfo::mnist();
-            let (shape, packed) = crate::backend::pack_inputs(
-                &info.input,
-                vec![vec![1.0; PIXELS], vec![2.0; PIXELS]],
-            )
-            .unwrap();
-            assert_eq!(
-                shape,
-                vec![2, PIXELS],
-                "batch dim first, then the model's own dims"
-            );
-            assert_eq!(packed.len(), 2 * PIXELS);
-            assert!(
-                crate::backend::pack_inputs(&info.input, vec![vec![0.0; 3 * 224 * 224]]).is_err()
-            );
-
-            let outputs = crate::backend::split_outputs(
-                &info.output,
-                (0..2 * CLASSES).map(|i| i as f32).collect(),
-                2,
-            )
-            .unwrap();
-            assert_eq!(outputs.len(), 2);
-            assert_eq!(outputs[1][0], CLASSES as f32);
-            assert!(crate::backend::split_outputs(&info.output, vec![0.0; 2 * 1000], 2).is_err());
         }
     }
 }

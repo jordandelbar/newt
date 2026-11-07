@@ -153,7 +153,7 @@ mod tests {
             let mut options = RunOptions::new().unwrap();
             options.enable_profiling(&prefix).unwrap();
             let (shape, data) = pack_inputs(
-                &crate::test_support::resnet_info().input,
+                &crate::model::ModelInfo::resnet().input,
                 vec![vec![0.0; 3 * 224 * 224]],
             )
             .unwrap();

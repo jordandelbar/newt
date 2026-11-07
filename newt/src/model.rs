@@ -169,6 +169,62 @@ impl Model {
     }
 }
 
+/// What a fake pipeline does with the jobs a `Model::stub` queues.
+#[cfg(test)]
+pub(crate) enum Worker {
+    IsGone,
+    IsBusy,
+    Fails(&'static str),
+    DropsTheReply,
+    Stalls,
+}
+
+#[cfg(test)]
+impl Worker {
+    pub(crate) fn start(
+        self,
+        model: &Model,
+        mut jobs: tokio::sync::mpsc::Receiver<Job>,
+    ) -> tokio::task::JoinHandle<()> {
+        match self {
+            Worker::IsGone => {
+                drop(jobs);
+                tokio::spawn(async {})
+            }
+            Worker::IsBusy => {
+                while model.job_tx.try_send(parked_job()).is_ok() {}
+                tokio::spawn(async move {
+                    let _jobs = jobs;
+                    std::future::pending::<()>().await;
+                })
+            }
+            Worker::Fails(reason) => tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                job.reply.send(Err(reason.to_string())).unwrap();
+            }),
+            Worker::DropsTheReply => tokio::spawn(async move {
+                drop(jobs.recv().await.unwrap());
+            }),
+            Worker::Stalls => tokio::spawn(async move {
+                let _job = jobs.recv().await.unwrap();
+                std::future::pending::<()>().await;
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+fn parked_job() -> Job {
+    let (reply, _) = tokio::sync::oneshot::channel();
+    let now = std::time::Instant::now();
+    Job {
+        reply,
+        tensor: vec![],
+        deadline: now + std::time::Duration::from_secs(30),
+        admission_timestamp: now,
+    }
+}
+
 #[cfg(test)]
 impl ModelInfo {
     pub(crate) fn resnet() -> Self {

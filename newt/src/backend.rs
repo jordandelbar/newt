@@ -4,7 +4,7 @@ use crate::model::{ModelInfo, TensorInfo};
 #[cfg(feature = "ort")]
 mod onnxruntime;
 
-#[cfg(feature = "tract")]
+#[cfg(all(feature = "tract", not(feature = "ort")))]
 mod tract;
 
 #[cfg(feature = "tensorrt")]
@@ -13,7 +13,7 @@ mod tensorrt;
 #[cfg(feature = "ort")]
 pub use onnxruntime::OrtInstance;
 
-#[cfg(feature = "tract")]
+#[cfg(all(feature = "tract", not(feature = "ort")))]
 pub use tract::TractInstance;
 
 #[cfg(feature = "tensorrt")]
@@ -142,7 +142,7 @@ mod tests {
             let scores: Vec<f32> = (0..1000).map(|value| value as f32).collect();
             let expected = scores.clone();
             let outputs =
-                split_outputs(&crate::test_support::resnet_info().output, scores, 1).unwrap();
+                split_outputs(&crate::model::ModelInfo::resnet().output, scores, 1).unwrap();
             assert_eq!(outputs, vec![expected]);
         }
 
@@ -150,7 +150,7 @@ mod tests {
         fn multiple_images_keep_row_order_and_all_scores() {
             let scores: Vec<f32> = (0..3000).map(|value| value as f32).collect();
             let outputs =
-                split_outputs(&crate::test_support::resnet_info().output, scores, 3).unwrap();
+                split_outputs(&crate::model::ModelInfo::resnet().output, scores, 3).unwrap();
             assert_eq!(outputs.len(), 3);
             for (row, scores) in outputs.iter().enumerate() {
                 assert_eq!(scores.len(), 1000);
@@ -163,7 +163,7 @@ mod tests {
         #[test]
         fn zero_batch_size_is_rejected() {
             assert!(
-                split_outputs(&crate::test_support::resnet_info().output, Vec::new(), 0).is_err()
+                split_outputs(&crate::model::ModelInfo::resnet().output, Vec::new(), 0).is_err()
             );
         }
 
@@ -171,7 +171,7 @@ mod tests {
         fn missing_scores_are_rejected() {
             assert!(
                 split_outputs(
-                    &crate::test_support::resnet_info().output,
+                    &crate::model::ModelInfo::resnet().output,
                     vec![0.0; 1999],
                     2
                 )
@@ -183,12 +183,37 @@ mod tests {
         fn extra_scores_are_rejected() {
             assert!(
                 split_outputs(
-                    &crate::test_support::resnet_info().output,
+                    &crate::model::ModelInfo::resnet().output,
                     vec![0.0; 2001],
                     2
                 )
                 .is_err()
             );
+        }
+
+        #[test]
+        fn follows_another_model_signature() {
+            let probs = crate::model::ModelInfo::mnist().output;
+            let scores: Vec<f32> = (0..20).map(|value| value as f32).collect();
+
+            let outputs = split_outputs(&probs, scores, 2).unwrap();
+
+            assert_eq!(
+                outputs,
+                vec![
+                    (0..10).map(|v| v as f32).collect::<Vec<_>>(),
+                    (10..20).map(|v| v as f32).collect()
+                ]
+            );
+        }
+
+        #[test]
+        fn rejects_scores_sized_for_another_model() {
+            let probs = crate::model::ModelInfo::mnist().output;
+
+            let outputs = split_outputs(&probs, vec![0.0; 2 * 1000], 2);
+
+            assert!(outputs.is_err());
         }
     }
 
@@ -204,7 +229,7 @@ mod tests {
             let input: Vec<f32> = (0..IMAGE_SIZE).map(|n| n as f32).collect();
             let expected = input.clone();
             let (shape, packed) =
-                pack_inputs(&crate::test_support::resnet_info().input, vec![input]).unwrap();
+                pack_inputs(&crate::model::ModelInfo::resnet().input, vec![input]).unwrap();
             assert_eq!(shape, [1, 3, 224, 224]);
             assert_eq!(packed, expected);
         }
@@ -212,7 +237,7 @@ mod tests {
         #[test]
         fn multiple_images_are_concatenated_in_request_order() {
             let (shape, packed) = pack_inputs(
-                &crate::test_support::resnet_info().input,
+                &crate::model::ModelInfo::resnet().input,
                 vec![
                     vec![1.0; IMAGE_SIZE],
                     vec![2.0; IMAGE_SIZE],
@@ -229,14 +254,14 @@ mod tests {
 
         #[test]
         fn empty_batch_is_rejected() {
-            assert!(pack_inputs(&crate::test_support::resnet_info().input, Vec::new()).is_err());
+            assert!(pack_inputs(&crate::model::ModelInfo::resnet().input, Vec::new()).is_err());
         }
 
         #[test]
         fn short_image_is_rejected() {
             assert!(
                 pack_inputs(
-                    &crate::test_support::resnet_info().input,
+                    &crate::model::ModelInfo::resnet().input,
                     vec![vec![0.0; IMAGE_SIZE - 1]]
                 )
                 .is_err()
@@ -247,7 +272,7 @@ mod tests {
         fn oversized_image_is_rejected() {
             assert!(
                 pack_inputs(
-                    &crate::test_support::resnet_info().input,
+                    &crate::model::ModelInfo::resnet().input,
                     vec![vec![0.0; IMAGE_SIZE + 1]]
                 )
                 .is_err()
@@ -259,11 +284,35 @@ mod tests {
             // The total fits two images, but neither individual image has the right size.
             assert!(
                 pack_inputs(
-                    &crate::test_support::resnet_info().input,
+                    &crate::model::ModelInfo::resnet().input,
                     vec![vec![0.0; IMAGE_SIZE - 1], vec![0.0; IMAGE_SIZE + 1],]
                 )
                 .is_err()
             );
+        }
+
+        #[test]
+        fn follows_another_model_signature() {
+            let pixels = crate::model::ModelInfo::mnist().input;
+
+            let (shape, packed) =
+                pack_inputs(&pixels, vec![vec![1.0; 784], vec![2.0; 784]]).unwrap();
+
+            assert_eq!(
+                shape,
+                [2, 784],
+                "batch dim first, then the model's own dims"
+            );
+            assert_eq!(packed.len(), 2 * 784);
+        }
+
+        #[test]
+        fn rejects_an_image_sized_for_another_model() {
+            let pixels = crate::model::ModelInfo::mnist().input;
+
+            let packed = pack_inputs(&pixels, vec![vec![0.0; IMAGE_SIZE]]);
+
+            assert!(packed.is_err());
         }
     }
 }
