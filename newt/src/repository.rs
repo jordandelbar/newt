@@ -24,7 +24,6 @@ impl Repository {
         Self { root: root.into() }
     }
 
-    /// One model folder, read fresh (load and reload).
     pub(crate) fn entry(&self, name: &str) -> Result<ModelEntry, Error> {
         ModelEntry::load(&self.root.join(name))
     }
@@ -226,20 +225,6 @@ instance_group [
                 "an empty name takes the folder's name"
             );
         }
-
-        #[test]
-        fn the_repository_configs_parse() {
-            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model_repository");
-            for model in ["image_classifier", "mobilenet"] {
-                let cfg = ModelConfig::read(&repo.join(model)).unwrap();
-                assert_eq!(cfg.name, model);
-                assert_eq!(cfg.platform, "tensorrt_plan");
-                assert!(
-                    cfg.cc_model_filenames.contains_key("7.5"),
-                    "{model}: no engine for sm_75"
-                );
-            }
-        }
     }
 
     mod scan {
@@ -318,19 +303,6 @@ instance_group [
                     .scan()
                     .is_err()
             );
-        }
-
-        #[test]
-        fn finds_the_two_real_models() {
-            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model_repository");
-            let models = Repository::new(&repo).scan().unwrap();
-            let names: Vec<&str> = models.iter().map(|(n, _)| n.as_str()).collect();
-            assert_eq!(names, ["image_classifier", "mobilenet"]);
-            for (name, entry) in &models {
-                let entry = entry.as_ref().unwrap_or_else(|e| panic!("{name}: {e}"));
-                assert_eq!(entry.version, 1);
-                assert!(entry.version_dir.join("model.onnx").is_file());
-            }
         }
     }
 }

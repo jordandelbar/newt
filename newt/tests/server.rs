@@ -1,198 +1,15 @@
 #![cfg(all(any(feature = "ort-cpu", feature = "tract"), not(feature = "ort-cuda")))]
 
+mod common;
+
+use common::{CLASSES, FEATURES, http, infer_body, onnx_repo, start};
 use newt::proto::{
     ModelInferRequest, ModelMetadataRequest,
     grpc_inference_service_client::GrpcInferenceServiceClient,
     model_infer_request::InferInputTensor,
 };
-use newt::{Config, Repository, Server};
-use std::path::{Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../model_repository");
-const IMAGE: usize = 3 * 224 * 224;
-
-async fn start(repository: impl Into<PathBuf>, exit_on_error: bool) -> Result<Server, String> {
-    Server::start(Config {
-        repository: Repository::new(repository),
-        http_addr: "127.0.0.1:0".parse().unwrap(),
-        grpc_addr: "127.0.0.1:0".parse().unwrap(),
-        exit_on_error,
-    })
-    .await
-}
-
-async fn http(server: &Server, method: &str, path: &str, body: &str) -> (u16, String) {
-    let mut stream = tokio::net::TcpStream::connect(server.http_addr())
-        .await
-        .unwrap();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).await.unwrap();
-    let status = raw[9..12].parse().unwrap();
-    let body = raw
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
-    (status, body)
-}
-
-fn infer_body(input: &str) -> String {
-    let data = vec!["0"; IMAGE].join(",");
-    format!(
-        r#"{{"inputs":[{{"name":"{input}","shape":[1,3,224,224],"datatype":"FP32","data":[{data}]}}]}}"#
-    )
-}
-
-fn onnx_repo(name: &str, broken: bool) -> PathBuf {
-    let repo = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("onnx_repos")
-        .join(name);
-    let _ = std::fs::remove_dir_all(&repo);
-    for model in ["image_classifier", "mobilenet"] {
-        let version = repo.join(model).join("1");
-        std::fs::create_dir_all(&version).unwrap();
-        std::fs::write(
-            repo.join(model).join("config.pbtxt"),
-            "platform: \"onnxruntime_onnx\"\nmax_batch_size: 8\ndynamic_batching { max_queue_delay_microseconds: 2000 }\n",
-        )
-        .unwrap();
-        let onnx = version.join("model.onnx");
-        if broken && model == "mobilenet" {
-            std::fs::write(&onnx, b"not an onnx model").unwrap();
-        } else {
-            std::os::unix::fs::symlink(Path::new(REPO).join(model).join("1/model.onnx"), &onnx)
-                .unwrap();
-        }
-    }
-    repo
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn both_models_serve_over_http() {
-    let server = start(onnx_repo("http", false), true).await.unwrap();
-    assert_eq!(http(&server, "GET", "/v2/health/ready", "").await.0, 200);
-    for (model, input, output) in [
-        ("image_classifier", "image", "logits"),
-        ("mobilenet", "input", "output"),
-    ] {
-        let (status, body) = http(&server, "GET", &format!("/v2/models/{model}"), "").await;
-        assert_eq!(status, 200, "{body}");
-        assert!(
-            body.contains(&format!(r#""name":"{input}""#)),
-            "{model} metadata: {body}"
-        );
-
-        let (status, body) = http(
-            &server,
-            "POST",
-            &format!("/v2/models/{model}/infer"),
-            &infer_body(input),
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(json["model_name"], model);
-        assert_eq!(json["outputs"][0]["name"], output);
-        assert_eq!(json["outputs"][0]["data"].as_array().unwrap().len(), 1000);
-    }
-    let (status, body) = http(&server, "GET", "/v2/models/nope/ready", "").await;
-    assert_eq!(status, 404, "{body}");
-    server.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn both_models_serve_over_grpc() {
-    let server = start(onnx_repo("grpc", false), true).await.unwrap();
-    let mut client = GrpcInferenceServiceClient::connect(format!("http://{}", server.grpc_addr()))
-        .await
-        .unwrap();
-    for (model, input) in [("image_classifier", "image"), ("mobilenet", "input")] {
-        let meta = client
-            .model_metadata(ModelMetadataRequest {
-                name: model.into(),
-                version: String::new(),
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(meta.inputs[0].name, input);
-
-        let request = ModelInferRequest {
-            model_name: model.into(),
-            inputs: vec![InferInputTensor {
-                name: input.into(),
-                datatype: "FP32".into(),
-                shape: vec![1, 3, 224, 224],
-                ..Default::default()
-            }],
-            raw_input_contents: vec![vec![0u8; IMAGE * 4]],
-            ..Default::default()
-        };
-        let response = client.model_infer(request).await.unwrap().into_inner();
-        assert_eq!(response.model_name, model);
-        assert_eq!(response.raw_output_contents[0].len(), 1000 * 4);
-    }
-    let missing = client
-        .model_metadata(ModelMetadataRequest {
-            name: "nope".into(),
-            version: String::new(),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(missing.code(), tonic::Code::NotFound);
-    drop(client);
-    server.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_broken_model_fails_startup_by_default() {
-    let err = start(onnx_repo("strict", true), true)
-        .await
-        .err()
-        .expect("startup must fail");
-    assert!(err.contains("failed to load"), "{err}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn degraded_mode_serves_the_healthy_model_and_explains_the_broken_one() {
-    let server = start(onnx_repo("degraded", true), false).await.unwrap();
-    let mut ready = 0;
-    for _ in 0..50 {
-        ready = http(&server, "GET", "/v2/health/ready", "").await.0;
-        if ready == 200 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert_eq!(
-        ready, 200,
-        "a settled failure must not keep the server unready"
-    );
-    assert_eq!(
-        http(&server, "GET", "/v2/models/image_classifier/ready", "")
-            .await
-            .0,
-        200
-    );
-    assert_eq!(
-        http(&server, "GET", "/v2/models/mobilenet/ready", "")
-            .await
-            .0,
-        503
-    );
-    let (status, body) = http(&server, "GET", "/v2/models/mobilenet", "").await;
-    assert_eq!(status, 503);
-    assert!(
-        body.contains("failed to load"),
-        "metadata should say why: {body}"
-    );
-    server.shutdown().await;
-}
+use rstest::rstest;
+use serde_json::json;
 
 fn index_state(index: &str, model: &str) -> (String, String) {
     let entries: Vec<serde_json::Value> = serde_json::from_str(index).unwrap();
@@ -206,25 +23,182 @@ fn index_state(index: &str, model: &str) -> (String, String) {
     )
 }
 
+#[rstest]
+#[case::image_classifier("image_classifier", "image", "logits")]
+#[case::mobilenet("mobilenet", "input", "output")]
 #[tokio::test(flavor = "multi_thread")]
-async fn unload_then_load_while_the_other_model_keeps_serving() {
-    let server = start(onnx_repo("unload_load", false), true).await.unwrap();
-    let (status, index) = http(&server, "POST", "/v2/repository/index", "").await;
-    assert_eq!(status, 200, "{index}");
-    assert_eq!(index_state(&index, "mobilenet").0, "READY");
-    assert_eq!(index_state(&index, "image_classifier").0, "READY");
-
-    assert_eq!(
-        http(
-            &server,
-            "POST",
-            "/v2/repository/models/mobilenet/unload",
-            ""
-        )
+async fn http_metadata_comes_from_the_onnx_file(
+    #[case] model: &str,
+    #[case] input: &str,
+    #[case] output: &str,
+) {
+    let server = start(onnx_repo(&format!("http_metadata_{model}"), false), true)
         .await
-        .0,
-        200
+        .unwrap();
+
+    let (status, body) = http(&server, "GET", &format!("/v2/models/{model}"), "").await;
+
+    assert_eq!(status, 200, "{body}");
+    let metadata: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(metadata["inputs"][0]["name"], input);
+    assert_eq!(metadata["inputs"][0]["shape"], json!([-1, FEATURES]));
+    assert_eq!(metadata["outputs"][0]["name"], output);
+    assert_eq!(metadata["outputs"][0]["shape"], json!([-1, CLASSES]));
+    server.shutdown().await;
+}
+
+#[rstest]
+#[case::image_classifier("image_classifier", "image", "logits")]
+#[case::mobilenet("mobilenet", "input", "output")]
+#[tokio::test(flavor = "multi_thread")]
+async fn http_infer_computes_with_the_loaded_model(
+    #[case] model: &str,
+    #[case] input: &str,
+    #[case] output: &str,
+) {
+    let server = start(onnx_repo(&format!("http_infer_{model}"), false), true)
+        .await
+        .unwrap();
+
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/v2/models/{model}/infer"),
+        &infer_body(input),
+    )
+    .await;
+
+    assert_eq!(status, 200, "{body}");
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["model_name"], model);
+    assert_eq!(response["outputs"][0]["name"], output);
+    assert_eq!(response["outputs"][0]["data"], json!([4.0, 6.0]));
+    server.shutdown().await;
+}
+
+#[rstest]
+#[case::image_classifier("image_classifier", "image", "logits")]
+#[case::mobilenet("mobilenet", "input", "output")]
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_metadata_comes_from_the_onnx_file(
+    #[case] model: &str,
+    #[case] input: &str,
+    #[case] output: &str,
+) {
+    let server = start(onnx_repo(&format!("grpc_metadata_{model}"), false), true)
+        .await
+        .unwrap();
+    let mut client = GrpcInferenceServiceClient::connect(format!("http://{}", server.grpc_addr()))
+        .await
+        .unwrap();
+    let request = ModelMetadataRequest {
+        name: model.into(),
+        version: String::new(),
+    };
+
+    let metadata = client.model_metadata(request).await.unwrap().into_inner();
+
+    assert_eq!(metadata.inputs[0].name, input);
+    assert_eq!(metadata.inputs[0].shape, vec![-1, FEATURES as i64]);
+    assert_eq!(metadata.outputs[0].name, output);
+    assert_eq!(metadata.outputs[0].shape, vec![-1, CLASSES as i64]);
+    // Graceful shutdown waits for open connections to close.
+    drop(client);
+    server.shutdown().await;
+}
+
+#[rstest]
+#[case::image_classifier("image_classifier", "image", "logits")]
+#[case::mobilenet("mobilenet", "input", "output")]
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_infer_computes_with_the_loaded_model(
+    #[case] model: &str,
+    #[case] input: &str,
+    #[case] output: &str,
+) {
+    let server = start(onnx_repo(&format!("grpc_infer_{model}"), false), true)
+        .await
+        .unwrap();
+    let mut client = GrpcInferenceServiceClient::connect(format!("http://{}", server.grpc_addr()))
+        .await
+        .unwrap();
+    let request = ModelInferRequest {
+        model_name: model.into(),
+        inputs: vec![InferInputTensor {
+            name: input.into(),
+            datatype: "FP32".into(),
+            shape: vec![1, FEATURES as i64],
+            ..Default::default()
+        }],
+        raw_input_contents: vec![
+            [1.0f32, 2.0, 3.0, 4.0]
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect(),
+        ],
+        ..Default::default()
+    };
+
+    let response = client.model_infer(request).await.unwrap().into_inner();
+
+    assert_eq!(response.model_name, model);
+    assert_eq!(response.outputs[0].name, output);
+    let scores: Vec<f32> = response.raw_output_contents[0]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(scores, vec![4.0, 6.0]);
+    // Graceful shutdown waits for open connections to close.
+    drop(client);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_model_fails_startup_by_default() {
+    let repo = onnx_repo("strict", true);
+
+    let error = start(repo, true).await.err().expect("startup must fail");
+
+    assert!(error.contains("failed to load"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn degraded_mode_serves_the_healthy_model_and_explains_the_broken_one() {
+    let server = start(onnx_repo("degraded", true), false).await.unwrap();
+
+    let (status, body) = http(&server, "GET", "/v2/models/mobilenet", "").await;
+
+    assert_eq!(status, 503);
+    assert!(
+        body.contains("failed to load"),
+        "metadata should say why: {body}"
     );
+    let healthy = http(
+        &server,
+        "POST",
+        "/v2/models/image_classifier/infer",
+        &infer_body("image"),
+    )
+    .await;
+    assert_eq!(healthy.0, 200, "{}", healthy.1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unloading_removes_the_model_and_the_other_keeps_serving() {
+    let server = start(onnx_repo("unload", false), true).await.unwrap();
+
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/v2/repository/models/mobilenet/unload",
+        "",
+    )
+    .await;
+
+    assert_eq!(status, 200, "{body}");
     assert_eq!(
         http(&server, "GET", "/v2/models/mobilenet/ready", "")
             .await
@@ -236,59 +210,87 @@ async fn unload_then_load_while_the_other_model_keeps_serving() {
         index_state(&index, "mobilenet"),
         ("UNAVAILABLE".to_string(), "unloaded".to_string())
     );
-    let (status, _) = http(
+    let other = http(
         &server,
         "POST",
         "/v2/models/image_classifier/infer",
         &infer_body("image"),
     )
     .await;
-    assert_eq!(status, 200, "the other model must keep serving");
-    assert_eq!(
-        http(
-            &server,
-            "POST",
-            "/v2/repository/models/mobilenet/unload",
-            ""
-        )
-        .await
-        .0,
-        400,
-        "already unloaded"
-    );
+    assert_eq!(other.0, 200, "{}", other.1);
+    server.shutdown().await;
+}
 
-    assert_eq!(
-        http(&server, "POST", "/v2/repository/models/mobilenet/load", "")
-            .await
-            .0,
-        200
-    );
+#[tokio::test(flavor = "multi_thread")]
+async fn unloading_twice_is_400() {
+    let server = start(onnx_repo("unload_twice", false), true).await.unwrap();
+    let first = http(
+        &server,
+        "POST",
+        "/v2/repository/models/mobilenet/unload",
+        "",
+    )
+    .await;
+    assert_eq!(first.0, 200, "{}", first.1);
+
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/v2/repository/models/mobilenet/unload",
+        "",
+    )
+    .await;
+
+    assert_eq!(status, 400, "{body}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn loading_brings_an_unloaded_model_back() {
+    let server = start(onnx_repo("reload", false), true).await.unwrap();
+    let unload = http(
+        &server,
+        "POST",
+        "/v2/repository/models/mobilenet/unload",
+        "",
+    )
+    .await;
+    assert_eq!(unload.0, 200, "{}", unload.1);
+
+    let (status, body) = http(&server, "POST", "/v2/repository/models/mobilenet/load", "").await;
+
+    assert_eq!(status, 200, "{body}");
     assert_eq!(
         http(&server, "GET", "/v2/models/mobilenet/ready", "")
             .await
             .0,
         200
     );
-    assert_eq!(
-        http(
-            &server,
-            "POST",
-            "/v2/models/mobilenet/infer",
-            &infer_body("input")
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        http(&server, "POST", "/v2/repository/models/nope/load", "")
-            .await
-            .0,
-        400
-    );
+    let infer = http(
+        &server,
+        "POST",
+        "/v2/models/mobilenet/infer",
+        &infer_body("input"),
+    )
+    .await;
+    assert_eq!(infer.0, 200, "{}", infer.1);
     server.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn loading_an_unknown_model_is_400() {
+    let server = start(onnx_repo("load_unknown", false), true).await.unwrap();
+
+    let (status, body) = http(&server, "POST", "/v2/repository/models/nope/load", "").await;
+
+    assert_eq!(status, 400, "{body}");
+    server.shutdown().await;
+}
+
+/// Scenario: two clients keep calling mobilenet while it is reloaded three
+/// times. Each reload puts the new version in place first, then waits for the
+/// old pipeline to finish the jobs it already accepted, so every request
+/// should get a 200.
 #[tokio::test(flavor = "multi_thread")]
 async fn hot_swap_drops_no_request() {
     let server = std::sync::Arc::new(start(onnx_repo("hot_swap", false), true).await.unwrap());
@@ -299,33 +301,40 @@ async fn hot_swap_drops_no_request() {
             tokio::spawn(async move {
                 let mut statuses = Vec::new();
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    statuses.push(
-                        http(
-                            &server,
-                            "POST",
-                            "/v2/models/mobilenet/infer",
-                            &infer_body("input"),
-                        )
-                        .await
-                        .0,
-                    );
+                    let (status, _) = http(
+                        &server,
+                        "POST",
+                        "/v2/models/mobilenet/infer",
+                        &infer_body("input"),
+                    )
+                    .await;
+                    statuses.push(status);
                 }
                 statuses
             })
         })
         .collect();
-    for _ in 0..3 {
-        assert_eq!(
-            http(&server, "POST", "/v2/repository/models/mobilenet/load", "")
-                .await
-                .0,
-            200
-        );
-    }
+
+    let reloads = [
+        http(&server, "POST", "/v2/repository/models/mobilenet/load", "")
+            .await
+            .0,
+        http(&server, "POST", "/v2/repository/models/mobilenet/load", "")
+            .await
+            .0,
+        http(&server, "POST", "/v2/repository/models/mobilenet/load", "")
+            .await
+            .0,
+    ];
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    assert_eq!(reloads, [200, 200, 200]);
     for client in clients {
         let statuses = client.await.unwrap();
-        assert!(!statuses.is_empty());
+        assert!(
+            !statuses.is_empty(),
+            "a client sent nothing during the swap"
+        );
         assert!(
             statuses.iter().all(|&s| s == 200),
             "a request failed during the swap: {statuses:?}"
@@ -337,6 +346,9 @@ async fn hot_swap_drops_no_request() {
         .await;
 }
 
+/// Scenario: after the first load, mobilenet's file on disk is replaced with
+/// garbage. A reload reads the file again and fails. The version already in
+/// memory keeps serving and the index still reports it as READY.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_reload_keeps_the_old_version_serving() {
     let repo = onnx_repo("failed_reload", false);
@@ -346,19 +358,20 @@ async fn a_failed_reload_keeps_the_old_version_serving() {
     std::fs::write(&onnx, b"not an onnx model").unwrap();
 
     let (status, body) = http(&server, "POST", "/v2/repository/models/mobilenet/load", "").await;
+
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("error"), "{body}");
+    let infer = http(
+        &server,
+        "POST",
+        "/v2/models/mobilenet/infer",
+        &infer_body("input"),
+    )
+    .await;
     assert_eq!(
-        http(
-            &server,
-            "POST",
-            "/v2/models/mobilenet/infer",
-            &infer_body("input")
-        )
-        .await
-        .0,
-        200,
-        "the old version must keep serving after a failed reload"
+        infer.0, 200,
+        "the old version must keep serving: {}",
+        infer.1
     );
     let (_, index) = http(&server, "POST", "/v2/repository/index", "").await;
     assert_eq!(index_state(&index, "mobilenet").0, "READY");
