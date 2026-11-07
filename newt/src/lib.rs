@@ -9,8 +9,6 @@ mod models;
 mod onnx;
 mod repository;
 mod server;
-#[cfg(test)]
-mod test_support;
 
 mod grpc;
 
