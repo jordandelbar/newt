@@ -1,0 +1,37 @@
+commit-msg:
+  commands:
+    commitlint:
+      run: commitlint --edit {1}
+
+# Tests and coverage belong in justfile and CI, never in Git hooks.
+pre-push:
+  commands:
+    fmt:
+      skip:
+        - run: test ! -f Cargo.toml
+      run: cargo fmt --all --check
+    clippy:
+      skip:
+        - run: test ! -f Cargo.toml
+      run: >-
+        cargo clippy --workspace --all-targets --locked --
+        -D warnings
+        -W clippy::dbg_macro
+        -W clippy::todo
+        -W clippy::unimplemented
+        -W clippy::undocumented_unsafe_blocks
+    nixfmt:
+      glob: "*.nix"
+      run: nixfmt --check {all_files}
+    nix-check:
+      run: nix flake check --no-build --all-systems --no-update-lock-file
+    actionlint:
+      run: actionlint
+    trailing-whitespace:
+      file_types: text
+      run: trailing-whitespace-fixer {all_files}
+    end-of-file:
+      file_types: text
+      run: end-of-file-fixer {all_files}
+    large-files:
+      run: check-added-large-files --enforce-all --maxkb=1024 {all_files}

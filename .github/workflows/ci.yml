@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Run local checks
+        run: nix develop --no-update-lock-file -c lefthook run pre-push
+      - name: Run tests
+        run: nix develop --no-update-lock-file -c just test
+      - name: Check commit messages
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          FROM: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TO: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [[ "$FROM" =~ ^0+$ ]]; then
+            nix develop --no-update-lock-file -c commitlint --last
+          else
+            nix develop --no-update-lock-file -c commitlint --from "$FROM" --to "$TO"
+          fi
+      - name: Check pull request title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s\n' "$PR_TITLE" | nix develop --no-update-lock-file -c commitlint
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+        if: hashFiles('Cargo.toml') != ''
+      - name: Generate coverage reports
+        if: hashFiles('Cargo.toml') != ''
+        run: nix develop --no-update-lock-file -c just coverage
+      - name: Upload coverage reports
+        if: hashFiles('Cargo.toml') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: coverage
+          path: target/llvm-cov/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Await migration
+        if: hashFiles('Cargo.toml') == ''
+        run: echo 'Coverage starts when the root Cargo.toml is added.'

@@ -1,0 +1,2 @@
+allow-dbg-in-tests = true
+accept-comment-above-statement = false
