@@ -1,5 +1,5 @@
 use super::{ModelInstance, pack_inputs, split_outputs};
-use crate::engine::{Error, Tensor};
+use crate::engine::{Error, InferenceOutput, Tensor};
 use crate::model::ModelInfo;
 use tract_onnx::prelude::tract_linalg::multithread::{Executor, set_default_executor};
 use tract_onnx::prelude::*;
@@ -24,7 +24,7 @@ impl TractInstance {
 }
 
 impl ModelInstance for TractInstance {
-    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<Tensor>, Error> {
+    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
         let (shape, data) = pack_inputs(&self.info.input, inputs)?;
         let input_tensor =
             tract_onnx::prelude::Tensor::from_shape(&shape, &data).map_err(|e| e.to_string())?;
@@ -32,14 +32,25 @@ impl ModelInstance for TractInstance {
             .model
             .run(tvec!(input_tensor.into()))
             .map_err(|e| e.to_string())?;
-        let logits = outputs[0]
-            .to_plain_array_view::<f32>()
-            .map_err(|e| e.to_string())?;
-        split_outputs(
-            &self.info.output,
-            logits.iter().copied().collect(),
-            shape[0],
-        )
+        if outputs.len() != self.info.outputs.len() {
+            return Err("inference output count does not match model metadata".to_string());
+        }
+        let mut results: Vec<InferenceOutput> = (0..shape[0])
+            .map(|_| InferenceOutput {
+                tensors: Vec::new(),
+            })
+            .collect();
+        for (output_tensor, output_info) in outputs.iter().zip(&self.info.outputs) {
+            let output_data = output_tensor
+                .to_plain_array_view::<f32>()
+                .map_err(|e| e.to_string())?;
+            let slices =
+                split_outputs(output_info, output_data.iter().copied().collect(), shape[0])?;
+            for (result, tensor) in results.iter_mut().zip(slices) {
+                result.tensors.push(tensor);
+            }
+        }
+        Ok(results)
     }
 }
 
@@ -76,7 +87,12 @@ mod tests {
         let second_alone = instance.infer(vec![second.clone()]).unwrap();
         let together = instance.infer(vec![first, second.clone()]).unwrap();
         assert_eq!(together.len(), 2);
-        for (row, alone) in together.iter().zip([&first_alone[0], &second_alone[0]]) {
+        for (row, alone) in together
+            .iter()
+            .zip([&first_alone[0].tensors[0], &second_alone[0].tensors[0]])
+        {
+            assert_eq!(row.tensors.len(), 1);
+            let row = &row.tensors[0];
             assert_eq!(row.len(), 1000);
             for (class, (&a, &b)) in row.iter().zip(alone).enumerate() {
                 assert!(
@@ -91,9 +107,9 @@ mod tests {
         );
         let again = instance.infer(vec![second]).unwrap();
         assert!(
-            again[0]
+            again[0].tensors[0]
                 .iter()
-                .zip(&second_alone[0])
+                .zip(&second_alone[0].tensors[0])
                 .all(|(&a, &b)| close(a, b)),
             "state poisoned"
         );
@@ -104,7 +120,10 @@ mod tests {
             dir
         }
         .join("logits-tract.txt");
-        let text: Vec<String> = second_alone[0].iter().map(|v| v.to_string()).collect();
+        let text: Vec<String> = second_alone[0].tensors[0]
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
         std::fs::write(&out, text.join("\n")).unwrap();
     }
 }

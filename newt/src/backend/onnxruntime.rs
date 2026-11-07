@@ -1,5 +1,5 @@
 use super::{ModelInstance, pack_inputs, split_outputs};
-use crate::engine::{Error, Tensor};
+use crate::engine::{Error, InferenceOutput, Tensor};
 use crate::model::ModelInfo;
 
 fn environment() -> ort::Result<ort::environment::Environment> {
@@ -32,7 +32,7 @@ impl OrtInstance {
 }
 
 impl ModelInstance for OrtInstance {
-    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<Tensor>, Error> {
+    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
         let (shape, data) = pack_inputs(&self.info.input, inputs)?;
         let batch_size = shape[0];
         let input_tensor =
@@ -41,14 +41,30 @@ impl ModelInstance for OrtInstance {
             .session
             .run(ort::inputs![self.info.input.name.as_str() => input_tensor])
             .map_err(|error| error.to_string())?;
-        let logits = outputs
-            .get(self.info.output.name.as_str())
-            .ok_or_else(|| format!("missing output {}", self.info.output.name))?;
 
-        let (_, output_data) = logits
-            .try_extract_tensor::<f32>()
-            .map_err(|error| error.to_string())?;
-        split_outputs(&self.info.output, output_data.to_vec(), batch_size)
+        let mut results: Vec<InferenceOutput> = (0..batch_size)
+            .map(|_| InferenceOutput {
+                tensors: Vec::new(),
+            })
+            .collect();
+
+        for output_info in &self.info.outputs {
+            let output_tensor = outputs
+                .get(output_info.name.as_str())
+                .ok_or_else(|| format!("missing output {}", output_info.name))?;
+
+            let (_, output_data) = output_tensor
+                .try_extract_tensor::<f32>()
+                .map_err(|e| e.to_string())?;
+
+            let slices = split_outputs(output_info, output_data.to_vec(), batch_size)?;
+
+            for (result, tensor) in results.iter_mut().zip(slices) {
+                result.tensors.push(tensor)
+            }
+        }
+
+        Ok(results)
     }
 }
 
@@ -96,7 +112,12 @@ mod tests {
             let second_alone = instance.infer(vec![second.clone()]).unwrap();
             let together = instance.infer(vec![first, second.clone()]).unwrap();
             assert_eq!(together.len(), 2);
-            for (row, alone) in together.iter().zip([&first_alone[0], &second_alone[0]]) {
+            for (row, alone) in together
+                .iter()
+                .zip([&first_alone[0].tensors[0], &second_alone[0].tensors[0]])
+            {
+                assert_eq!(row.tensors.len(), 1);
+                let row = &row.tensors[0];
                 assert_eq!(row.len(), 1000);
                 for (class, (&a, &b)) in row.iter().zip(alone).enumerate() {
                     assert!(
@@ -111,9 +132,9 @@ mod tests {
             );
             let again = instance.infer(vec![second]).unwrap();
             assert!(
-                again[0]
+                again[0].tensors[0]
                     .iter()
-                    .zip(&second_alone[0])
+                    .zip(&second_alone[0].tensors[0])
                     .all(|(&a, &b)| close(a, b)),
                 "session poisoned"
             );
@@ -122,7 +143,10 @@ mod tests {
             let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
             std::fs::create_dir_all(&dir).unwrap();
             let out = dir.join(format!("logits-{}.txt", backend_name()));
-            let text: Vec<String> = second_alone[0].iter().map(|v| v.to_string()).collect();
+            let text: Vec<String> = second_alone[0].tensors[0]
+                .iter()
+                .map(|v| v.to_string())
+                .collect();
             std::fs::write(&out, text.join("\n")).unwrap();
         }
     }

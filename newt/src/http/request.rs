@@ -118,10 +118,13 @@ impl WireRequest {
 impl InferRequest {
     pub(super) fn from_wire(wire: WireRequest, info: &ModelInfo) -> Result<Self, InferError> {
         let expected = &info.input;
-        let output = &info.output.name;
         match wire {
             WireRequest::Json(request) => {
-                let encoding = request.encoding(output);
+                let encodings = info
+                    .outputs
+                    .iter()
+                    .map(|output_info| request.encoding(&output_info.name))
+                    .collect();
                 let input = single_input(request.inputs)?;
                 check_input(expected, &input.name, &input.datatype, &input.shape)?;
                 if input.data.len() != expected.item_len() {
@@ -132,11 +135,15 @@ impl InferRequest {
                 Ok(InferRequest {
                     id: request.id,
                     image: input.data,
-                    encoding,
+                    encodings,
                 })
             }
             WireRequest::Binary(request, raw) => {
-                let encoding = request.encoding(output);
+                let encodings = info
+                    .outputs
+                    .iter()
+                    .map(|output_info| request.encoding(&output_info.name))
+                    .collect();
                 let input = single_input(request.inputs)?;
                 check_input(expected, &input.name, &input.datatype, &input.shape)?;
                 if input.parameters.binary_data_size != 4 * expected.item_len() {
@@ -148,7 +155,7 @@ impl InferRequest {
                 Ok(InferRequest {
                     id: request.id,
                     image,
-                    encoding,
+                    encodings,
                 })
             }
         }

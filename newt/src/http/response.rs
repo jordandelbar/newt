@@ -1,6 +1,9 @@
 use axum::response::IntoResponse;
 
-use crate::model::{Model, TensorInfo};
+use crate::{
+    engine::{InferError, InferenceOutput},
+    model::{Model, TensorInfo},
+};
 
 #[derive(serde::Serialize)]
 pub(crate) struct ServerMetadata {
@@ -98,37 +101,59 @@ pub(super) enum Encoding {
     Binary,
 }
 
-impl Encoding {
-    pub(super) fn encode(
-        self,
+impl InferResponse {
+    pub(super) fn from_inference(
         model: &Model,
         id: Option<String>,
-        logits: Vec<f32>,
-        output: &TensorInfo,
-    ) -> InferResponse {
-        let body = |data: Option<Vec<f32>>, parameters: Option<OutputTensorParameters>| {
-            ModelInferResponse {
-                model_name: model.name.clone(),
-                model_version: model.version.to_string(),
-                id,
-                outputs: vec![InferOutputTensor {
-                    name: output.name.clone(),
-                    shape: output.item_shape(),
-                    datatype: output.datatype.clone(),
-                    data,
-                    parameters,
-                }],
-            }
-        };
-        match self {
-            Encoding::Json => InferResponse::Json(body(Some(logits), None)),
-            Encoding::Binary => {
-                let bytes: Vec<u8> = logits.iter().flat_map(|f| f.to_le_bytes()).collect();
-                let parameters = OutputTensorParameters {
-                    binary_data_size: bytes.len(),
-                };
-                InferResponse::Binary(body(None, Some(parameters)), bytes)
-            }
+        result: InferenceOutput,
+        outputs: &[TensorInfo],
+        encodings: &[Encoding],
+    ) -> Result<Self, InferError> {
+        if result.tensors.len() != outputs.len() || encodings.len() != outputs.len() {
+            return Err(InferError::Worker(
+                "output values, metadata, and encodings must have matching counts".to_string(),
+            ));
         }
+        let mut response_outputs = Vec::with_capacity(outputs.len());
+        let mut binary_data = Vec::new();
+        let mut has_binary = false;
+
+        for ((tensor, output_info), encoding) in
+            result.tensors.into_iter().zip(outputs).zip(encodings)
+        {
+            let (data, parameters) = match encoding {
+                Encoding::Json => (Some(tensor), None),
+                Encoding::Binary => {
+                    has_binary = true;
+                    let start = binary_data.len();
+                    binary_data.extend(tensor.iter().flat_map(|value| value.to_le_bytes()));
+                    (
+                        None,
+                        Some(OutputTensorParameters {
+                            binary_data_size: binary_data.len() - start,
+                        }),
+                    )
+                }
+            };
+            response_outputs.push(InferOutputTensor {
+                name: output_info.name.clone(),
+                shape: output_info.item_shape(),
+                datatype: output_info.datatype.clone(),
+                data,
+                parameters,
+            })
+        }
+        let body = ModelInferResponse {
+            model_name: model.name.clone(),
+            model_version: model.version.to_string(),
+            id,
+            outputs: response_outputs,
+        };
+
+        Ok(if has_binary {
+            InferResponse::Binary(body, binary_data)
+        } else {
+            InferResponse::Json(body)
+        })
     }
 }

@@ -120,16 +120,20 @@ impl TensorInfo {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelInfo {
     pub input: TensorInfo,
-    pub output: TensorInfo,
+    pub outputs: Vec<TensorInfo>,
 }
 
 impl ModelInfo {
     pub fn from_lists(inputs: Vec<TensorInfo>, outputs: Vec<TensorInfo>) -> Result<Self, Error> {
         let input = exactly_one(inputs, "input")?;
-        let output = exactly_one(outputs, "output")?;
+        if outputs.is_empty() {
+            return Err("this server requires at least one output".to_string());
+        }
         input.check_batched()?;
-        output.check_batched()?;
-        Ok(Self { input, output })
+        for output in &outputs {
+            output.check_batched()?;
+        }
+        Ok(Self { input, outputs })
     }
 }
 
@@ -235,7 +239,7 @@ impl ModelInfo {
         };
         ModelInfo {
             input: tensor("image", &[-1, 3, 224, 224]),
-            output: tensor("logits", &[-1, 1000]),
+            outputs: vec![tensor("logits", &[-1, 1000])],
         }
     }
 
@@ -247,7 +251,7 @@ impl ModelInfo {
         };
         ModelInfo {
             input: tensor("pixels", &[-1, 784]),
-            output: tensor("probs", &[-1, 10]),
+            outputs: vec![tensor("probs", &[-1, 10])],
         }
     }
 }
@@ -272,7 +276,52 @@ mod tests {
 
             let info = ModelInfo::from_lists(vec![input.clone()], vec![output.clone()]);
 
-            assert_eq!(info.unwrap(), ModelInfo { input, output });
+            assert_eq!(
+                info.unwrap(),
+                ModelInfo {
+                    input,
+                    outputs: vec![output]
+                }
+            );
+        }
+
+        #[test]
+        fn keeps_multiple_outputs_in_order() {
+            let input = tensor("image", &[-1, 3, 224, 224]);
+            let outputs = vec![
+                tensor("boxes", &[-1, 100, 4]),
+                tensor("scores", &[-1, 100, 80]),
+            ];
+
+            let info = ModelInfo::from_lists(vec![input.clone()], outputs.clone()).unwrap();
+
+            assert_eq!(info, ModelInfo { input, outputs });
+        }
+
+        #[test]
+        fn rejects_no_outputs() {
+            let info = ModelInfo::from_lists(vec![tensor("image", &[-1, 4])], vec![]);
+
+            assert_eq!(
+                info.unwrap_err(),
+                "this server requires at least one output"
+            );
+        }
+
+        #[test]
+        fn validates_later_outputs() {
+            let info = ModelInfo::from_lists(
+                vec![tensor("image", &[-1, 4])],
+                vec![
+                    tensor("boxes", &[-1, 100, 4]),
+                    tensor("scores", &[1, 100, 80]),
+                ],
+            );
+
+            assert_eq!(
+                info.unwrap_err(),
+                "scores: expected a dynamic batch then fixed dimensions [-1, ...], got [1, 100, 80]"
+            );
         }
 
         #[rstest]

@@ -63,7 +63,7 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
             versions: vec![model.version.to_string()],
             platform: model.platform.clone(),
             inputs: vec![(&info.input).into()],
-            outputs: vec![(&info.output).into()],
+            outputs: info.outputs.iter().map(Into::into).collect(),
             properties: Default::default(),
         }))
     }
@@ -75,21 +75,41 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
         let model = self.state.models.find(&request.get_ref().model_name)?;
         let info = model.ready_info()?;
         let (id, image) = decode(&info.input, request.into_inner())?;
-        let logits = submit(&model.job_tx, image).await?;
-        let bytes = logits.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let result = submit(&model.job_tx, image).await?;
+        if result.tensors.len() != info.outputs.len() {
+            return Err(tonic::Status::internal(
+                "inference output count does not match model metadata",
+            ));
+        }
+        let raw_output_contents = result
+            .tensors
+            .iter()
+            .map(|tensor| {
+                tensor
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect()
+            })
+            .collect();
         Ok(tonic::Response::new(proto::ModelInferResponse {
             model_name: model.name.clone(),
             model_version: model.version.to_string(),
             id,
             parameters: Default::default(),
-            outputs: vec![proto::model_infer_response::InferOutputTensor {
-                name: info.output.name.clone(),
-                datatype: info.output.datatype.clone(),
-                shape: info.output.item_shape(),
-                parameters: Default::default(),
-                contents: None,
-            }],
-            raw_output_contents: vec![bytes],
+            outputs: info
+                .outputs
+                .iter()
+                .map(
+                    |output_info| proto::model_infer_response::InferOutputTensor {
+                        name: output_info.name.clone(),
+                        datatype: output_info.datatype.clone(),
+                        shape: output_info.item_shape(),
+                        parameters: Default::default(),
+                        contents: None,
+                    },
+                )
+                .collect(),
+            raw_output_contents,
         }))
     }
 }
@@ -319,7 +339,7 @@ mod tests {
         async fn describes_the_signature_the_model_loaded_with() {
             let mut info = ModelInfo::resnet();
             info.input.name = "pixels".to_string();
-            info.output.shape = vec![-1, 10];
+            info.outputs[0].shape = vec![-1, 10];
             let (model, _jobs) = Model::stub("resnet", Load::Loaded(info));
             let service = service(vec![model]);
 
@@ -409,7 +429,11 @@ mod tests {
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.tensor, expected);
-                job.reply.send(Ok(reply)).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
             });
             let request = ModelInferRequest {
                 id: "grpc-7".to_string(),
@@ -587,7 +611,11 @@ mod tests {
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.tensor.len(), 784);
-                job.reply.send(Ok(reply)).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
             });
             let request = ModelInferRequest {
                 model_name: "mnist".to_string(),

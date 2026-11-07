@@ -1,5 +1,5 @@
 use super::{ModelInstance, split_outputs};
-use crate::engine::{Error, Tensor};
+use crate::engine::{Error, InferenceOutput, Tensor};
 use crate::model::{ModelInfo, TensorInfo};
 
 #[cxx::bridge]
@@ -50,7 +50,7 @@ impl TensorrtInstance {
             }
         }
         let info = ModelInfo::from_lists(inputs, outputs)?;
-        let max_batch = ffi::output_buffer(&engine).len() / info.output.item_len();
+        let max_batch = ffi::output_buffer(&engine).len() / info.outputs[0].item_len();
         Ok(Self {
             engine,
             info,
@@ -58,7 +58,7 @@ impl TensorrtInstance {
         })
     }
 
-    fn run_batch(&mut self, inputs: Vec<Tensor>) -> Result<Vec<Tensor>, Error> {
+    fn run_batch(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
         let item = self.info.input.item_len();
         let batch_size = inputs.len();
 
@@ -75,9 +75,14 @@ impl TensorrtInstance {
 
         ffi::infer(self.engine.pin_mut(), batch_size as i32).map_err(|e| e.to_string())?;
 
-        let out_len = batch_size * self.info.output.item_len();
+        let out_len = batch_size * self.info.outputs[0].item_len();
         let logits = ffi::output_buffer(&self.engine)[..out_len].to_vec();
-        split_outputs(&self.info.output, logits, batch_size)
+        Ok(split_outputs(&self.info.outputs[0], logits, batch_size)?
+            .into_iter()
+            .map(|tensor| InferenceOutput {
+                tensors: vec![tensor],
+            })
+            .collect())
     }
 
     pub fn info(&self) -> &ModelInfo {
@@ -86,7 +91,7 @@ impl TensorrtInstance {
 }
 
 impl ModelInstance for TensorrtInstance {
-    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<Tensor>, Error> {
+    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
         if inputs.is_empty() {
             return Err("inputs is empty".to_string());
         }
@@ -160,7 +165,7 @@ mod tests {
         }
     }
 
-    fn reference() -> Vec<Vec<f32>> {
+    fn reference() -> Vec<InferenceOutput> {
         let info = crate::onnx::read_model_info(MODEL_PATH).unwrap();
         OrtInstance::load(MODEL_PATH, info)
             .unwrap()
@@ -175,8 +180,9 @@ mod tests {
         let got = trt("fp32").infer(images()).unwrap();
         assert_eq!(got.len(), expected.len());
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
-            assert_eq!(row.len(), 1000);
-            for (class, (&a, &b)) in row.iter().zip(want).enumerate() {
+            assert_eq!(row.tensors.len(), 1);
+            assert_eq!(row.tensors[0].len(), 1000);
+            for (class, (&a, &b)) in row.tensors[0].iter().zip(&want.tensors[0]).enumerate() {
                 assert!(
                     close(a, b),
                     "image {img} class {class}: tensorrt {a}, ort {b}"
@@ -191,7 +197,11 @@ mod tests {
         let expected = reference();
         let got = trt("fp16").infer(images()).unwrap();
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
-            assert_eq!(argmax(row), argmax(want), "image {img}: top-1 differs");
+            assert_eq!(
+                argmax(&row.tensors[0]),
+                argmax(&want.tensors[0]),
+                "image {img}: top-1 differs"
+            );
         }
     }
 
@@ -229,7 +239,10 @@ mod tests {
                         let got = instance.infer(images()).unwrap();
                         for (row, want) in got.iter().zip(&expected) {
                             assert!(
-                                row.iter().zip(want).all(|(&a, &b)| close(a, b)),
+                                row.tensors[0]
+                                    .iter()
+                                    .zip(&want.tensors[0])
+                                    .all(|(&a, &b)| close(a, b)),
                                 "instances mixed up results"
                             );
                         }
@@ -250,7 +263,7 @@ mod tests {
         for _ in 0..7 {
             inputs.extend(images());
         }
-        let one_by_one: Vec<Vec<f32>> = inputs
+        let one_by_one: Vec<InferenceOutput> = inputs
             .iter()
             .map(|img| instance.infer(vec![img.clone()]).unwrap().remove(0))
             .collect();
@@ -258,7 +271,10 @@ mod tests {
         assert_eq!(together.len(), 21, "a batch of 21 must give 21 outputs");
         for (i, (a, b)) in together.iter().zip(&one_by_one).enumerate() {
             assert!(
-                a.iter().zip(b).all(|(&x, &y)| close(x, y)),
+                a.tensors[0]
+                    .iter()
+                    .zip(&b.tensors[0])
+                    .all(|(&x, &y)| close(x, y)),
                 "item {i}: split batch differs from running it alone"
             );
         }

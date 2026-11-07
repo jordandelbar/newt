@@ -66,7 +66,7 @@ pub(crate) async fn model_metadata(
         versions: vec![model.version.to_string()],
         platform: model.platform.to_string(),
         inputs: vec![TensorMetadata::from(&info.input)],
-        outputs: vec![TensorMetadata::from(&info.output)],
+        outputs: info.outputs.iter().map(TensorMetadata::from).collect(),
     }))
 }
 
@@ -85,7 +85,7 @@ pub(crate) async fn model_ready(
 struct InferRequest {
     id: Option<String>,
     image: Tensor,
-    encoding: Encoding,
+    encodings: Vec<Encoding>,
 }
 
 impl axum::response::IntoResponse for InferError {
@@ -115,10 +115,14 @@ pub(crate) async fn model_infer(
     let model = app_state.models.find(&name)?;
     let info = model.ready_info()?;
     let request = InferRequest::from_wire(WireRequest::parse(&headers, body)?, info)?;
-    let logits = submit(&model.job_tx, request.image).await?;
-    Ok(request
-        .encoding
-        .encode(&model, request.id, logits, &info.output))
+    let result = submit(&model.job_tx, request.image).await?;
+    response::InferResponse::from_inference(
+        &model,
+        request.id,
+        result,
+        &info.outputs,
+        &request.encodings,
+    )
 }
 
 pub(crate) async fn repository_index(
@@ -251,7 +255,7 @@ mod tests {
         async fn describes_the_signature_the_model_loaded_with() {
             let mut info = ModelInfo::resnet();
             info.input.name = "pixels".to_string();
-            info.output.shape = vec![-1, 10];
+            info.outputs[0].shape = vec![-1, 10];
             let (model, _jobs) = Model::stub("resnet", Load::Loaded(info));
             let state = AppState::with(vec![model]);
 
@@ -332,7 +336,11 @@ mod tests {
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.tensor, vec![0.0; IMAGE]);
-                job.reply.send(Ok(reply)).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
             });
             let request = json!({
                 "id": "req-42",
@@ -360,7 +368,11 @@ mod tests {
             let state = AppState::with(vec![model]);
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                job.reply.send(Ok(vec![0.0; 1000])).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![vec![0.0; 1000]],
+                    }))
+                    .unwrap();
             });
 
             let response = post(state, "/v2/models/resnet/infer", valid_request()).await;
@@ -379,7 +391,11 @@ mod tests {
                 // Answer in reverse order: routing must follow the job, not arrival.
                 for job in [second, first] {
                     let tag = job.tensor[0];
-                    job.reply.send(Ok(vec![tag; 1000])).unwrap();
+                    job.reply
+                        .send(Ok(crate::engine::InferenceOutput {
+                            tensors: vec![vec![tag; 1000]],
+                        }))
+                        .unwrap();
                 }
             });
             let tagged = |tag: f32| {
@@ -563,7 +579,11 @@ mod tests {
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.tensor, expected);
-                job.reply.send(Ok(vec![0.0; 1000])).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![vec![0.0; 1000]],
+                    }))
+                    .unwrap();
             });
             let request = binary_request(
                 "/v2/models/resnet/infer",
@@ -680,7 +700,11 @@ mod tests {
             let reply = logits.clone();
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                job.reply.send(Ok(reply)).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
             });
 
             let response = post(
@@ -738,7 +762,11 @@ mod tests {
             let state = AppState::with(vec![model]);
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                job.reply.send(Ok(vec![0.0; 1000])).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![vec![0.0; 1000]],
+                    }))
+                    .unwrap();
             });
 
             let response = post(
@@ -787,7 +815,11 @@ mod tests {
             let state = AppState::with(vec![resnet, mobilenet]);
             let worker = tokio::spawn(async move {
                 let job = mobilenet_jobs.recv().await.unwrap();
-                job.reply.send(Ok(vec![0.0; 1000])).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![vec![0.0; 1000]],
+                    }))
+                    .unwrap();
             });
             let request = json!({
                 "inputs": [{"name": "input", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}],
@@ -862,7 +894,11 @@ mod tests {
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.tensor.len(), 784);
-                job.reply.send(Ok(reply)).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
             });
             let request = json!({
                 "inputs": [{"name": "pixels", "shape": [1, 784], "datatype": "FP32", "data": vec![0.0; 784]}],
@@ -909,7 +945,11 @@ mod tests {
             let reply = probs.clone();
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                job.reply.send(Ok(reply)).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
             });
             let head = json!({
                 "outputs": [{"name": "probs", "parameters": {"binary_data": true}}],

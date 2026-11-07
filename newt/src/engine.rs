@@ -6,6 +6,11 @@ pub(crate) type Tensor = Vec<f32>;
 pub(crate) type Error = String;
 type Batch = Vec<Job>;
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InferenceOutput {
+    pub(crate) tensors: Vec<Tensor>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InferError {
     #[error("{0}")]
@@ -27,7 +32,7 @@ pub(crate) enum InferError {
 }
 
 pub struct Job {
-    pub reply: Sender<Result<Tensor, Error>>,
+    pub reply: Sender<Result<InferenceOutput, Error>>,
     pub tensor: Tensor,
     pub deadline: std::time::Instant,
     pub admission_timestamp: std::time::Instant,
@@ -35,7 +40,7 @@ pub struct Job {
 
 impl Job {
     fn new(
-        reply_tx: oneshot::Sender<Result<Tensor, Error>>,
+        reply_tx: oneshot::Sender<Result<InferenceOutput, Error>>,
         tensor: Tensor,
         deadline: std::time::Instant,
     ) -> Self {
@@ -151,7 +156,7 @@ pub fn gpu_worker(
 pub(crate) async fn submit(
     job_tx: &mpsc::Sender<Job>,
     tensor: Tensor,
-) -> Result<Tensor, InferError> {
+) -> Result<InferenceOutput, InferError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let (sender, receiver) = oneshot::channel();
     let job = Job::new(sender, tensor, deadline);
@@ -180,7 +185,7 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(3);
     const QUIET: Duration = Duration::from_millis(100);
-    type Reply = oneshot::Receiver<Result<Vec<f32>, String>>;
+    type Reply = oneshot::Receiver<Result<InferenceOutput, Error>>;
 
     fn job(value: f32) -> (Job, Reply) {
         let (reply, receiver) = oneshot::channel();
@@ -212,7 +217,7 @@ mod tests {
         worker.join().expect("worker panicked");
     }
 
-    fn assert_expiry(result: Result<Vec<f32>, String>) {
+    fn assert_expiry(result: Result<InferenceOutput, Error>) {
         let error = result
             .expect_err("expired request was processed")
             .to_lowercase();
@@ -230,7 +235,12 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(
                     10 + 10 * inputs.len() as u64,
                 ));
-                Ok(inputs)
+                Ok(inputs
+                    .into_iter()
+                    .map(|tensor| InferenceOutput {
+                        tensors: vec![tensor],
+                    })
+                    .collect())
             },
         );
     }
@@ -541,12 +551,14 @@ mod tests {
         }
 
         impl ModelInstance for Counting {
-            fn infer(&mut self, inputs: Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>, String> {
+            fn infer(&mut self, inputs: Vec<Vec<f32>>) -> Result<Vec<InferenceOutput>, String> {
                 self.calls += 1;
                 let add = self.calls as f32;
                 Ok(inputs
                     .into_iter()
-                    .map(|t| t.into_iter().map(|v| v + add).collect())
+                    .map(|t| InferenceOutput {
+                        tensors: vec![t.into_iter().map(|v| v + add).collect()],
+                    })
                     .collect())
             }
         }
@@ -570,7 +582,9 @@ mod tests {
             for (value, reply) in replies.into_iter().rev() {
                 assert_eq!(
                     timeout(LIMIT, reply).await.unwrap().unwrap().unwrap(),
-                    vec![value]
+                    InferenceOutput {
+                        tensors: vec![vec![value]]
+                    }
                 );
             }
             join_worker(worker).await;
@@ -609,7 +623,9 @@ mod tests {
                         .try_recv()
                         .expect("worker signalled before replying")
                         .unwrap(),
-                    vec![value]
+                    InferenceOutput {
+                        tensors: vec![vec![value]]
+                    }
                 );
             }
             drop(batches);
@@ -648,8 +664,18 @@ mod tests {
                 for reply in expired_replies {
                     assert_expiry(reply.await.expect("expired caller got no result"));
                 }
-                assert_eq!(first_reply.await.unwrap().unwrap(), vec![1001.0]);
-                assert_eq!(second_reply.await.unwrap().unwrap(), vec![2002.0]);
+                assert_eq!(
+                    first_reply.await.unwrap().unwrap(),
+                    InferenceOutput {
+                        tensors: vec![vec![1001.0]]
+                    }
+                );
+                assert_eq!(
+                    second_reply.await.unwrap().unwrap(),
+                    InferenceOutput {
+                        tensors: vec![vec![2002.0]]
+                    }
+                );
             })
             .await
             .expect("expired inputs still consumed model time");
@@ -701,8 +727,18 @@ mod tests {
             batch.insert(199, second);
             batches.send(batch).await.unwrap();
             timeout(SKIP_LIMIT, async {
-                assert_eq!(first_reply.await.unwrap().unwrap(), vec![1001.0]);
-                assert_eq!(second_reply.await.unwrap().unwrap(), vec![2002.0]);
+                assert_eq!(
+                    first_reply.await.unwrap().unwrap(),
+                    InferenceOutput {
+                        tensors: vec![vec![1001.0]]
+                    }
+                );
+                assert_eq!(
+                    second_reply.await.unwrap().unwrap(),
+                    InferenceOutput {
+                        tensors: vec![vec![2002.0]]
+                    }
+                );
             })
             .await
             .expect("cancelled inputs still consumed model time");
@@ -729,7 +765,9 @@ mod tests {
             batches.send(vec![request]).await.unwrap();
             assert_eq!(
                 timeout(SKIP_LIMIT, reply).await.unwrap().unwrap().unwrap(),
-                vec![42.0]
+                InferenceOutput {
+                    tensors: vec![vec![42.0]]
+                }
             );
             drop(batches);
             join_worker(worker).await;
@@ -761,7 +799,9 @@ mod tests {
                     let out = timeout(LIMIT, reply).await.unwrap().unwrap().unwrap();
                     assert_eq!(
                         out,
-                        vec![value as f32 + call as f32],
+                        InferenceOutput {
+                            tensors: vec![vec![value as f32 + call as f32]]
+                        },
                         "batch {call}, job {value}"
                     );
                 }
@@ -786,8 +826,10 @@ mod tests {
                         } else {
                             Ok(inputs
                                 .into_iter()
-                                .map(|tensor| {
-                                    tensor.into_iter().map(|value| value + 100.0).collect()
+                                .map(|tensor| InferenceOutput {
+                                    tensors: vec![
+                                        tensor.into_iter().map(|value| value + 100.0).collect(),
+                                    ],
                                 })
                                 .collect())
                         }
@@ -814,7 +856,12 @@ mod tests {
                     if should_fail {
                         assert_eq!(result, Err("model execution failed".to_string()));
                     } else {
-                        assert_eq!(result, Ok(vec![value as f32 + 100.0]));
+                        assert_eq!(
+                            result,
+                            Ok(InferenceOutput {
+                                tensors: vec![vec![value as f32 + 100.0]]
+                            })
+                        );
                     }
                 }
             }
@@ -850,7 +897,9 @@ mod tests {
             for (value, reply) in replies {
                 assert_eq!(
                     timeout(LIMIT, reply).await.unwrap().unwrap().unwrap(),
-                    vec![value]
+                    InferenceOutput {
+                        tensors: vec![vec![value]]
+                    }
                 );
             }
             timeout(LIMIT, task).await.unwrap().unwrap();
@@ -926,13 +975,18 @@ mod tests {
                 assert_expiry(reply.await.unwrap());
             }
             for (value, reply) in live_replies {
-                assert_eq!(reply.await.unwrap().unwrap(), vec![value]);
+                assert_eq!(
+                    reply.await.unwrap().unwrap(),
+                    InferenceOutput {
+                        tensors: vec![vec![value]]
+                    }
+                );
             }
         }
     }
 
     mod submit {
-        use super::{InferError, Job, submit};
+        use super::{InferError, InferenceOutput, Job, submit};
         use tokio::sync::mpsc;
 
         #[tokio::test]
@@ -941,12 +995,21 @@ mod tests {
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 let doubled = job.tensor.iter().map(|v| v * 2.0).collect();
-                job.reply.send(Ok(doubled)).unwrap();
+                job.reply
+                    .send(Ok(InferenceOutput {
+                        tensors: vec![doubled],
+                    }))
+                    .unwrap();
             });
 
             let result = submit(&job_tx, vec![1.0, 2.0]).await;
 
-            assert_eq!(result.unwrap(), vec![2.0, 4.0]);
+            assert_eq!(
+                result.unwrap(),
+                InferenceOutput {
+                    tensors: vec![vec![2.0, 4.0]]
+                }
+            );
         }
 
         // Paused: the timeout would otherwise wait out the real 500 ms deadline.

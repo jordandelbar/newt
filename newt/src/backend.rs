@@ -1,4 +1,4 @@
-use crate::engine::{Error, Tensor};
+use crate::engine::{Error, InferenceOutput, Tensor};
 use crate::model::{ModelInfo, TensorInfo};
 
 #[cfg(feature = "ort")]
@@ -59,7 +59,7 @@ pub fn split_outputs(
 }
 
 pub trait ModelInstance {
-    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<Tensor>, Error>;
+    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error>;
 
     fn max_batch(&self) -> Option<usize> {
         None
@@ -68,15 +68,15 @@ pub trait ModelInstance {
 
 impl<F> ModelInstance for F
 where
-    F: FnMut(Vec<Tensor>) -> Result<Vec<Tensor>, Error>,
+    F: FnMut(Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error>,
 {
-    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<Tensor>, Error> {
+    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
         self(inputs)
     }
 }
 
 impl ModelInstance for Box<dyn ModelInstance> {
-    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<Tensor>, Error> {
+    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
         (**self).infer(inputs)
     }
 
@@ -143,16 +143,24 @@ mod tests {
         fn single_image_keeps_its_thousand_scores() {
             let scores: Vec<f32> = (0..1000).map(|value| value as f32).collect();
             let expected = scores.clone();
-            let outputs =
-                split_outputs(&crate::model::ModelInfo::resnet().output, scores, 1).unwrap();
+            let outputs = split_outputs(
+                &crate::model::ModelInfo::resnet().outputs.remove(0),
+                scores,
+                1,
+            )
+            .unwrap();
             assert_eq!(outputs, vec![expected]);
         }
 
         #[test]
         fn multiple_images_keep_row_order_and_all_scores() {
             let scores: Vec<f32> = (0..3000).map(|value| value as f32).collect();
-            let outputs =
-                split_outputs(&crate::model::ModelInfo::resnet().output, scores, 3).unwrap();
+            let outputs = split_outputs(
+                &crate::model::ModelInfo::resnet().outputs.remove(0),
+                scores,
+                3,
+            )
+            .unwrap();
             assert_eq!(outputs.len(), 3);
             for (row, scores) in outputs.iter().enumerate() {
                 assert_eq!(scores.len(), 1000);
@@ -164,7 +172,7 @@ mod tests {
 
         #[test]
         fn follows_another_model_signature() {
-            let probs = crate::model::ModelInfo::mnist().output;
+            let probs = crate::model::ModelInfo::mnist().outputs.remove(0);
             let scores: Vec<f32> = (0..20).map(|value| value as f32).collect();
 
             let outputs = split_outputs(&probs, scores, 2).unwrap();
@@ -179,21 +187,21 @@ mod tests {
         }
 
         #[rstest]
-        #[case::zero_batch_size(ModelInfo::resnet().output, vec![], 0, "batch size is zero")]
+        #[case::zero_batch_size(ModelInfo::resnet().outputs.remove(0), vec![], 0, "batch size is zero")]
         #[case::missing_scores(
-            ModelInfo::resnet().output,
+            ModelInfo::resnet().outputs.remove(0),
             vec![0.0; 1999],
             2,
             "buffer length is incorrect"
         )]
         #[case::extra_scores(
-            ModelInfo::resnet().output,
+            ModelInfo::resnet().outputs.remove(0),
             vec![0.0; 2001],
             2,
             "buffer length is incorrect"
         )]
         #[case::scores_sized_for_another_model(
-            ModelInfo::mnist().output,
+            ModelInfo::mnist().outputs.remove(0),
             vec![0.0; 2000],
             2,
             "buffer length is incorrect"
