@@ -2,5 +2,40 @@
 name = "newt"
 version = "0.0.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
+axum = "0.8"
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = [
+    "std",
+    "ndarray",
+    "tracing",
+    "download-binaries",
+    "tls-rustls",
+    "copy-dylibs",
+    "api-31",
+] }
+prometheus-client = "0.25.2"
+prost = "0.14.4"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+tract-onnx = { version = "=0.23.9", optional = true }
+tract-linalg = { version = "=0.23.9", features = ["multithread-mm"], optional = true }
+cxx = { version = "1.0.205", optional = true }
+prost-reflect = { version = "0.16", features = ["text-format"] }
+
+[build-dependencies]
+cxx-build = { version = "1.0.205", optional = true }
+tonic-prost-build = "0.14.9"
+
+[features]
+default = ["ort-cuda"]
+ort = ["dep:ort"]
+ort-cpu = ["ort"]
+ort-cuda = ["ort", "ort/cuda"]
+tract = ["dep:tract-onnx", "dep:tract-linalg"]
+tensorrt = ["dep:cxx", "dep:cxx-build"]

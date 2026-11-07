@@ -1,0 +1,15 @@
+# Build
+FROM rust:1.99-trixie AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY newt newt
+RUN cargo build --release -p newt --no-default-features --features ort-cpu
+
+# Runtime
+FROM gcr.io/distroless/cc-debian13
+COPY --from=build /src/target/release/newt /app/server/newt
+WORKDIR /app/server
+ENTRYPOINT ["/app/server/newt"]

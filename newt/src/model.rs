@@ -1,0 +1,177 @@
+use crate::engine::{Error, InferError, Job, batcher, gpu_worker};
+use crate::grpc::proto::model_config::SchedulingChoice;
+use crate::repository::ModelEntry;
+
+pub struct Pipeline {
+    batcher: tokio::task::JoinHandle<()>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Pipeline {
+    pub async fn join(self) {
+        let _ = self.batcher.await;
+        let workers = self.workers;
+        let _ = tokio::task::spawn_blocking(move || {
+            for worker in workers {
+                let _ = worker.join();
+            }
+        })
+        .await;
+    }
+}
+
+#[derive(Clone)]
+pub struct Model {
+    pub name: String,
+    pub job_tx: tokio::sync::mpsc::Sender<Job>,
+    pub info: std::sync::Arc<std::sync::OnceLock<Result<ModelInfo, String>>>,
+    pub version: u64,
+    pub platform: String,
+}
+
+impl Model {
+    pub(crate) fn ready_info(&self) -> Result<&ModelInfo, InferError> {
+        match self.info.get() {
+            Some(Ok(info)) => Ok(info),
+            Some(Err(reason)) => Err(InferError::ModelFailed {
+                name: self.name.clone(),
+                reason: reason.clone(),
+            }),
+            None => Err(InferError::ModelNotReady(self.name.clone())),
+        }
+    }
+
+    pub fn start(entry: ModelEntry) -> (Model, Pipeline) {
+        let config = &entry.config;
+        let max_batch = config.max_batch_size.max(1) as usize;
+        let delay = match &config.scheduling_choice {
+            Some(SchedulingChoice::DynamicBatching(d)) => {
+                std::time::Duration::from_micros(d.max_queue_delay_microseconds)
+            }
+            _ => std::time::Duration::ZERO,
+        };
+        let instances = config.instance_group.first().map_or(1, |g| g.count.max(1)) as usize;
+
+        let (job_tx, job_rx) = tokio::sync::mpsc::channel(100);
+        let (batch_tx, batch_rx) = tokio::sync::mpsc::channel(1);
+        let (ready_tx, ready_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let batcher = tokio::spawn(batcher(job_rx, ready_rx, batch_tx, delay, max_batch));
+
+        let model = Model {
+            name: config.name.clone(),
+            job_tx,
+            info: std::sync::Arc::new(std::sync::OnceLock::new()),
+            version: entry.version,
+            platform: config.platform.clone(),
+        };
+        let batch_rx = std::sync::Arc::new(std::sync::Mutex::new(batch_rx));
+        let entry = std::sync::Arc::new(entry);
+        let workers = (0..instances)
+            .map(|_| {
+                let batch_rx = batch_rx.clone();
+                let ready_tx = ready_tx.clone();
+                let info = model.info.clone();
+                let entry = entry.clone();
+                std::thread::spawn(move || match crate::backend::load_instance(&entry) {
+                    Ok((instance, model_info)) => {
+                        let _ = info.set(Ok(model_info));
+                        gpu_worker(batch_rx, ready_tx, instance)
+                    }
+                    Err(error) => {
+                        eprintln!("model {}: {error}", entry.config.name);
+                        let _ = info.set(Err(error));
+                    }
+                })
+            })
+            .collect();
+        (model, Pipeline { batcher, workers })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TensorInfo {
+    pub name: String,
+    pub datatype: String,
+    pub shape: Vec<i64>,
+}
+
+impl TensorInfo {
+    pub fn item_shape(&self) -> Vec<i64> {
+        let mut shape = self.shape.clone();
+        shape[0] = 1;
+        shape
+    }
+
+    pub fn item_len(&self) -> usize {
+        self.shape[1..].iter().product::<i64>() as usize
+    }
+
+    fn check_batched(&self) -> Result<(), Error> {
+        match self.shape.split_first() {
+            Some((&-1, rest)) if !rest.is_empty() && rest.iter().all(|&d| d > 0) => Ok(()),
+            _ => Err(format!(
+                "{}: expected a dynamic batch then fixed dimensions [-1, ...], got {:?}",
+                self.name, self.shape
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelInfo {
+    pub input: TensorInfo,
+    pub output: TensorInfo,
+}
+
+impl ModelInfo {
+    pub fn from_lists(inputs: Vec<TensorInfo>, outputs: Vec<TensorInfo>) -> Result<Self, Error> {
+        let input = exactly_one(inputs, "input")?;
+        let output = exactly_one(outputs, "output")?;
+        input.check_batched()?;
+        output.check_batched()?;
+        Ok(Self { input, output })
+    }
+}
+
+fn exactly_one(tensors: Vec<TensorInfo>, kind: &str) -> Result<TensorInfo, Error> {
+    let count = tensors.len();
+    let [tensor]: [TensorInfo; 1] = tensors
+        .try_into()
+        .map_err(|_| format!("this server serves models with one {kind}, this one has {count}"))?;
+    Ok(tensor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_lists_enforces_one_batched_input_and_output() {
+        let t = |shape: &[i64]| TensorInfo {
+            name: "t".into(),
+            datatype: "FP32".into(),
+            shape: shape.to_vec(),
+        };
+        assert!(ModelInfo::from_lists(vec![t(&[-1, 4])], vec![t(&[-1, 2])]).is_ok());
+        assert!(
+            ModelInfo::from_lists(vec![], vec![t(&[-1, 2])]).is_err(),
+            "no input"
+        );
+        assert!(
+            ModelInfo::from_lists(vec![t(&[-1, 4]), t(&[-1, 4])], vec![t(&[-1, 2])]).is_err(),
+            "two inputs"
+        );
+        assert!(
+            ModelInfo::from_lists(vec![t(&[1, 4])], vec![t(&[-1, 2])]).is_err(),
+            "fixed batch"
+        );
+        assert!(
+            ModelInfo::from_lists(vec![t(&[-1])], vec![t(&[-1, 2])]).is_err(),
+            "no item dims"
+        );
+        assert!(
+            ModelInfo::from_lists(vec![t(&[-1, -1])], vec![t(&[-1, 2])]).is_err(),
+            "dynamic item dim"
+        );
+    }
+}

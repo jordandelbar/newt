@@ -1,0 +1,6 @@
+-xc++
+-std=c++17
+-I/usr/local/tensorrt/include
+-I/usr/local/cuda-13.1/targets/x86_64-linux/include
+-I../../target/cxxbridge
+-I..

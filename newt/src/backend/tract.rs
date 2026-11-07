@@ -1,0 +1,110 @@
+use super::{ModelInstance, pack_inputs, split_outputs};
+use crate::engine::{Error, Tensor};
+use crate::model::ModelInfo;
+use tract_onnx::prelude::tract_linalg::multithread::{Executor, set_default_executor};
+use tract_onnx::prelude::*;
+
+// TODO: should be dynamic
+const THREADS: usize = 4;
+
+pub struct TractInstance {
+    model: Arc<TypedRunnableModel>,
+    info: ModelInfo,
+}
+
+impl TractInstance {
+    pub fn load(model_path: &str, info: ModelInfo) -> TractResult<Self> {
+        set_default_executor(Executor::multithread(THREADS)); // process-wide
+        let model = tract_onnx::onnx()
+            .model_for_path(model_path)?
+            .into_optimized()?
+            .into_runnable()?;
+        Ok(Self { model, info })
+    }
+}
+
+impl ModelInstance for TractInstance {
+    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<Tensor>, Error> {
+        let (shape, data) = pack_inputs(&self.info.input, inputs)?;
+        let input_tensor =
+            tract_onnx::prelude::Tensor::from_shape(&shape, &data).map_err(|e| e.to_string())?;
+        let outputs = self
+            .model
+            .run(tvec!(input_tensor.into()))
+            .map_err(|e| e.to_string())?;
+        let logits = outputs[0]
+            .to_plain_array_view::<f32>()
+            .map_err(|e| e.to_string())?;
+        split_outputs(
+            &self.info.output,
+            logits.iter().copied().collect(),
+            shape[0],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::ModelInstance;
+
+    const IMAGE: usize = 3 * 224 * 224;
+    const MODEL_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../model_repository/image_classifier/1/model.onnx"
+    );
+
+    fn fixed_image() -> Vec<f32> {
+        (0..IMAGE).map(|i| (i % 257) as f32 / 128.0 - 1.0).collect()
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 0.001 + 0.001 * b.abs()
+    }
+
+    #[test]
+    #[ignore = "requires the local ResNet model"]
+    fn tract_backend_batches_like_single_images_and_survives_bad_input() {
+        let mut instance = TractInstance::load(
+            MODEL_PATH,
+            crate::onnx::read_model_info(MODEL_PATH).unwrap(),
+        )
+        .expect("model setup failed");
+        let first = vec![0.0; IMAGE];
+        let second = fixed_image();
+        let first_alone = instance.infer(vec![first.clone()]).unwrap();
+        let second_alone = instance.infer(vec![second.clone()]).unwrap();
+        let together = instance.infer(vec![first, second.clone()]).unwrap();
+        assert_eq!(together.len(), 2);
+        for (row, alone) in together.iter().zip([&first_alone[0], &second_alone[0]]) {
+            assert_eq!(row.len(), 1000);
+            for (class, (&a, &b)) in row.iter().zip(alone).enumerate() {
+                assert!(
+                    a.is_finite() && close(a, b),
+                    "class {class}: batched {a}, alone {b}"
+                );
+            }
+        }
+        assert!(
+            instance.infer(vec![vec![0.0; IMAGE - 1]]).is_err(),
+            "short image accepted"
+        );
+        let again = instance.infer(vec![second]).unwrap();
+        assert!(
+            again[0]
+                .iter()
+                .zip(&second_alone[0])
+                .all(|(&a, &b)| close(a, b)),
+            "state poisoned"
+        );
+
+        let out = {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+        .join("logits-tract.txt");
+        let text: Vec<String> = second_alone[0].iter().map(|v| v.to_string()).collect();
+        std::fs::write(&out, text.join("\n")).unwrap();
+    }
+}

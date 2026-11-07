@@ -1,0 +1,24 @@
+# Build
+FROM rust:1.99-trixie AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=tensorrt include /opt/tensorrt/include
+COPY --from=tensorrt lib/libnvinfer_lean.so.10.14.1 /opt/tensorrt/lib/
+RUN ln -s libnvinfer_lean.so.10.14.1 /opt/tensorrt/lib/libnvinfer_lean.so.10 \
+    && ln -s libnvinfer_lean.so.10 /opt/tensorrt/lib/libnvinfer_lean.so
+COPY --from=cuda include /opt/cuda/include
+COPY --from=cuda lib/libcudart_static.a /opt/cuda/lib/
+ENV TENSORRT_ROOT=/opt/tensorrt CUDA_ROOT=/opt/cuda
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY newt newt
+RUN cargo build --release -p newt --no-default-features --features tensorrt
+
+# Runtime
+FROM gcr.io/distroless/cc-debian13
+COPY --from=build /opt/tensorrt/lib/libnvinfer_lean.so.10 /app/lib/
+COPY --from=build /src/target/release/newt /app/server/
+ENV LD_LIBRARY_PATH=/app/lib
+WORKDIR /app/server
+ENTRYPOINT ["/app/server/newt"]

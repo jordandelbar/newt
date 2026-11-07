@@ -1,0 +1,35 @@
+# Build
+FROM rust:1.99-trixie AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY newt newt
+RUN cargo build --release -p newt --no-default-features --features ort-cuda
+
+# Nvidia
+FROM python:3.13-slim-trixie AS cuda
+RUN pip install --no-cache-dir --no-deps --target /wheels \
+        nvidia-cuda-runtime==13.0.96 \
+        nvidia-cublas==13.1.1.3 \
+        nvidia-curand==10.4.0.35 \
+        nvidia-cudnn-cu13==9.20.0.48 \
+    && mkdir /cuda \
+    && cp -L /wheels/nvidia/cu13/lib/libcudart.so.13 \
+             /wheels/nvidia/cu13/lib/libcublas.so.13 \
+             /wheels/nvidia/cu13/lib/libcublasLt.so.13 \
+             /wheels/nvidia/cu13/lib/libcurand.so.10 \
+             /wheels/nvidia/cudnn/lib/*.so.9 \
+             /cuda/
+
+# Runtime
+FROM gcr.io/distroless/cc-debian13
+COPY --from=build /src/target/release/newt \
+                  /src/target/release/libonnxruntime_providers_shared.so \
+                  /src/target/release/libonnxruntime_providers_cuda.so \
+                  /app/server/
+COPY --from=cuda /cuda /app/lib
+ENV LD_LIBRARY_PATH=/app/lib
+WORKDIR /app/server
+ENTRYPOINT ["/app/server/newt"]

@@ -37,6 +37,7 @@
           ];
 
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ];
           PROTOC = "${pkgs.protobuf}/bin/protoc";
           LLVM_COV = "${pkgs.rustc.llvmPackages.llvm}/bin/llvm-cov";
           LLVM_PROFDATA = "${pkgs.rustc.llvmPackages.llvm}/bin/llvm-profdata";

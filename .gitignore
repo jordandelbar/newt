@@ -35,3 +35,8 @@ lefthook-local.yml
 # Added by cargo
 
 /target
+
+# Models and engines for development
+/model_repository
+
+.zed
