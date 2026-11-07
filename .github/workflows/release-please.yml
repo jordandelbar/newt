@@ -24,12 +24,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare release
-        if: hashFiles('Cargo.toml') != ''
         uses: googleapis/release-please-action@v5
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-      - name: Await migration
-        if: hashFiles('Cargo.toml') == ''
-        run: echo 'Release automation starts when the root Cargo.toml is added.'

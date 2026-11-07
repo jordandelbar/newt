@@ -5,8 +5,10 @@
   "include-component-in-tag": false,
   "include-v-in-tag": true,
   "pull-request-title-pattern": "chore: release ${version}",
+  "separate-pull-requests": true,
+  "plugins": [{ "type": "cargo-workspace", "merge": false }],
   "packages": {
-    ".": {
+    "newt": {
       "release-type": "rust",
       "package-name": "newt",
       "changelog-sections": [
