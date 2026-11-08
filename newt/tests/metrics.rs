@@ -26,8 +26,7 @@ async fn scrape(server: &Server) -> String {
     body
 }
 
-/// Value of one exact series, e.g. `batch_size_count` or `requests_total{code="400"}`.
-/// Missing series count as 0.
+/// A series that was never encoded counts as 0.
 fn value(text: &str, series: &str) -> f64 {
     text.lines()
         .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
@@ -43,7 +42,8 @@ fn delta(before: &str, after: &str, series: &str) -> f64 {
 async fn metrics_endpoint_serves_prometheus_text() {
     let _guard = LOCK.lock().await;
     let server = start().await;
-    // Labelled families (requests, skipped_jobs) are only encoded once a label set exists.
+    // Send one request first: labelled families (requests, skipped_jobs) only appear once
+    // they have a label set.
     let infer = http(
         &server,
         "POST",
@@ -98,9 +98,8 @@ async fn each_infer_status_is_counted_once(
     server.shutdown().await;
 }
 
-/// Scenario: six requests arrive at once, so the batcher can group them in
-/// any way. Whatever the grouping, each job is queued once and lands in one
-/// batch, and the durations are reported in seconds.
+/// The batcher may group the six requests any way, so the assertions rely only on
+/// totals: each job is queued once and lands in exactly one batch.
 #[tokio::test(flavor = "multi_thread")]
 async fn real_traffic_feeds_queue_compute_and_batch_histograms() {
     let _guard = LOCK.lock().await;

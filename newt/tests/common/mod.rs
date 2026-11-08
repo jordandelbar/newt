@@ -1,6 +1,3 @@
-//! Shared by the integration tests: a generated ONNX model, a repository
-//! around it, a server on free ports, and a plain HTTP client.
-
 // Each test binary uses a different subset of these helpers.
 #![allow(dead_code)]
 
@@ -19,7 +16,6 @@ pub const CLASSES: usize = 2;
 /// Weights of the generated model: `[x0 + x2, x1 + x3]`.
 const WEIGHTS: [f32; FEATURES * CLASSES] = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
 
-/// A one-node ONNX model, `output = input x WEIGHTS`, with a dynamic batch.
 pub fn onnx_model(input: &str, output: &str) -> Vec<u8> {
     let weights = pb::TensorProto {
         name: Some("weights".to_string()),
@@ -77,25 +73,35 @@ fn batched(name: &str, items: usize) -> pb::ValueInfoProto {
     }
 }
 
-/// A repository in a temp dir with two generated models, served by whatever
-/// ONNX backend is compiled in (ORT on CPU, or tract). `broken` replaces
-/// mobilenet's model with garbage so that it fails to load.
-pub fn onnx_repo(name: &str, broken: bool) -> PathBuf {
+/// Wiped first so a rerun never sees the previous run's models.
+pub fn fresh_repo(group: &str, name: &str) -> PathBuf {
     let repo = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("onnx_repos")
+        .join(group)
         .join(name);
     let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    repo
+}
+
+pub fn model_dir(repo: &Path, model: &str, config: &str) -> PathBuf {
+    let version = repo.join(model).join("1");
+    std::fs::create_dir_all(&version).unwrap();
+    std::fs::write(repo.join(model).join("config.pbtxt"), config).unwrap();
+    version
+}
+
+/// `broken` gives mobilenet a garbage model so that it fails to load.
+pub fn onnx_repo(name: &str, broken: bool) -> PathBuf {
+    let repo = fresh_repo("onnx_repos", name);
     for (model, input, output) in [
         ("image_classifier", "image", "logits"),
         ("mobilenet", "input", "output"),
     ] {
-        let version = repo.join(model).join("1");
-        std::fs::create_dir_all(&version).unwrap();
-        std::fs::write(
-            repo.join(model).join("config.pbtxt"),
+        let version = model_dir(
+            &repo,
+            model,
             "platform: \"onnxruntime_onnx\"\nmax_batch_size: 8\ndynamic_batching { max_queue_delay_microseconds: 2000 }\n",
-        )
-        .unwrap();
+        );
         let onnx = if broken && model == "mobilenet" {
             b"not an onnx model".to_vec()
         } else {
@@ -134,7 +140,6 @@ pub async fn http(server: &Server, method: &str, path: &str, body: &str) -> (u16
     (raw[9..12].parse().unwrap(), body)
 }
 
-/// One JSON infer request with input `[1, 2, 3, 4]`, answered with `[4, 6]`.
 pub fn infer_body(input: &str) -> String {
     format!(
         r#"{{"inputs":[{{"name":"{input}","shape":[1,{FEATURES}],"datatype":"FP32","data":[1,2,3,4]}}]}}"#
@@ -184,26 +189,18 @@ pub fn onnx_multi_output_model() -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// A repository with one `multi_output` model. The batching delay is long so that
-/// requests sent together land in the same batch.
+/// The batching delay is long so that requests sent together land in the same batch.
 pub fn multi_output_repo(name: &str) -> PathBuf {
-    let repo = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("multi_output_repos")
-        .join(name);
-    let _ = std::fs::remove_dir_all(&repo);
-    let version = repo.join("multi_output").join("1");
-    std::fs::create_dir_all(&version).unwrap();
-    std::fs::write(
-        repo.join("multi_output").join("config.pbtxt"),
+    let repo = fresh_repo("multi_output_repos", name);
+    let version = model_dir(
+        &repo,
+        "multi_output",
         "platform: \"onnxruntime_onnx\"\nmax_batch_size: 8\ndynamic_batching { max_queue_delay_microseconds: 50000 }\n",
-    )
-    .unwrap();
+    );
     std::fs::write(version.join("model.onnx"), onnx_multi_output_model()).unwrap();
     repo
 }
 
-/// Like `http`, for responses that carry binary tensors: returns the status, the
-/// raw header block and the body bytes.
 pub async fn http_bytes(server: &Server, path: &str, body: &str) -> (u16, String, Vec<u8>) {
     let mut stream = tokio::net::TcpStream::connect(server.http_addr())
         .await
@@ -222,4 +219,17 @@ pub async fn http_bytes(server: &Server, path: &str, body: &str) -> (u16, String
         head,
         raw[split + 4..].to_vec(),
     )
+}
+
+pub fn le_bytes(floats: &[f32]) -> Vec<u8> {
+    floats.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+pub fn from_le_bytes(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
 }
