@@ -3,7 +3,6 @@ commit-msg:
     commitlint:
       run: commitlint --edit {1}
 
-# Tests and coverage belong in justfile and CI, never in Git hooks.
 pre-push:
   commands:
     fmt:

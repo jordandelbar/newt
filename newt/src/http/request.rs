@@ -3,8 +3,8 @@ use axum::body::Bytes;
 use super::InferRequest;
 use super::response::Encoding;
 use crate::engine::InferError;
-use crate::input::{check_input, decode_image, single_input};
 use crate::model::ModelInfo;
+use crate::protocol::{check_input, decode_input, select_outputs, single_input};
 
 #[derive(serde::Deserialize)]
 struct RequestParameters {
@@ -116,12 +116,25 @@ impl WireRequest {
 }
 
 impl InferRequest {
-    pub(super) fn from_wire(wire: WireRequest, info: &ModelInfo) -> Result<Self, InferError> {
+    pub(super) fn from_wire(
+        wire: WireRequest,
+        model_name: &str,
+        info: &ModelInfo,
+    ) -> Result<Self, InferError> {
         let expected = &info.input;
-        let output = &info.output.name;
         match wire {
             WireRequest::Json(request) => {
-                let encoding = request.encoding(output);
+                let names: Vec<&str> = request
+                    .outputs
+                    .iter()
+                    .flatten()
+                    .map(|output| output.name.as_str())
+                    .collect();
+                let selected = select_outputs(model_name, info, &names)?;
+                let encodings = selected
+                    .iter()
+                    .map(|&index| request.encoding(&info.outputs[index].name))
+                    .collect();
                 let input = single_input(request.inputs)?;
                 check_input(expected, &input.name, &input.datatype, &input.shape)?;
                 if input.data.len() != expected.item_len() {
@@ -131,12 +144,23 @@ impl InferRequest {
                 }
                 Ok(InferRequest {
                     id: request.id,
-                    image: input.data,
-                    encoding,
+                    input: input.data,
+                    selected,
+                    encodings,
                 })
             }
             WireRequest::Binary(request, raw) => {
-                let encoding = request.encoding(output);
+                let names: Vec<&str> = request
+                    .outputs
+                    .iter()
+                    .flatten()
+                    .map(|output| output.name.as_str())
+                    .collect();
+                let selected = select_outputs(model_name, info, &names)?;
+                let encodings = selected
+                    .iter()
+                    .map(|&index| request.encoding(&info.outputs[index].name))
+                    .collect();
                 let input = single_input(request.inputs)?;
                 check_input(expected, &input.name, &input.datatype, &input.shape)?;
                 if input.parameters.binary_data_size != 4 * expected.item_len() {
@@ -144,11 +168,11 @@ impl InferRequest {
                         "binary_data_size must match the shape".to_string(),
                     ));
                 }
-                let image = decode_image(expected, &raw)?;
                 Ok(InferRequest {
                     id: request.id,
-                    image,
-                    encoding,
+                    input: decode_input(expected, &raw)?,
+                    selected,
+                    encodings,
                 })
             }
         }

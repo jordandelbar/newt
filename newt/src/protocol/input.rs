@@ -37,11 +37,11 @@ pub(crate) fn check_input(
     Ok(())
 }
 
-pub(crate) fn decode_image(expected: &TensorInfo, raw: &[u8]) -> Result<Tensor, InferError> {
-    let image_bytes = 4 * expected.item_len();
-    if raw.len() != image_bytes {
+pub(crate) fn decode_input(expected: &TensorInfo, raw: &[u8]) -> Result<Tensor, InferError> {
+    let input_bytes = 4 * expected.item_len();
+    if raw.len() != input_bytes {
         return Err(InferError::BadRequest(format!(
-            "expected {image_bytes} bytes, got {}",
+            "expected {input_bytes} bytes, got {}",
             raw.len()
         )));
     }

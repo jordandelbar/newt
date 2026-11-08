@@ -127,7 +127,7 @@ mod tests {
 
         #[test]
         fn reads_a_triton_onnxruntime_config_as_is() {
-            // The config.pbtxt Triton itself served this model with (learn-with-ai triton track).
+            // The config.pbtxt Triton itself served this model with.
             let dir = tmp_model("image_classifier", TRITON_CONFIG);
             let cfg = ModelConfig::read(&dir).unwrap();
             assert_eq!(cfg.name, "image_classifier");

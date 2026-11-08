@@ -1,6 +1,6 @@
 use crate::engine::{InferError, Tensor, submit};
-use crate::input::{check_input, decode_image, single_input};
 use crate::model::TensorInfo;
+use crate::protocol::{check_input, decode_input, select_outputs, single_input};
 use crate::{AppState, EXTENSIONS, SERVER_NAME, SERVER_VERSION};
 
 pub mod proto {
@@ -63,7 +63,7 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
             versions: vec![model.version.to_string()],
             platform: model.platform.clone(),
             inputs: vec![(&info.input).into()],
-            outputs: vec![(&info.output).into()],
+            outputs: info.outputs.iter().map(Into::into).collect(),
             properties: Default::default(),
         }))
     }
@@ -74,22 +74,49 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
     ) -> Result<tonic::Response<proto::ModelInferResponse>, tonic::Status> {
         let model = self.state.models.find(&request.get_ref().model_name)?;
         let info = model.ready_info()?;
-        let (id, image) = decode(&info.input, request.into_inner())?;
-        let logits = submit(&model.job_tx, image).await?;
-        let bytes = logits.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let request = request.into_inner();
+        let names: Vec<&str> = request
+            .outputs
+            .iter()
+            .map(|output| output.name.as_str())
+            .collect();
+        let selected = select_outputs(&model.name, info, &names)?;
+        let (id, input) = decode(&info.input, request)?;
+        let result = submit(&model.job_tx, input).await?;
+        if result.tensors.len() != info.outputs.len() {
+            return Err(tonic::Status::internal(
+                "inference output count does not match model metadata",
+            ));
+        }
+        let raw_output_contents = selected
+            .iter()
+            .map(|&index| &result.tensors[index])
+            .map(|tensor| {
+                tensor
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect()
+            })
+            .collect();
         Ok(tonic::Response::new(proto::ModelInferResponse {
             model_name: model.name.clone(),
             model_version: model.version.to_string(),
             id,
             parameters: Default::default(),
-            outputs: vec![proto::model_infer_response::InferOutputTensor {
-                name: info.output.name.clone(),
-                datatype: info.output.datatype.clone(),
-                shape: info.output.item_shape(),
-                parameters: Default::default(),
-                contents: None,
-            }],
-            raw_output_contents: vec![bytes],
+            outputs: selected
+                .iter()
+                .map(|&index| &info.outputs[index])
+                .map(
+                    |output_info| proto::model_infer_response::InferOutputTensor {
+                        name: output_info.name.clone(),
+                        datatype: output_info.datatype.clone(),
+                        shape: output_info.item_shape(),
+                        parameters: Default::default(),
+                        contents: None,
+                    },
+                )
+                .collect(),
+            raw_output_contents,
         }))
     }
 }
@@ -128,10 +155,9 @@ fn decode(
     let input = single_input(request.inputs)?;
     check_input(expected, &input.name, &input.datatype, &input.shape)?;
     let raw = request.raw_input_contents.first().ok_or_else(|| {
-        InferError::BadRequest("send the image in raw_input_contents".to_string())
+        InferError::BadRequest("send the input in raw_input_contents".to_string())
     })?;
-    let image = decode_image(expected, raw)?;
-    Ok((request.id, image))
+    Ok((request.id, decode_input(expected, raw)?))
 }
 
 #[cfg(test)]
@@ -319,7 +345,7 @@ mod tests {
         async fn describes_the_signature_the_model_loaded_with() {
             let mut info = ModelInfo::resnet();
             info.input.name = "pixels".to_string();
-            info.output.shape = vec![-1, 10];
+            info.outputs[0].shape = vec![-1, 10];
             let (model, _jobs) = Model::stub("resnet", Load::Loaded(info));
             let service = service(vec![model]);
 
@@ -390,6 +416,7 @@ mod tests {
     mod model_infer {
         use super::{IMAGE, le_bytes, service, tensor, valid_request};
         use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
+        use crate::grpc::proto::model_infer_request::InferRequestedOutputTensor;
         use crate::grpc::proto::model_infer_response::InferOutputTensor;
         use crate::grpc::proto::{ModelInferRequest, ModelInferResponse};
         use crate::model::{Load, Model, ModelInfo, Worker};
@@ -409,7 +436,11 @@ mod tests {
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.tensor, expected);
-                job.reply.send(Ok(reply)).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
             });
             let request = ModelInferRequest {
                 id: "grpc-7".to_string(),
@@ -436,6 +467,61 @@ mod tests {
                     }],
                     raw_output_contents: vec![le_bytes(&logits)],
                 }
+            );
+        }
+
+        #[rstest]
+        #[case::all_when_none_requested(&[], &["embedding", "logits", "probs"])]
+        #[case::subset(&["probs"], &["probs"])]
+        #[case::subset_sorted_by_name(&["probs", "embedding"], &["embedding", "probs"])]
+        #[tokio::test]
+        async fn pairs_each_requested_output_with_its_own_bytes(
+            #[case] requested: &[&str],
+            #[case] expected: &[&str],
+        ) {
+            let marker = |name: &str| match name {
+                "logits" => vec![1.0f32; 1000],
+                "probs" => vec![2.0f32; 1000],
+                "embedding" => vec![3.0f32; 512],
+                other => panic!("no output {other}"),
+            };
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet_multi()));
+            let service = service(vec![model]);
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![marker("logits"), marker("probs"), marker("embedding")],
+                    }))
+                    .unwrap();
+            });
+            let request = ModelInferRequest {
+                outputs: requested
+                    .iter()
+                    .map(|name| InferRequestedOutputTensor {
+                        name: name.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..valid_request()
+            };
+
+            let response = service
+                .model_infer(Request::new(request))
+                .await
+                .unwrap()
+                .into_inner();
+
+            worker.await.unwrap();
+            let names: Vec<&str> = response.outputs.iter().map(|o| o.name.as_str()).collect();
+            assert_eq!(names, expected);
+            let raw: Vec<Vec<u8>> = expected
+                .iter()
+                .map(|name| le_bytes(&marker(name)))
+                .collect();
+            assert_eq!(
+                response.raw_output_contents, raw,
+                "bytes do not match their names"
             );
         }
 
@@ -483,7 +569,7 @@ mod tests {
         #[rstest]
         #[case::no_raw_input_contents(
             ModelInferRequest { raw_input_contents: vec![], ..valid_request() },
-            "send the image in raw_input_contents"
+            "send the input in raw_input_contents"
         )]
         #[case::short_raw_bytes(
             ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE - 4]], ..valid_request() },
@@ -587,7 +673,11 @@ mod tests {
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.tensor.len(), 784);
-                job.reply.send(Ok(reply)).unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
             });
             let request = ModelInferRequest {
                 model_name: "mnist".to_string(),

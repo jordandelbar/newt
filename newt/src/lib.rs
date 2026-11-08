@@ -2,12 +2,12 @@ mod backend;
 mod config;
 mod engine;
 mod http;
-mod input;
 mod metrics;
 mod model;
 mod models;
 #[cfg(any(feature = "ort", feature = "tract"))]
 mod onnx;
+mod protocol;
 mod repository;
 mod server;
 
