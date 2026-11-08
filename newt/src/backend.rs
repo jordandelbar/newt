@@ -30,11 +30,11 @@ pub fn pack_inputs(
     let batch_size = inputs.len();
     let capacity = batch_size * expected.item_len();
     let mut output = Vec::with_capacity(capacity);
-    for image in inputs {
-        if image.len() != expected.item_len() {
-            return Err("image size is incorrect".to_string());
+    for input in inputs {
+        if input.len() != expected.item_len() {
+            return Err("input size is incorrect".to_string());
         }
-        output.extend(image);
+        output.extend(input);
     }
     let mut shape = vec![batch_size];
     shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
@@ -275,23 +275,23 @@ mod tests {
         #[case::short_image(
             ModelInfo::resnet().input,
             vec![vec![0.0; IMAGE_SIZE - 1]],
-            "image size is incorrect"
+            "input size is incorrect"
         )]
         #[case::oversized_image(
             ModelInfo::resnet().input,
             vec![vec![0.0; IMAGE_SIZE + 1]],
-            "image size is incorrect"
+            "input size is incorrect"
         )]
         // The total fits two images, but neither individual image has the right size.
         #[case::valid_total_with_invalid_images(
             ModelInfo::resnet().input,
             vec![vec![0.0; IMAGE_SIZE - 1], vec![0.0; IMAGE_SIZE + 1]],
-            "image size is incorrect"
+            "input size is incorrect"
         )]
         #[case::image_sized_for_another_model(
             ModelInfo::mnist().input,
             vec![vec![0.0; IMAGE_SIZE]],
-            "image size is incorrect"
+            "input size is incorrect"
         )]
         fn rejects_images_that_do_not_match_the_input(
             #[case] input: TensorInfo,

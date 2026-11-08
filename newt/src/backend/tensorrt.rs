@@ -66,11 +66,11 @@ impl TensorrtInstance {
         if batch_size == 0 || batch_size * item > buffer.len() {
             return Err(format!("batch of {batch_size} does not fit the engine"));
         }
-        for (image, slot) in inputs.iter().zip(buffer.chunks_exact_mut(item)) {
-            if image.len() != item {
-                return Err("image size is incorrect".to_string());
+        for (input, slot) in inputs.iter().zip(buffer.chunks_exact_mut(item)) {
+            if input.len() != item {
+                return Err("input size is incorrect".to_string());
             }
-            slot.copy_from_slice(image);
+            slot.copy_from_slice(input);
         }
 
         ffi::infer(self.engine.pin_mut(), batch_size as i32).map_err(|e| e.to_string())?;

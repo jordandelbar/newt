@@ -84,7 +84,8 @@ pub(crate) async fn model_ready(
 
 struct InferRequest {
     id: Option<String>,
-    image: Tensor,
+    input: Tensor,
+    selected: Vec<usize>,
     encodings: Vec<Encoding>,
 }
 
@@ -114,13 +115,14 @@ pub(crate) async fn model_infer(
 ) -> Result<response::InferResponse, InferError> {
     let model = app_state.models.find(&name)?;
     let info = model.ready_info()?;
-    let request = InferRequest::from_wire(WireRequest::parse(&headers, body)?, info)?;
-    let result = submit(&model.job_tx, request.image).await?;
+    let request = InferRequest::from_wire(WireRequest::parse(&headers, body)?, &model.name, info)?;
+    let result = submit(&model.job_tx, request.input).await?;
     response::InferResponse::from_inference(
         &model,
         request.id,
         result,
         &info.outputs,
+        &request.selected,
         &request.encodings,
     )
 }
@@ -749,10 +751,6 @@ mod tests {
             json!([{"name": "logits", "parameters": {"binary_data": false}}])
         )]
         #[case::our_output_without_parameters("outputs", json!([{"name": "logits"}]))]
-        #[case::another_output_binary(
-            "outputs",
-            json!([{"name": "other", "parameters": {"binary_data": true}}])
-        )]
         #[tokio::test]
         async fn stays_json_unless_our_output_is_asked_as_binary(
             #[case] field: &str,
@@ -1048,6 +1046,132 @@ mod tests {
                     "extensions": ["binary_tensor_data"],
                 })
             );
+        }
+    }
+
+    mod multiple_outputs {
+        use super::{bytes, from_le_bytes, json, post};
+        use crate::AppState;
+        use crate::model::{Load, Model, ModelInfo};
+        use axum::http::StatusCode;
+        use rstest::rstest;
+        use serde_json::{Value, json};
+
+        const IMAGE: usize = 3 * 224 * 224;
+
+        fn marker(name: &str) -> Vec<f32> {
+            match name {
+                "logits" => vec![1.0; 1000],
+                "probs" => vec![2.0; 1000],
+                "embedding" => vec![3.0; 512],
+                other => panic!("no output {other}"),
+            }
+        }
+
+        fn resnet_multi() -> AppState {
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet_multi()));
+            tokio::spawn(async move {
+                while let Some(job) = jobs.recv().await {
+                    let tensors = vec![marker("logits"), marker("probs"), marker("embedding")];
+                    let _ = job
+                        .reply
+                        .send(Ok(crate::engine::InferenceOutput { tensors }));
+                }
+            });
+            AppState::with(vec![model])
+        }
+
+        fn request(outputs: Option<Value>) -> String {
+            let mut body = json!({
+                "inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}],
+            });
+            if let Some(outputs) = outputs {
+                body["outputs"] = outputs;
+            }
+            body.to_string()
+        }
+
+        #[rstest]
+        #[case::no_list(None, &["embedding", "logits", "probs"])]
+        #[case::empty_list(Some(json!([])), &["embedding", "logits", "probs"])]
+        #[case::subset(Some(json!([{"name": "probs"}])), &["probs"])]
+        #[case::subset_sorted_by_name(
+            Some(json!([{"name": "probs"}, {"name": "embedding"}])),
+            &["embedding", "probs"]
+        )]
+        #[case::duplicates_collapse(Some(json!([{"name": "probs"}, {"name": "probs"}])), &["probs"])]
+        #[tokio::test]
+        async fn returns_the_requested_outputs_with_their_own_data(
+            #[case] outputs: Option<Value>,
+            #[case] expected: &[&str],
+        ) {
+            let response = post(resnet_multi(), "/v2/models/resnet/infer", request(outputs)).await;
+
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = json(response).await;
+            let names: Vec<&str> = body["outputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|output| output["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, expected);
+            for output in body["outputs"].as_array().unwrap() {
+                let name = output["name"].as_str().unwrap();
+                assert_eq!(
+                    output["data"],
+                    json!(marker(name)),
+                    "{name} carries the wrong data"
+                );
+            }
+        }
+
+        #[rstest]
+        #[case::alone(json!([{"name": "nope"}]))]
+        #[case::mixed_with_valid(json!([{"name": "probs"}, {"name": "nope"}]))]
+        #[tokio::test]
+        async fn an_unknown_output_is_400_like_triton(#[case] outputs: Value) {
+            let response = post(
+                resnet_multi(),
+                "/v2/models/resnet/infer",
+                request(Some(outputs)),
+            )
+            .await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                json(response).await,
+                json!({"error": "unexpected inference output 'nope' for model 'resnet'"})
+            );
+        }
+
+        #[tokio::test]
+        async fn each_selected_output_keeps_its_own_encoding() {
+            let outputs = json!([
+                {"name": "probs", "parameters": {"binary_data": true}},
+                {"name": "embedding"},
+            ]);
+
+            let response = post(
+                resnet_multi(),
+                "/v2/models/resnet/infer",
+                request(Some(outputs)),
+            )
+            .await;
+
+            assert_eq!(response.status(), StatusCode::OK);
+            let header_len: usize = response.headers()["inference-header-content-length"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let body = bytes(response).await;
+            let head: Value = serde_json::from_slice(&body[..header_len]).unwrap();
+            assert_eq!(head["outputs"][0]["name"], "embedding");
+            assert_eq!(head["outputs"][0]["data"], json!(marker("embedding")));
+            assert_eq!(head["outputs"][1]["name"], "probs");
+            assert_eq!(head["outputs"][1]["parameters"]["binary_data_size"], 4000);
+            assert_eq!(from_le_bytes(&body[header_len..]), marker("probs"));
         }
     }
 }

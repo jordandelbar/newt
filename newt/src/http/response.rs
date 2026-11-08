@@ -105,11 +105,12 @@ impl InferResponse {
     pub(super) fn from_inference(
         model: &Model,
         id: Option<String>,
-        result: InferenceOutput,
+        mut result: InferenceOutput,
         outputs: &[TensorInfo],
+        selected: &[usize],
         encodings: &[Encoding],
     ) -> Result<Self, InferError> {
-        if result.tensors.len() != outputs.len() || encodings.len() != outputs.len() {
+        if result.tensors.len() != outputs.len() || encodings.len() != selected.len() {
             return Err(InferError::Worker(
                 "output values, metadata, and encodings must have matching counts".to_string(),
             ));
@@ -118,9 +119,9 @@ impl InferResponse {
         let mut binary_data = Vec::new();
         let mut has_binary = false;
 
-        for ((tensor, output_info), encoding) in
-            result.tensors.into_iter().zip(outputs).zip(encodings)
-        {
+        for (&index, encoding) in selected.iter().zip(encodings) {
+            let tensor = std::mem::take(&mut result.tensors[index]);
+            let output_info = &outputs[index];
             let (data, parameters) = match encoding {
                 Encoding::Json => (Some(tensor), None),
                 Encoding::Binary => {

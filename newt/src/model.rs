@@ -243,6 +243,23 @@ impl ModelInfo {
         }
     }
 
+    /// ResNet-18 with three outputs, in this config order: logits, probs, embedding.
+    pub(crate) fn resnet_multi() -> Self {
+        let tensor = |name: &str, shape: &[i64]| TensorInfo {
+            name: name.to_string(),
+            datatype: "FP32".to_string(),
+            shape: shape.to_vec(),
+        };
+        ModelInfo {
+            input: tensor("image", &[-1, 3, 224, 224]),
+            outputs: vec![
+                tensor("logits", &[-1, 1000]),
+                tensor("probs", &[-1, 1000]),
+                tensor("embedding", &[-1, 512]),
+            ],
+        }
+    }
+
     pub(crate) fn mnist() -> Self {
         let tensor = |name: &str, shape: &[i64]| TensorInfo {
             name: name.to_string(),
