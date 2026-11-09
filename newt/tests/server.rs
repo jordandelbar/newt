@@ -130,7 +130,7 @@ async fn grpc_infer_computes_with_the_loaded_model(
             shape: vec![1, FEATURES as i64],
             ..Default::default()
         }],
-        raw_input_contents: vec![le_bytes(&[1.0, 2.0, 3.0, 4.0])],
+        raw_input_contents: vec![le_bytes(&[1.0, 2.0, 3.0, 4.0]).into()],
         ..Default::default()
     };
 

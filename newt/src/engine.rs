@@ -1,14 +1,14 @@
 use tokio::sync::{mpsc, oneshot, oneshot::Sender};
 
-use crate::{backend::ModelInstance, metrics::METRICS};
+use crate::{backend::ModelInstance, metrics::METRICS, tensor::Tensor};
 
-pub(crate) type Tensor = Vec<f32>;
+pub(crate) type OutputTensor = Vec<f32>;
 pub(crate) type Error = String;
 type Batch = Vec<Job>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InferenceOutput {
-    pub(crate) tensors: Vec<Tensor>,
+    pub(crate) tensors: Vec<OutputTensor>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -191,7 +191,7 @@ mod tests {
         let (reply, receiver) = oneshot::channel();
         (
             Job {
-                tensor: vec![value],
+                tensor: Tensor::from_f32(&[value]),
                 reply,
                 deadline: std::time::Instant::now() + Duration::from_secs(30),
                 admission_timestamp: std::time::Instant::now(),
@@ -231,14 +231,14 @@ mod tests {
         super::gpu_worker(
             std::sync::Arc::new(std::sync::Mutex::new(input)),
             ready,
-            |inputs: Vec<Vec<f32>>| {
+            |inputs: Vec<Tensor>| {
                 std::thread::sleep(std::time::Duration::from_millis(
                     10 + 10 * inputs.len() as u64,
                 ));
                 Ok(inputs
                     .into_iter()
                     .map(|tensor| InferenceOutput {
-                        tensors: vec![tensor],
+                        tensors: vec![tensor.f32s().collect()],
                     })
                     .collect())
             },
@@ -323,7 +323,7 @@ mod tests {
             let batch = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
             assert!(start.elapsed() >= delay, "partial batch flushed too early");
             assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].tensor, vec![7.0]);
+            assert_eq!(batch[0].tensor, Tensor::from_f32(&[7.0]));
             drop(tx);
             timeout(LIMIT, task).await.unwrap().unwrap();
         }
@@ -366,7 +366,7 @@ mod tests {
             tx.try_send(job(3.0).0).unwrap();
             let batch = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
             assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].tensor, vec![3.0]);
+            assert_eq!(batch[0].tensor, Tensor::from_f32(&[3.0]));
             drop(tx);
             timeout(LIMIT, task).await.unwrap().unwrap();
         }
@@ -409,7 +409,11 @@ mod tests {
                 let mut values = Vec::new();
                 while let Some(batch) = batches.recv().await {
                     sizes.push(batch.len());
-                    values.extend(batch.into_iter().map(|job| job.tensor[0]));
+                    values.extend(
+                        batch
+                            .into_iter()
+                            .map(|job| job.tensor.f32s().next().unwrap()),
+                    );
                 }
                 (sizes, values)
             })
@@ -491,7 +495,7 @@ mod tests {
             let values: Vec<_> = first
                 .into_iter()
                 .chain(second)
-                .map(|j| j.tensor[0])
+                .map(|j| j.tensor.f32s().next().unwrap())
                 .collect();
             assert_eq!(values, vec![0.0, 1.0, 2.0, 3.0]);
             h.stop().await;
@@ -551,13 +555,13 @@ mod tests {
         }
 
         impl ModelInstance for Counting {
-            fn infer(&mut self, inputs: Vec<Vec<f32>>) -> Result<Vec<InferenceOutput>, String> {
+            fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, String> {
                 self.calls += 1;
                 let add = self.calls as f32;
                 Ok(inputs
                     .into_iter()
                     .map(|t| InferenceOutput {
-                        tensors: vec![t.into_iter().map(|v| v + add).collect()],
+                        tensors: vec![t.f32s().map(|v| v + add).collect()],
                     })
                     .collect())
             }
@@ -819,7 +823,7 @@ mod tests {
                 gpu_worker(
                     std::sync::Arc::new(std::sync::Mutex::new(input)),
                     ready,
-                    |inputs: Vec<Vec<f32>>| {
+                    |inputs: Vec<Tensor>| {
                         calls += 1;
                         if calls == 1 {
                             Err("model execution failed".to_string())
@@ -828,7 +832,7 @@ mod tests {
                                 .into_iter()
                                 .map(|tensor| InferenceOutput {
                                     tensors: vec![
-                                        tensor.into_iter().map(|value| value + 100.0).collect(),
+                                        tensor.f32s().map(|value| value + 100.0).collect(),
                                     ],
                                 })
                                 .collect())
@@ -986,7 +990,7 @@ mod tests {
     }
 
     mod submit {
-        use super::{InferError, InferenceOutput, Job, submit};
+        use super::{InferError, InferenceOutput, Job, Tensor, submit};
         use tokio::sync::mpsc;
 
         #[tokio::test]
@@ -994,7 +998,7 @@ mod tests {
             let (job_tx, mut jobs) = mpsc::channel::<Job>(1);
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                let doubled = job.tensor.iter().map(|v| v * 2.0).collect();
+                let doubled = job.tensor.f32s().map(|v| v * 2.0).collect();
                 job.reply
                     .send(Ok(InferenceOutput {
                         tensors: vec![doubled],
@@ -1002,7 +1006,7 @@ mod tests {
                     .unwrap();
             });
 
-            let result = submit(&job_tx, vec![1.0, 2.0]).await;
+            let result = submit(&job_tx, Tensor::from_f32(&[1.0, 2.0])).await;
 
             assert_eq!(
                 result.unwrap(),
@@ -1018,7 +1022,7 @@ mod tests {
             let (job_tx, mut jobs) = mpsc::channel(1);
             let worker = tokio::spawn(async move { jobs.recv().await.unwrap() });
 
-            let result = submit(&job_tx, vec![1.0]).await;
+            let result = submit(&job_tx, Tensor::from_f32(&[1.0])).await;
 
             let job = worker.await.unwrap();
             assert!(matches!(result, Err(InferError::Timeout)), "{result:?}");

@@ -10,6 +10,7 @@ mod onnx;
 mod protocol;
 mod repository;
 mod server;
+mod tensor;
 
 mod grpc;
 

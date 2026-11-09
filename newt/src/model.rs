@@ -223,7 +223,7 @@ fn parked_job() -> Job {
     let now = std::time::Instant::now();
     Job {
         reply,
-        tensor: vec![],
+        tensor: crate::tensor::Tensor::from_f32(&[]),
         deadline: now + std::time::Duration::from_secs(30),
         admission_timestamp: now,
     }

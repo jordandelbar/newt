@@ -1,6 +1,7 @@
 use super::{ModelInstance, pack_inputs, split_outputs};
-use crate::engine::{Error, InferenceOutput, Tensor};
+use crate::engine::{Error, InferenceOutput};
 use crate::model::ModelInfo;
+use crate::tensor::Tensor;
 
 fn environment() -> ort::Result<ort::environment::Environment> {
     static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
@@ -71,6 +72,7 @@ impl ModelInstance for OrtInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tensor::tensors;
 
     mod real_model {
         use super::*;
@@ -108,9 +110,13 @@ mod tests {
             .expect("model setup failed");
             let first = vec![0.0; IMAGE];
             let second = fixed_image();
-            let first_alone = instance.infer(vec![first.clone()]).unwrap();
-            let second_alone = instance.infer(vec![second.clone()]).unwrap();
-            let together = instance.infer(vec![first, second.clone()]).unwrap();
+            let first_alone = instance
+                .infer(tensors(std::slice::from_ref(&first)))
+                .unwrap();
+            let second_alone = instance
+                .infer(tensors(std::slice::from_ref(&second)))
+                .unwrap();
+            let together = instance.infer(tensors(&[first, second.clone()])).unwrap();
             assert_eq!(together.len(), 2);
             for (row, alone) in together
                 .iter()
@@ -127,10 +133,10 @@ mod tests {
                 }
             }
             assert!(
-                instance.infer(vec![vec![0.0; IMAGE - 1]]).is_err(),
+                instance.infer(tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
                 "short image accepted"
             );
-            let again = instance.infer(vec![second]).unwrap();
+            let again = instance.infer(tensors(&[second])).unwrap();
             assert!(
                 again[0].tensors[0]
                     .iter()
@@ -178,7 +184,7 @@ mod tests {
             options.enable_profiling(&prefix).unwrap();
             let (shape, data) = pack_inputs(
                 &crate::model::ModelInfo::resnet().input,
-                vec![vec![0.0; 3 * 224 * 224]],
+                tensors(&[vec![0.0; 3 * 224 * 224]]),
             )
             .unwrap();
             let input = ort::value::Tensor::from_array((shape, data)).unwrap();

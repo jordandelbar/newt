@@ -1,5 +1,7 @@
-use crate::engine::{InferError, Tensor};
+use crate::engine::InferError;
 use crate::model::TensorInfo;
+use crate::tensor::Tensor;
+use bytes::Bytes;
 
 pub(crate) fn single_input<T>(inputs: Vec<T>) -> Result<T, InferError> {
     if inputs.len() != 1 {
@@ -37,7 +39,7 @@ pub(crate) fn check_input(
     Ok(())
 }
 
-pub(crate) fn decode_input(expected: &TensorInfo, raw: &[u8]) -> Result<Tensor, InferError> {
+pub(crate) fn check_raw_input(expected: &TensorInfo, raw: Bytes) -> Result<Tensor, InferError> {
     let input_bytes = 4 * expected.item_len();
     if raw.len() != input_bytes {
         return Err(InferError::BadRequest(format!(
@@ -45,10 +47,5 @@ pub(crate) fn decode_input(expected: &TensorInfo, raw: &[u8]) -> Result<Tensor, 
             raw.len()
         )));
     }
-    Ok(raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect())
+    Ok(Tensor::from_bytes(raw))
 }

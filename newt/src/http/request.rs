@@ -4,7 +4,8 @@ use super::InferRequest;
 use super::response::Encoding;
 use crate::engine::InferError;
 use crate::model::ModelInfo;
-use crate::protocol::{check_input, decode_input, select_outputs, single_input};
+use crate::protocol::{check_input, check_raw_input, select_outputs, single_input};
+use crate::tensor::Tensor;
 
 #[derive(serde::Deserialize)]
 struct RequestParameters {
@@ -144,7 +145,7 @@ impl InferRequest {
                 }
                 Ok(InferRequest {
                     id: request.id,
-                    input: input.data,
+                    input: Tensor::from_f32(&input.data),
                     selected,
                     encodings,
                 })
@@ -170,7 +171,7 @@ impl InferRequest {
                 }
                 Ok(InferRequest {
                     id: request.id,
-                    input: decode_input(expected, &raw)?,
+                    input: check_raw_input(expected, raw)?,
                     selected,
                     encodings,
                 })

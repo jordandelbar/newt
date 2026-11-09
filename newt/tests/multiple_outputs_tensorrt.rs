@@ -139,7 +139,7 @@ async fn grpc_infer_pairs_each_requested_output_with_its_own_bytes() {
             shape: vec![1, 4],
             ..Default::default()
         }],
-        raw_input_contents: vec![le_bytes(&[1.0, 2.0, 3.0, 4.0])],
+        raw_input_contents: vec![le_bytes(&[1.0, 2.0, 3.0, 4.0]).into()],
         outputs: vec![
             InferRequestedOutputTensor {
                 name: "scores".into(),
