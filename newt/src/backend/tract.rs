@@ -11,6 +11,7 @@ const THREADS: usize = 4;
 pub struct TractInstance {
     model: Arc<TypedRunnableModel>,
     info: ModelInfo,
+    input: Vec<f32>,
 }
 
 impl TractInstance {
@@ -20,15 +21,19 @@ impl TractInstance {
             .model_for_path(model_path)?
             .into_optimized()?
             .into_runnable()?;
-        Ok(Self { model, info })
+        Ok(Self {
+            model,
+            info,
+            input: Vec::new(),
+        })
     }
 }
 
 impl ModelInstance for TractInstance {
     fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
-        let (shape, data) = pack_inputs(&self.info.input, inputs)?;
-        let input_tensor =
-            tract_onnx::prelude::Tensor::from_shape(&shape, &data).map_err(|e| e.to_string())?;
+        let shape = pack_inputs(&self.info.input, inputs, &mut self.input)?;
+        let input_tensor = tract_onnx::prelude::Tensor::from_shape(&shape, &self.input)
+            .map_err(|e| e.to_string())?;
         let outputs = self
             .model
             .run(tvec!(input_tensor.into()))

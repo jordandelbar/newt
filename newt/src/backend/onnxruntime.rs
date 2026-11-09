@@ -14,6 +14,7 @@ fn environment() -> ort::Result<ort::environment::Environment> {
 pub struct OrtInstance {
     session: ort::session::Session,
     info: ModelInfo,
+    input: Vec<f32>,
 }
 
 impl OrtInstance {
@@ -28,16 +29,20 @@ impl OrtInstance {
                 .error_on_failure()])?;
         }
         let session = builder.commit_from_file(model_path)?;
-        Ok(Self { session, info })
+        Ok(Self {
+            session,
+            info,
+            input: Vec::new(),
+        })
     }
 }
 
 impl ModelInstance for OrtInstance {
     fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
-        let (shape, data) = pack_inputs(&self.info.input, inputs)?;
+        let shape = pack_inputs(&self.info.input, inputs, &mut self.input)?;
         let batch_size = shape[0];
-        let input_tensor =
-            ort::value::Tensor::from_array((shape, data)).map_err(|error| error.to_string())?;
+        let input_tensor = ort::value::TensorRef::from_array_view((shape, self.input.as_slice()))
+            .map_err(|error| error.to_string())?;
         let outputs = self
             .session
             .run(ort::inputs![self.info.input.name.as_str() => input_tensor])
@@ -182,9 +187,11 @@ mod tests {
                 std::env::temp_dir().join(format!("inference-placement-{}", std::process::id()));
             let mut options = RunOptions::new().unwrap();
             options.enable_profiling(&prefix).unwrap();
-            let (shape, data) = pack_inputs(
+            let mut data = Vec::new();
+            let shape = pack_inputs(
                 &crate::model::ModelInfo::resnet().input,
                 tensors(&[vec![0.0; 3 * 224 * 224]]),
+                &mut data,
             )
             .unwrap();
             let input = ort::value::Tensor::from_array((shape, data)).unwrap();
