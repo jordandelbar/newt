@@ -59,26 +59,90 @@ pub fn split_outputs(
         .collect())
 }
 
-pub trait ModelInstance {
-    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error>;
+pub trait RunBatch {
+    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error>;
 
     fn max_batch(&self) -> Option<usize> {
         None
     }
 }
 
-impl<F> ModelInstance for F
+impl<F> RunBatch for F
 where
     F: FnMut(Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error>,
 {
-    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
+    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
         self(inputs)
     }
 }
 
+pub trait ModelInstance {
+    fn submit(&mut self, inputs: Vec<Tensor>) -> Result<(), Error>;
+
+    fn ready(&self) -> bool;
+
+    fn collect(&mut self) -> Result<Vec<InferenceOutput>, Error>;
+
+    fn depth(&self) -> usize {
+        1
+    }
+
+    fn max_batch(&self) -> Option<usize> {
+        None
+    }
+}
+
+pub struct Immediate<R> {
+    runner: R,
+    results: std::collections::VecDeque<Result<Vec<InferenceOutput>, Error>>,
+}
+
+impl<R> Immediate<R> {
+    pub fn new(runner: R) -> Self {
+        Self {
+            runner,
+            results: Default::default(),
+        }
+    }
+}
+
+impl<R: RunBatch> ModelInstance for Immediate<R> {
+    fn submit(&mut self, inputs: Vec<Tensor>) -> Result<(), Error> {
+        let result = self.runner.run(inputs);
+        self.results.push_back(result);
+        Ok(())
+    }
+
+    fn ready(&self) -> bool {
+        true
+    }
+
+    fn collect(&mut self) -> Result<Vec<InferenceOutput>, Error> {
+        self.results
+            .pop_front()
+            .unwrap_or_else(|| Err("no batch was submitted".to_string()))
+    }
+
+    fn max_batch(&self) -> Option<usize> {
+        self.runner.max_batch()
+    }
+}
+
 impl ModelInstance for Box<dyn ModelInstance> {
-    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
-        (**self).infer(inputs)
+    fn submit(&mut self, inputs: Vec<Tensor>) -> Result<(), Error> {
+        (**self).submit(inputs)
+    }
+
+    fn ready(&self) -> bool {
+        (**self).ready()
+    }
+
+    fn collect(&mut self) -> Result<Vec<InferenceOutput>, Error> {
+        (**self).collect()
+    }
+
+    fn depth(&self) -> usize {
+        (**self).depth()
     }
 
     fn max_batch(&self) -> Option<usize> {
@@ -99,7 +163,7 @@ pub fn load_instance(
             })?;
             let instance = TensorrtInstance::load(&entry.version_dir.join(file).to_string_lossy())?;
             let info = instance.info().clone();
-            (Box::new(instance), info)
+            (Box::new(Immediate::new(instance)), info)
         }
         #[cfg(feature = "ort")]
         "onnxruntime_onnx" => {
@@ -107,7 +171,7 @@ pub fn load_instance(
             let path = path.to_string_lossy();
             let info = crate::onnx::read_model_info(&path)?;
             let instance = OrtInstance::load(&path, info.clone()).map_err(|e| e.to_string())?;
-            (Box::new(instance), info)
+            (Box::new(Immediate::new(instance)), info)
         }
         #[cfg(all(feature = "tract", not(feature = "ort")))]
         "onnxruntime_onnx" => {
@@ -115,7 +179,7 @@ pub fn load_instance(
             let path = path.to_string_lossy();
             let info = crate::onnx::read_model_info(&path)?;
             let instance = TractInstance::load(&path, info.clone()).map_err(|e| e.to_string())?;
-            (Box::new(instance), info)
+            (Box::new(Immediate::new(instance)), info)
         }
         other => return Err(format!("platform {other:?} is not supported by this build")),
     };

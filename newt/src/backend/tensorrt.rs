@@ -1,4 +1,4 @@
-use super::{ModelInstance, split_outputs};
+use super::{RunBatch, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
 use crate::tensor::Tensor;
@@ -108,8 +108,8 @@ impl TensorrtInstance {
     }
 }
 
-impl ModelInstance for TensorrtInstance {
-    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
+impl RunBatch for TensorrtInstance {
+    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
         if inputs.is_empty() {
             return Err("inputs is empty".to_string());
         }
@@ -135,7 +135,7 @@ pub fn compute_capability() -> Result<String, Error> {
 #[cfg(all(test, feature = "ort-cuda"))]
 mod tests {
     use super::*;
-    use crate::backend::{ModelInstance, OrtInstance};
+    use crate::backend::{OrtInstance, RunBatch};
     use crate::tensor::tensors;
 
     const IMAGE: usize = 3 * 224 * 224;
@@ -188,7 +188,7 @@ mod tests {
         let info = crate::onnx::read_model_info(MODEL_PATH).unwrap();
         OrtInstance::load(MODEL_PATH, info)
             .unwrap()
-            .infer(tensors(&images()))
+            .run(tensors(&images()))
             .unwrap()
     }
 
@@ -196,7 +196,7 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn fp32_engine_matches_ort_cuda() {
         let expected = reference();
-        let got = trt("fp32").infer(tensors(&images())).unwrap();
+        let got = trt("fp32").run(tensors(&images())).unwrap();
         assert_eq!(got.len(), expected.len());
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(row.tensors.len(), 1);
@@ -214,7 +214,7 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn fp16_engine_keeps_top1() {
         let expected = reference();
-        let got = trt("fp16").infer(tensors(&images())).unwrap();
+        let got = trt("fp16").run(tensors(&images())).unwrap();
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(
                 argmax(&row.tensors[0]),
@@ -238,24 +238,24 @@ mod tests {
 
         let mut instance = trt("fp32");
         assert!(
-            instance.infer(tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
+            instance.run(tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
             "short image accepted"
         );
-        let single = instance.infer(tensors(&vec![vec![0.0; IMAGE]; 8])).unwrap();
+        let single = instance.run(tensors(&vec![vec![0.0; IMAGE]; 8])).unwrap();
         assert_eq!(single.len(), 8, "instance unusable after errors");
     }
 
     #[test]
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn two_instances_on_two_threads_stay_correct() {
-        let expected = trt("fp32").infer(tensors(&images())).unwrap();
+        let expected = trt("fp32").run(tensors(&images())).unwrap();
         let workers: Vec<_> = (0..2)
             .map(|_| {
                 let expected = expected.clone();
                 std::thread::spawn(move || {
                     let mut instance = trt("fp32");
                     for _ in 0..50 {
-                        let got = instance.infer(tensors(&images())).unwrap();
+                        let got = instance.run(tensors(&images())).unwrap();
                         for (row, want) in got.iter().zip(&expected) {
                             assert!(
                                 row.tensors[0]
@@ -284,9 +284,9 @@ mod tests {
         }
         let one_by_one: Vec<InferenceOutput> = inputs
             .iter()
-            .map(|img| instance.infer(vec![img.clone()]).unwrap().remove(0))
+            .map(|img| instance.run(vec![img.clone()]).unwrap().remove(0))
             .collect();
-        let together = instance.infer(inputs).unwrap();
+        let together = instance.run(inputs).unwrap();
         assert_eq!(together.len(), 21, "a batch of 21 must give 21 outputs");
         for (i, (a, b)) in together.iter().zip(&one_by_one).enumerate() {
             assert!(

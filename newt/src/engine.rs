@@ -136,7 +136,7 @@ pub fn gpu_worker(
         let (inputs, replies): (Vec<Tensor>, Vec<_>) =
             batch.into_iter().map(|job| (job.tensor, job.reply)).unzip();
         let start = std::time::Instant::now();
-        let result = instance.infer(inputs);
+        let result = instance.submit(inputs).and_then(|()| instance.collect());
         METRICS.compute.observe(start.elapsed().as_secs_f64());
         match result {
             Ok(outputs) => {
@@ -231,7 +231,7 @@ mod tests {
         super::gpu_worker(
             std::sync::Arc::new(std::sync::Mutex::new(input)),
             ready,
-            |inputs: Vec<Tensor>| {
+            crate::backend::Immediate::new(|inputs: Vec<Tensor>| {
                 std::thread::sleep(std::time::Duration::from_millis(
                     10 + 10 * inputs.len() as u64,
                 ));
@@ -241,7 +241,7 @@ mod tests {
                         tensors: vec![tensor.f32s().collect()],
                     })
                     .collect())
-            },
+            }),
         );
     }
 
@@ -536,7 +536,7 @@ mod tests {
 
     mod gpu_worker {
         use super::*;
-        use crate::backend::ModelInstance;
+        use crate::backend::{Immediate, RunBatch};
 
         const SKIP_LIMIT: Duration = Duration::from_secs(1);
 
@@ -554,8 +554,8 @@ mod tests {
             calls: usize,
         }
 
-        impl ModelInstance for Counting {
-            fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, String> {
+        impl RunBatch for Counting {
+            fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, String> {
                 self.calls += 1;
                 let add = self.calls as f32;
                 Ok(inputs
@@ -785,7 +785,7 @@ mod tests {
                 gpu_worker(
                     std::sync::Arc::new(std::sync::Mutex::new(input)),
                     ready,
-                    Counting { calls: 0 },
+                    Immediate::new(Counting { calls: 0 }),
                 )
             });
 
@@ -823,7 +823,7 @@ mod tests {
                 gpu_worker(
                     std::sync::Arc::new(std::sync::Mutex::new(input)),
                     ready,
-                    |inputs: Vec<Tensor>| {
+                    Immediate::new(|inputs: Vec<Tensor>| {
                         calls += 1;
                         if calls == 1 {
                             Err("model execution failed".to_string())
@@ -837,7 +837,7 @@ mod tests {
                                 })
                                 .collect())
                         }
-                    },
+                    }),
                 );
                 assert_eq!(calls, 2);
             });
