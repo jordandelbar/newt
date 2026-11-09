@@ -189,6 +189,31 @@ pub fn onnx_multi_output_model() -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// `doubled = x + x`: every output can be checked exactly against its own input.
+pub fn onnx_doubling_model(features: usize) -> Vec<u8> {
+    pb::ModelProto {
+        ir_version: Some(8),
+        opset_import: vec![pb::OperatorSetIdProto {
+            domain: Some(String::new()),
+            version: Some(13),
+        }],
+        graph: Some(pb::GraphProto {
+            name: Some("doubling".to_string()),
+            node: vec![pb::NodeProto {
+                input: vec!["x".to_string(), "x".to_string()],
+                output: vec!["doubled".to_string()],
+                op_type: Some("Add".to_string()),
+                ..Default::default()
+            }],
+            input: vec![batched("x", features)],
+            output: vec![batched("doubled", features)],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
 /// The batching delay is long so that requests sent together land in the same batch.
 pub fn multi_output_repo(name: &str) -> PathBuf {
     let repo = fresh_repo("multi_output_repos", name);
