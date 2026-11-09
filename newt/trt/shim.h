@@ -10,8 +10,15 @@
 struct OutputBuffer {
     std::string name;
     void* device = nullptr;
-    void* host = nullptr;
     size_t capacity = 0;
+};
+
+struct Slot {
+    void* d_in = nullptr;
+    void* h_in = nullptr;
+    std::vector<void*> h_out;
+    cudaEvent_t uploaded = nullptr;
+    cudaEvent_t done = nullptr;
 };
 
 class TrtEngine {
@@ -21,21 +28,20 @@ class TrtEngine {
     std::unique_ptr<nvinfer1::ICudaEngine> engine;
     std::unique_ptr<nvinfer1::IExecutionContext> context;
     cudaStream_t stream = nullptr;
-    cudaEvent_t uploaded = nullptr;
-    cudaEvent_t done = nullptr;
     std::string input_name;
-    void* d_in = nullptr;
-    void* h_in = nullptr;
     std::vector<OutputBuffer> outputs;
+    Slot slots[2];
     int32_t max_batch = 0;
     size_t in_len = 0;
 };
 
 std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes);
-rust::Slice<uint8_t> input_buffer(TrtEngine& e);
-rust::Slice<const float> output_buffer(const TrtEngine& e, size_t index);
+rust::Slice<uint8_t> input_buffer(TrtEngine& e, uint32_t slot);
+rust::Slice<const float> output_buffer(const TrtEngine& e, uint32_t slot, size_t index);
 int32_t io_tensor_count(const TrtEngine& e);
-void infer(TrtEngine& e, int32_t batch);
+void enqueue(TrtEngine& e, uint32_t slot, int32_t batch);
+bool is_done(const TrtEngine& e, uint32_t slot);
+void wait(const TrtEngine& e, uint32_t slot);
 
 struct TensorDesc;
 

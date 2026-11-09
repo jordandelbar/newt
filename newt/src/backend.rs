@@ -59,6 +59,7 @@ pub fn split_outputs(
         .collect())
 }
 
+#[cfg(any(feature = "ort", feature = "tract", test))]
 pub trait RunBatch {
     fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error>;
 
@@ -67,6 +68,7 @@ pub trait RunBatch {
     }
 }
 
+#[cfg(any(feature = "ort", feature = "tract", test))]
 impl<F> RunBatch for F
 where
     F: FnMut(Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error>,
@@ -92,11 +94,13 @@ pub trait ModelInstance {
     }
 }
 
+#[cfg(any(feature = "ort", feature = "tract", test))]
 pub struct Immediate<R> {
     runner: R,
     results: std::collections::VecDeque<Result<Vec<InferenceOutput>, Error>>,
 }
 
+#[cfg(any(feature = "ort", feature = "tract", test))]
 impl<R> Immediate<R> {
     pub fn new(runner: R) -> Self {
         Self {
@@ -106,6 +110,7 @@ impl<R> Immediate<R> {
     }
 }
 
+#[cfg(any(feature = "ort", feature = "tract", test))]
 impl<R: RunBatch> ModelInstance for Immediate<R> {
     fn submit(&mut self, inputs: Vec<Tensor>) -> Result<(), Error> {
         let result = self.runner.run(inputs);
@@ -163,7 +168,7 @@ pub fn load_instance(
             })?;
             let instance = TensorrtInstance::load(&entry.version_dir.join(file).to_string_lossy())?;
             let info = instance.info().clone();
-            (Box::new(Immediate::new(instance)), info)
+            (Box::new(instance), info)
         }
         #[cfg(feature = "ort")]
         "onnxruntime_onnx" => {

@@ -1,4 +1,4 @@
-use super::{RunBatch, split_outputs};
+use super::{ModelInstance, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
 use crate::tensor::Tensor;
@@ -20,19 +20,25 @@ mod ffi {
         type TrtEngine;
 
         fn load_engine(bytes: &[u8]) -> Result<UniquePtr<TrtEngine>>;
-        fn input_buffer(e: Pin<&mut TrtEngine>) -> &mut [u8];
-        fn output_buffer(e: &TrtEngine, index: usize) -> Result<&[f32]>;
+        fn input_buffer(e: Pin<&mut TrtEngine>, slot: u32) -> &mut [u8];
+        fn output_buffer(e: &TrtEngine, slot: u32, index: usize) -> Result<&[f32]>;
         fn io_tensor_count(e: &TrtEngine) -> i32;
-        fn infer(e: Pin<&mut TrtEngine>, batch: i32) -> Result<()>;
+        fn enqueue(e: Pin<&mut TrtEngine>, slot: u32, batch: i32) -> Result<()>;
+        fn is_done(e: &TrtEngine, slot: u32) -> bool;
+        fn wait(e: &TrtEngine, slot: u32) -> Result<()>;
         fn tensor_desc(e: &TrtEngine, index: i32) -> Result<TensorDesc>;
         fn compute_capability() -> Result<String>;
     }
 }
 
+const SLOTS: u32 = 2;
+
 pub struct TensorrtInstance {
     engine: cxx::UniquePtr<ffi::TrtEngine>,
     info: ModelInfo,
     max_batch: usize,
+    in_flight: std::collections::VecDeque<(u32, usize)>,
+    next_slot: u32,
 }
 
 impl TensorrtInstance {
@@ -55,7 +61,7 @@ impl TensorrtInstance {
             }
         }
         let info = ModelInfo::from_lists(inputs, outputs)?;
-        let max_batch = ffi::output_buffer(&engine, 0)
+        let max_batch = ffi::output_buffer(&engine, 0, 0)
             .map_err(|e| e.to_string())?
             .len()
             / info.outputs[0].item_len();
@@ -63,44 +69,9 @@ impl TensorrtInstance {
             engine,
             info,
             max_batch,
+            in_flight: std::collections::VecDeque::new(),
+            next_slot: 0,
         })
-    }
-
-    fn run_batch(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
-        let item_bytes = 4 * self.info.input.item_len();
-        let batch_size = inputs.len();
-
-        let buffer = ffi::input_buffer(self.engine.pin_mut());
-        if batch_size == 0 || batch_size * item_bytes > buffer.len() {
-            return Err(format!("batch of {batch_size} does not fit the engine"));
-        }
-        for (input, slot) in inputs.iter().zip(buffer.chunks_exact_mut(item_bytes)) {
-            if input.as_bytes().len() != item_bytes {
-                return Err("input size is incorrect".to_string());
-            }
-            slot.copy_from_slice(input.as_bytes());
-        }
-
-        ffi::infer(self.engine.pin_mut(), batch_size as i32).map_err(|e| e.to_string())?;
-
-        let mut results: Vec<InferenceOutput> = (0..batch_size)
-            .map(|_| InferenceOutput {
-                tensors: Vec::new(),
-            })
-            .collect();
-        for (index, output_info) in self.info.outputs.iter().enumerate() {
-            let len = batch_size * output_info.item_len();
-            let data =
-                ffi::output_buffer(&self.engine, index).map_err(|e| e.to_string())?[..len].to_vec();
-            for (result, tensor) in
-                results
-                    .iter_mut()
-                    .zip(split_outputs(output_info, data, batch_size)?)
-            {
-                result.tensors.push(tensor);
-            }
-        }
-        Ok(results)
     }
 
     pub fn info(&self) -> &ModelInfo {
@@ -108,19 +79,61 @@ impl TensorrtInstance {
     }
 }
 
-impl RunBatch for TensorrtInstance {
-    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
-        if inputs.is_empty() {
-            return Err("inputs is empty".to_string());
+impl ModelInstance for TensorrtInstance {
+    fn submit(&mut self, inputs: Vec<Tensor>) -> Result<(), Error> {
+        if self.in_flight.len() == SLOTS as usize {
+            return Err("both slots are in use".to_string());
         }
-        let mut outputs = Vec::with_capacity(inputs.len());
-        let mut rest = inputs;
-        while !rest.is_empty() {
-            let tail = rest.split_off(rest.len().min(self.max_batch));
-            outputs.extend(self.run_batch(rest)?);
-            rest = tail;
+        let rows = inputs.len();
+        if rows == 0 || rows > self.max_batch {
+            return Err(format!("batch of {rows} does not fit the engine"));
         }
-        Ok(outputs)
+        let item_bytes = 4 * self.info.input.item_len();
+        let slot = self.next_slot;
+        let buffer = ffi::input_buffer(self.engine.pin_mut(), slot);
+        for (input, row) in inputs.iter().zip(buffer.chunks_exact_mut(item_bytes)) {
+            if input.as_bytes().len() != item_bytes {
+                return Err("input size is incorrect".to_string());
+            }
+            row.copy_from_slice(input.as_bytes());
+        }
+        ffi::enqueue(self.engine.pin_mut(), slot, rows as i32).map_err(|e| e.to_string())?;
+        self.in_flight.push_back((slot, rows));
+        self.next_slot = (slot + 1) % SLOTS;
+        Ok(())
+    }
+
+    fn ready(&self) -> bool {
+        self.in_flight
+            .front()
+            .is_some_and(|&(slot, _)| ffi::is_done(&self.engine, slot))
+    }
+
+    fn collect(&mut self) -> Result<Vec<InferenceOutput>, Error> {
+        let (slot, rows) = self.in_flight.pop_front().ok_or("no batch was submitted")?;
+        ffi::wait(&self.engine, slot).map_err(|e| e.to_string())?;
+        let mut results: Vec<InferenceOutput> = (0..rows)
+            .map(|_| InferenceOutput {
+                tensors: Vec::new(),
+            })
+            .collect();
+        for (index, output_info) in self.info.outputs.iter().enumerate() {
+            let len = rows * output_info.item_len();
+            let data = ffi::output_buffer(&self.engine, slot, index).map_err(|e| e.to_string())?
+                [..len]
+                .to_vec();
+            for (result, tensor) in results
+                .iter_mut()
+                .zip(split_outputs(output_info, data, rows)?)
+            {
+                result.tensors.push(tensor);
+            }
+        }
+        Ok(results)
+    }
+
+    fn depth(&self) -> usize {
+        SLOTS as usize
     }
 
     fn max_batch(&self) -> Option<usize> {
@@ -171,6 +184,14 @@ mod tests {
             .expect("engine load failed")
     }
 
+    fn infer(
+        instance: &mut TensorrtInstance,
+        inputs: Vec<Tensor>,
+    ) -> Result<Vec<InferenceOutput>, Error> {
+        instance.submit(inputs)?;
+        instance.collect()
+    }
+
     #[test]
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn model_facts_come_from_the_engine() {
@@ -196,7 +217,7 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn fp32_engine_matches_ort_cuda() {
         let expected = reference();
-        let got = trt("fp32").run(tensors(&images())).unwrap();
+        let got = infer(&mut trt("fp32"), tensors(&images())).unwrap();
         assert_eq!(got.len(), expected.len());
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(row.tensors.len(), 1);
@@ -214,7 +235,7 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn fp16_engine_keeps_top1() {
         let expected = reference();
-        let got = trt("fp16").run(tensors(&images())).unwrap();
+        let got = infer(&mut trt("fp16"), tensors(&images())).unwrap();
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(
                 argmax(&row.tensors[0]),
@@ -238,24 +259,24 @@ mod tests {
 
         let mut instance = trt("fp32");
         assert!(
-            instance.run(tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
+            infer(&mut instance, tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
             "short image accepted"
         );
-        let single = instance.run(tensors(&vec![vec![0.0; IMAGE]; 8])).unwrap();
+        let single = infer(&mut instance, tensors(&vec![vec![0.0; IMAGE]; 8])).unwrap();
         assert_eq!(single.len(), 8, "instance unusable after errors");
     }
 
     #[test]
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn two_instances_on_two_threads_stay_correct() {
-        let expected = trt("fp32").run(tensors(&images())).unwrap();
+        let expected = infer(&mut trt("fp32"), tensors(&images())).unwrap();
         let workers: Vec<_> = (0..2)
             .map(|_| {
                 let expected = expected.clone();
                 std::thread::spawn(move || {
                     let mut instance = trt("fp32");
                     for _ in 0..50 {
-                        let got = instance.run(tensors(&images())).unwrap();
+                        let got = infer(&mut instance, tensors(&images())).unwrap();
                         for (row, want) in got.iter().zip(&expected) {
                             assert!(
                                 row.tensors[0]
@@ -276,25 +297,49 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
-    fn batches_above_the_engine_max_are_split() {
+    fn a_batch_above_the_engine_maximum_is_refused() {
         let mut instance = trt("fp32");
-        let mut inputs = Vec::new();
-        for _ in 0..7 {
-            inputs.extend(tensors(&images()));
-        }
-        let one_by_one: Vec<InferenceOutput> = inputs
-            .iter()
-            .map(|img| instance.run(vec![img.clone()]).unwrap().remove(0))
-            .collect();
-        let together = instance.run(inputs).unwrap();
-        assert_eq!(together.len(), 21, "a batch of 21 must give 21 outputs");
-        for (i, (a, b)) in together.iter().zip(&one_by_one).enumerate() {
+        let too_many = instance.max_batch().unwrap() + 1;
+
+        let refused = instance.submit(tensors(&vec![vec![0.0; IMAGE]; too_many]));
+
+        assert_eq!(
+            refused.unwrap_err(),
+            format!("batch of {too_many} does not fit the engine")
+        );
+        let after = infer(&mut instance, tensors(&images())).unwrap();
+        assert_eq!(
+            after.len(),
+            images().len(),
+            "instance unusable after the refusal"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
+    fn two_batches_in_flight_come_back_in_submission_order() {
+        let mut instance = trt("fp32");
+        let [first, second, third] = images().try_into().unwrap();
+        let first_alone = infer(&mut instance, tensors(std::slice::from_ref(&first))).unwrap();
+        let second_alone = infer(&mut instance, tensors(std::slice::from_ref(&second))).unwrap();
+
+        instance.submit(tensors(&[first])).unwrap();
+        instance.submit(tensors(&[second])).unwrap();
+        let third_while_both_slots_are_busy = instance.submit(tensors(&[third]));
+        let first_back = instance.collect().unwrap();
+        let second_back = instance.collect().unwrap();
+
+        assert_eq!(
+            third_while_both_slots_are_busy.unwrap_err(),
+            "both slots are in use"
+        );
+        for (back, alone) in [(first_back, first_alone), (second_back, second_alone)] {
             assert!(
-                a.tensors[0]
+                back[0].tensors[0]
                     .iter()
-                    .zip(&b.tensors[0])
-                    .all(|(&x, &y)| close(x, y)),
-                "item {i}: split batch differs from running it alone"
+                    .zip(&alone[0].tensors[0])
+                    .all(|(&a, &b)| close(a, b)),
+                "a batch came back with another batch's outputs"
             );
         }
     }
