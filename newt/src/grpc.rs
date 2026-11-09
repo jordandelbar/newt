@@ -1,6 +1,7 @@
-use crate::engine::{InferError, Tensor, submit};
+use crate::engine::{InferError, submit};
 use crate::model::TensorInfo;
-use crate::protocol::{check_input, decode_input, select_outputs, single_input};
+use crate::protocol::{check_input, check_raw_input, select_outputs, single_input};
+use crate::tensor::Tensor;
 use crate::{AppState, EXTENSIONS, SERVER_NAME, SERVER_VERSION};
 
 pub mod proto {
@@ -157,7 +158,7 @@ fn decode(
     let raw = request.raw_input_contents.first().ok_or_else(|| {
         InferError::BadRequest("send the input in raw_input_contents".to_string())
     })?;
-    Ok((request.id, decode_input(expected, raw)?))
+    Ok((request.id, check_raw_input(expected, raw.clone())?))
 }
 
 #[cfg(test)]
@@ -193,7 +194,7 @@ mod tests {
         ModelInferRequest {
             model_name: "resnet".to_string(),
             inputs: vec![tensor("image", "FP32", &[1, 3, 224, 224])],
-            raw_input_contents: vec![vec![0; 4 * IMAGE]],
+            raw_input_contents: vec![vec![0; 4 * IMAGE].into()],
             ..Default::default()
         }
     }
@@ -435,7 +436,7 @@ mod tests {
             let (expected, reply) = (image.clone(), logits.clone());
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor, expected);
+                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput {
                         tensors: vec![reply],
@@ -444,7 +445,7 @@ mod tests {
             });
             let request = ModelInferRequest {
                 id: "grpc-7".to_string(),
-                raw_input_contents: vec![le_bytes(&image)],
+                raw_input_contents: vec![le_bytes(&image).into()],
                 ..valid_request()
             };
 
@@ -572,11 +573,11 @@ mod tests {
             "send the input in raw_input_contents"
         )]
         #[case::short_raw_bytes(
-            ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE - 4]], ..valid_request() },
+            ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE - 4].into()], ..valid_request() },
             "expected 602112 bytes, got 602108"
         )]
         #[case::too_many_raw_bytes(
-            ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE + 4]], ..valid_request() },
+            ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE + 4].into()], ..valid_request() },
             "expected 602112 bytes, got 602116"
         )]
         #[case::wrong_input_name(
@@ -672,7 +673,7 @@ mod tests {
             let reply = probs.clone();
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor.len(), 784);
+                assert_eq!(job.tensor.f32s().count(), 784);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput {
                         tensors: vec![reply],
@@ -682,7 +683,7 @@ mod tests {
             let request = ModelInferRequest {
                 model_name: "mnist".to_string(),
                 inputs: vec![tensor("pixels", "FP32", &[1, 784])],
-                raw_input_contents: vec![vec![0; 4 * 784]],
+                raw_input_contents: vec![vec![0; 4 * 784].into()],
                 ..Default::default()
             };
 
@@ -721,7 +722,7 @@ mod tests {
             let request = ModelInferRequest {
                 model_name: "mnist".to_string(),
                 inputs: vec![input],
-                raw_input_contents: vec![raw],
+                raw_input_contents: vec![raw.into()],
                 ..Default::default()
             };
 

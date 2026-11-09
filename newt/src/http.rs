@@ -2,7 +2,8 @@ use axum::http::StatusCode;
 
 use crate::{
     AppState,
-    engine::{InferError, Tensor, submit},
+    engine::{InferError, submit},
+    tensor::Tensor,
 };
 
 mod request;
@@ -337,7 +338,7 @@ mod tests {
             let reply = logits.clone();
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor, vec![0.0; IMAGE]);
+                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), vec![0.0; IMAGE]);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput {
                         tensors: vec![reply],
@@ -392,7 +393,7 @@ mod tests {
                 let second = jobs.recv().await.unwrap();
                 // Answer in reverse order: routing must follow the job, not arrival.
                 for job in [second, first] {
-                    let tag = job.tensor[0];
+                    let tag = job.tensor.f32s().next().unwrap();
                     job.reply
                         .send(Ok(crate::engine::InferenceOutput {
                             tensors: vec![vec![tag; 1000]],
@@ -580,7 +581,7 @@ mod tests {
             let expected = image.clone();
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor, expected);
+                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput {
                         tensors: vec![vec![0.0; 1000]],
@@ -891,7 +892,7 @@ mod tests {
             let reply = probs.clone();
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor.len(), 784);
+                assert_eq!(job.tensor.f32s().count(), 784);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput {
                         tensors: vec![reply],

@@ -1,6 +1,7 @@
 use super::{ModelInstance, pack_inputs, split_outputs};
-use crate::engine::{Error, InferenceOutput, Tensor};
+use crate::engine::{Error, InferenceOutput};
 use crate::model::ModelInfo;
+use crate::tensor::Tensor;
 use tract_onnx::prelude::tract_linalg::multithread::{Executor, set_default_executor};
 use tract_onnx::prelude::*;
 
@@ -10,6 +11,7 @@ const THREADS: usize = 4;
 pub struct TractInstance {
     model: Arc<TypedRunnableModel>,
     info: ModelInfo,
+    input: Vec<f32>,
 }
 
 impl TractInstance {
@@ -19,15 +21,19 @@ impl TractInstance {
             .model_for_path(model_path)?
             .into_optimized()?
             .into_runnable()?;
-        Ok(Self { model, info })
+        Ok(Self {
+            model,
+            info,
+            input: Vec::new(),
+        })
     }
 }
 
 impl ModelInstance for TractInstance {
     fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
-        let (shape, data) = pack_inputs(&self.info.input, inputs)?;
-        let input_tensor =
-            tract_onnx::prelude::Tensor::from_shape(&shape, &data).map_err(|e| e.to_string())?;
+        let shape = pack_inputs(&self.info.input, inputs, &mut self.input)?;
+        let input_tensor = tract_onnx::prelude::Tensor::from_shape(&shape, &self.input)
+            .map_err(|e| e.to_string())?;
         let outputs = self
             .model
             .run(tvec!(input_tensor.into()))
@@ -58,6 +64,7 @@ impl ModelInstance for TractInstance {
 mod tests {
     use super::*;
     use crate::backend::ModelInstance;
+    use crate::tensor::tensors;
 
     const IMAGE: usize = 3 * 224 * 224;
     const MODEL_PATH: &str = concat!(
@@ -83,9 +90,13 @@ mod tests {
         .expect("model setup failed");
         let first = vec![0.0; IMAGE];
         let second = fixed_image();
-        let first_alone = instance.infer(vec![first.clone()]).unwrap();
-        let second_alone = instance.infer(vec![second.clone()]).unwrap();
-        let together = instance.infer(vec![first, second.clone()]).unwrap();
+        let first_alone = instance
+            .infer(tensors(std::slice::from_ref(&first)))
+            .unwrap();
+        let second_alone = instance
+            .infer(tensors(std::slice::from_ref(&second)))
+            .unwrap();
+        let together = instance.infer(tensors(&[first, second.clone()])).unwrap();
         assert_eq!(together.len(), 2);
         for (row, alone) in together
             .iter()
@@ -102,10 +113,10 @@ mod tests {
             }
         }
         assert!(
-            instance.infer(vec![vec![0.0; IMAGE - 1]]).is_err(),
+            instance.infer(tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
             "short image accepted"
         );
-        let again = instance.infer(vec![second]).unwrap();
+        let again = instance.infer(tensors(&[second])).unwrap();
         assert!(
             again[0].tensors[0]
                 .iter()

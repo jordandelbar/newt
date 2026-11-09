@@ -27,6 +27,10 @@ tract-onnx = { version = "=0.23.9", optional = true }
 tract-linalg = { version = "=0.23.9", features = ["multithread-mm"], optional = true }
 cxx = { version = "1.0.205", optional = true }
 prost-reflect = { version = "0.16", features = ["text-format"] }
+bytes = "1.12"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2.191"
 
 [build-dependencies]
 cxx-build = { version = "1.0.205", optional = true }

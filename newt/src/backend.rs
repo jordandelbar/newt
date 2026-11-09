@@ -1,5 +1,6 @@
-use crate::engine::{Error, InferenceOutput, Tensor};
+use crate::engine::{Error, InferenceOutput, OutputTensor};
 use crate::model::{ModelInfo, TensorInfo};
+use crate::tensor::Tensor;
 
 #[cfg(feature = "ort")]
 mod onnxruntime;
@@ -23,29 +24,29 @@ pub use tensorrt::TensorrtInstance;
 pub fn pack_inputs(
     expected: &TensorInfo,
     inputs: Vec<Tensor>,
-) -> Result<(Vec<usize>, Vec<f32>), Error> {
+    buffer: &mut Vec<f32>,
+) -> Result<Vec<usize>, Error> {
     if inputs.is_empty() {
         return Err("inputs is empty".to_string());
     }
     let batch_size = inputs.len();
-    let capacity = batch_size * expected.item_len();
-    let mut output = Vec::with_capacity(capacity);
+    buffer.clear();
     for input in inputs {
-        if input.len() != expected.item_len() {
+        if input.as_bytes().len() != 4 * expected.item_len() {
             return Err("input size is incorrect".to_string());
         }
-        output.extend(input);
+        buffer.extend(input.f32s());
     }
     let mut shape = vec![batch_size];
     shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
-    Ok((shape, output))
+    Ok(shape)
 }
 
 pub fn split_outputs(
     expected: &TensorInfo,
-    batched_outputs: Tensor,
+    batched_outputs: OutputTensor,
     batch_size: usize,
-) -> Result<Vec<Tensor>, Error> {
+) -> Result<Vec<OutputTensor>, Error> {
     if batch_size == 0 {
         return Err("batch size is zero".to_string());
     }
@@ -223,6 +224,7 @@ mod tests {
 
         use crate::backend::pack_inputs;
         use crate::model::{ModelInfo, TensorInfo};
+        use crate::tensor::tensors;
         use rstest::rstest;
 
         const IMAGE_SIZE: usize = 3 * 224 * 224;
@@ -231,21 +233,28 @@ mod tests {
         fn single_image_has_batch_dimension_and_preserves_values() {
             let input: Vec<f32> = (0..IMAGE_SIZE).map(|n| n as f32).collect();
             let expected = input.clone();
-            let (shape, packed) =
-                pack_inputs(&crate::model::ModelInfo::resnet().input, vec![input]).unwrap();
+            let mut packed = Vec::new();
+            let shape = pack_inputs(
+                &crate::model::ModelInfo::resnet().input,
+                tensors(&[input]),
+                &mut packed,
+            )
+            .unwrap();
             assert_eq!(shape, [1, 3, 224, 224]);
             assert_eq!(packed, expected);
         }
 
         #[test]
         fn multiple_images_are_concatenated_in_request_order() {
-            let (shape, packed) = pack_inputs(
+            let mut packed = Vec::new();
+            let shape = pack_inputs(
                 &crate::model::ModelInfo::resnet().input,
-                vec![
+                tensors(&[
                     vec![1.0; IMAGE_SIZE],
                     vec![2.0; IMAGE_SIZE],
                     vec![3.0; IMAGE_SIZE],
-                ],
+                ]),
+                &mut packed,
             )
             .unwrap();
             assert_eq!(shape, [3, 3, 224, 224]);
@@ -259,8 +268,13 @@ mod tests {
         fn follows_another_model_signature() {
             let pixels = crate::model::ModelInfo::mnist().input;
 
-            let (shape, packed) =
-                pack_inputs(&pixels, vec![vec![1.0; 784], vec![2.0; 784]]).unwrap();
+            let mut packed = Vec::new();
+            let shape = pack_inputs(
+                &pixels,
+                tensors(&[vec![1.0; 784], vec![2.0; 784]]),
+                &mut packed,
+            )
+            .unwrap();
 
             assert_eq!(
                 shape,
@@ -298,9 +312,32 @@ mod tests {
             #[case] images: Vec<Vec<f32>>,
             #[case] expected_error: &str,
         ) {
-            let packed = pack_inputs(&input, images);
+            let packed = pack_inputs(&input, tensors(&images), &mut Vec::new());
 
             assert_eq!(packed.unwrap_err(), expected_error);
+        }
+
+        #[test]
+        fn a_second_batch_replaces_the_first_and_reuses_the_allocation() {
+            let pixels = crate::model::ModelInfo::mnist().input;
+            let mut buffer = Vec::new();
+            pack_inputs(
+                &pixels,
+                tensors(&[vec![1.0; 784], vec![2.0; 784]]),
+                &mut buffer,
+            )
+            .unwrap();
+            let allocation = buffer.as_ptr();
+
+            let shape = pack_inputs(&pixels, tensors(&[vec![3.0; 784]]), &mut buffer).unwrap();
+
+            assert_eq!(shape, [1, 784]);
+            assert_eq!(buffer, vec![3.0; 784], "old rows must not survive");
+            assert_eq!(
+                buffer.as_ptr(),
+                allocation,
+                "a smaller batch must not reallocate"
+            );
         }
     }
 }

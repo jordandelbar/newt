@@ -1,6 +1,7 @@
 use super::{ModelInstance, split_outputs};
-use crate::engine::{Error, InferenceOutput, Tensor};
+use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
+use crate::tensor::Tensor;
 
 #[cxx::bridge]
 mod ffi {
@@ -71,10 +72,12 @@ impl TensorrtInstance {
             return Err(format!("batch of {batch_size} does not fit the engine"));
         }
         for (input, slot) in inputs.iter().zip(buffer.chunks_exact_mut(item)) {
-            if input.len() != item {
+            if input.as_bytes().len() != 4 * item {
                 return Err("input size is incorrect".to_string());
             }
-            slot.copy_from_slice(input);
+            for (dst, value) in slot.iter_mut().zip(input.f32s()) {
+                *dst = value
+            }
         }
 
         ffi::infer(self.engine.pin_mut(), batch_size as i32).map_err(|e| e.to_string())?;
@@ -132,6 +135,7 @@ pub fn compute_capability() -> Result<String, Error> {
 mod tests {
     use super::*;
     use crate::backend::{ModelInstance, OrtInstance};
+    use crate::tensor::tensors;
 
     const IMAGE: usize = 3 * 224 * 224;
     const MODEL_PATH: &str = concat!(
@@ -183,7 +187,7 @@ mod tests {
         let info = crate::onnx::read_model_info(MODEL_PATH).unwrap();
         OrtInstance::load(MODEL_PATH, info)
             .unwrap()
-            .infer(images())
+            .infer(tensors(&images()))
             .unwrap()
     }
 
@@ -191,7 +195,7 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn fp32_engine_matches_ort_cuda() {
         let expected = reference();
-        let got = trt("fp32").infer(images()).unwrap();
+        let got = trt("fp32").infer(tensors(&images())).unwrap();
         assert_eq!(got.len(), expected.len());
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(row.tensors.len(), 1);
@@ -209,7 +213,7 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn fp16_engine_keeps_top1() {
         let expected = reference();
-        let got = trt("fp16").infer(images()).unwrap();
+        let got = trt("fp16").infer(tensors(&images())).unwrap();
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(
                 argmax(&row.tensors[0]),
@@ -233,24 +237,24 @@ mod tests {
 
         let mut instance = trt("fp32");
         assert!(
-            instance.infer(vec![vec![0.0; IMAGE - 1]]).is_err(),
+            instance.infer(tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
             "short image accepted"
         );
-        let single = instance.infer(vec![vec![0.0; IMAGE]; 8]).unwrap();
+        let single = instance.infer(tensors(&vec![vec![0.0; IMAGE]; 8])).unwrap();
         assert_eq!(single.len(), 8, "instance unusable after errors");
     }
 
     #[test]
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn two_instances_on_two_threads_stay_correct() {
-        let expected = trt("fp32").infer(images()).unwrap();
+        let expected = trt("fp32").infer(tensors(&images())).unwrap();
         let workers: Vec<_> = (0..2)
             .map(|_| {
                 let expected = expected.clone();
                 std::thread::spawn(move || {
                     let mut instance = trt("fp32");
                     for _ in 0..50 {
-                        let got = instance.infer(images()).unwrap();
+                        let got = instance.infer(tensors(&images())).unwrap();
                         for (row, want) in got.iter().zip(&expected) {
                             assert!(
                                 row.tensors[0]
@@ -275,7 +279,7 @@ mod tests {
         let mut instance = trt("fp32");
         let mut inputs = Vec::new();
         for _ in 0..7 {
-            inputs.extend(images());
+            inputs.extend(tensors(&images()));
         }
         let one_by_one: Vec<InferenceOutput> = inputs
             .iter()

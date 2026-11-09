@@ -949,8 +949,10 @@ name = "newt"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "bytes",
  "cxx",
  "cxx-build",
+ "libc",
  "ort",
  "prometheus-client",
  "prost",
