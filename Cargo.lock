@@ -952,6 +952,7 @@ dependencies = [
  "bytes",
  "cxx",
  "cxx-build",
+ "libc",
  "ort",
  "prometheus-client",
  "prost",
