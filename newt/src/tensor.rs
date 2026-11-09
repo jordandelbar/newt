@@ -25,6 +25,7 @@ impl Tensor {
         &self.0
     }
 
+    #[cfg(any(feature = "ort", feature = "tract", test))]
     pub(crate) fn f32s(&self) -> impl Iterator<Item = f32> + '_ {
         self.0
             .as_chunks::<4>()

@@ -33,7 +33,7 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     );
     registry.register(
         "compute_duration_seconds",
-        "Time spent in one infer call",
+        "Time from submitting a batch to collecting its outputs",
         compute.clone(),
     );
     registry.register(

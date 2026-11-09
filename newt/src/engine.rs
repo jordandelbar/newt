@@ -90,67 +90,132 @@ pub async fn batcher(
     }
 }
 
+struct InFlight {
+    replies: Vec<Sender<Result<InferenceOutput, Error>>>,
+    started: std::time::Instant,
+}
+
 pub fn gpu_worker(
     batch_rx: std::sync::Arc<std::sync::Mutex<mpsc::Receiver<Batch>>>,
     ready_tx: mpsc::Sender<()>,
     mut instance: impl ModelInstance,
 ) {
+    let mut in_flight = std::collections::VecDeque::<InFlight>::new();
+    let mut requested = false;
     loop {
-        if ready_tx.blocking_send(()).is_err() {
-            return;
-        };
-        let mut batch = match batch_rx.lock().unwrap().blocking_recv() {
-            Some(batch) => batch,
-            None => return,
-        };
-        batch = batch
-            .into_iter()
-            .filter_map(|job| {
-                if job.reply.is_closed() {
-                    METRICS
-                        .skipped_jobs
-                        .get_or_create(&vec![("reason".to_string(), "cancelled".to_string())])
-                        .inc();
-                    return None;
-                }
-
-                if std::time::Instant::now() >= job.deadline {
-                    METRICS
-                        .skipped_jobs
-                        .get_or_create(&vec![("reason".to_string(), "expired".to_string())])
-                        .inc();
-                    let _ = job.reply.send(Err("deadline expired".to_string()));
-                    return None;
-                }
-
-                METRICS
-                    .queue
-                    .observe(job.admission_timestamp.elapsed().as_secs_f64());
-                Some(job)
-            })
-            .collect();
-        if batch.is_empty() {
-            continue;
+        if !requested && in_flight.len() < instance.depth() {
+            if ready_tx.blocking_send(()).is_err() {
+                break;
+            }
+            requested = true;
         }
-        METRICS.batch_size.observe(batch.len() as f64);
-        let (inputs, replies): (Vec<Tensor>, Vec<_>) =
-            batch.into_iter().map(|job| (job.tensor, job.reply)).unzip();
-        let start = std::time::Instant::now();
-        let result = instance.infer(inputs);
-        METRICS.compute.observe(start.elapsed().as_secs_f64());
-        match result {
-            Ok(outputs) => {
-                for (reply, output) in replies.into_iter().zip(outputs) {
-                    let _ = reply.send(Ok(output));
-                }
+
+        let next = if in_flight.is_empty() {
+            match batch_rx.lock().unwrap().blocking_recv() {
+                Some(batch) => Some(batch),
+                None => break,
             }
-            Err(error) => {
-                for reply in replies {
-                    let _ = reply.send(Err(error.clone()));
-                }
+        } else if requested {
+            match batch_rx.try_lock() {
+                Ok(mut rx) => match rx.try_recv() {
+                    Ok(batch) => Some(batch),
+                    Err(mpsc::error::TryRecvError::Empty) => None,
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                },
+                Err(_) => None,
             }
+        } else {
+            None
+        };
+
+        match next {
+            Some(batch) => {
+                requested = false;
+                start(&mut instance, batch, &mut in_flight);
+            }
+            None if in_flight.len() == instance.depth() || instance.ready() => {
+                finish_oldest(&mut instance, &mut in_flight);
+            }
+            None => std::thread::sleep(std::time::Duration::from_micros(200)),
         }
     }
+    while !in_flight.is_empty() {
+        finish_oldest(&mut instance, &mut in_flight);
+    }
+}
+
+fn start(
+    instance: &mut impl ModelInstance,
+    batch: Batch,
+    in_flight: &mut std::collections::VecDeque<InFlight>,
+) {
+    let batch = live_jobs(batch);
+    if batch.is_empty() {
+        return;
+    }
+    METRICS.batch_size.observe(batch.len() as f64);
+    let (inputs, replies): (Vec<Tensor>, Vec<_>) =
+        batch.into_iter().map(|job| (job.tensor, job.reply)).unzip();
+    let started = std::time::Instant::now();
+    match instance.submit(inputs) {
+        Ok(()) => in_flight.push_back(InFlight { replies, started }),
+        Err(error) => fail(replies, &error),
+    }
+}
+
+fn finish_oldest(
+    instance: &mut impl ModelInstance,
+    in_flight: &mut std::collections::VecDeque<InFlight>,
+) {
+    let Some(batch) = in_flight.pop_front() else {
+        return;
+    };
+    let result = instance.collect();
+
+    METRICS
+        .compute
+        .observe(batch.started.elapsed().as_secs_f64());
+    match result {
+        Ok(outputs) => {
+            for (reply, output) in batch.replies.into_iter().zip(outputs) {
+                let _ = reply.send(Ok(output));
+            }
+        }
+        Err(error) => fail(batch.replies, &error),
+    }
+}
+
+fn fail(replies: Vec<Sender<Result<InferenceOutput, Error>>>, error: &Error) {
+    for reply in replies {
+        let _ = reply.send(Err(error.clone()));
+    }
+}
+
+fn live_jobs(batch: Batch) -> Batch {
+    batch
+        .into_iter()
+        .filter_map(|job| {
+            if job.reply.is_closed() {
+                METRICS
+                    .skipped_jobs
+                    .get_or_create(&vec![("reason".to_string(), "cancelled".to_string())])
+                    .inc();
+                return None;
+            }
+            if std::time::Instant::now() >= job.deadline {
+                METRICS
+                    .skipped_jobs
+                    .get_or_create(&vec![("reason".to_string(), "expired".to_string())])
+                    .inc();
+                let _ = job.reply.send(Err("deadline expired".to_string()));
+                return None;
+            }
+            METRICS
+                .queue
+                .observe(job.admission_timestamp.elapsed().as_secs_f64());
+            Some(job)
+        })
+        .collect()
 }
 
 pub(crate) async fn submit(
@@ -231,7 +296,7 @@ mod tests {
         super::gpu_worker(
             std::sync::Arc::new(std::sync::Mutex::new(input)),
             ready,
-            |inputs: Vec<Tensor>| {
+            crate::backend::Immediate::new(|inputs: Vec<Tensor>| {
                 std::thread::sleep(std::time::Duration::from_millis(
                     10 + 10 * inputs.len() as u64,
                 ));
@@ -241,7 +306,7 @@ mod tests {
                         tensors: vec![tensor.f32s().collect()],
                     })
                     .collect())
-            },
+            }),
         );
     }
 
@@ -536,7 +601,7 @@ mod tests {
 
     mod gpu_worker {
         use super::*;
-        use crate::backend::ModelInstance;
+        use crate::backend::{Immediate, RunBatch};
 
         const SKIP_LIMIT: Duration = Duration::from_secs(1);
 
@@ -554,8 +619,8 @@ mod tests {
             calls: usize,
         }
 
-        impl ModelInstance for Counting {
-            fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, String> {
+        impl RunBatch for Counting {
+            fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, String> {
                 self.calls += 1;
                 let add = self.calls as f32;
                 Ok(inputs
@@ -785,7 +850,7 @@ mod tests {
                 gpu_worker(
                     std::sync::Arc::new(std::sync::Mutex::new(input)),
                     ready,
-                    Counting { calls: 0 },
+                    Immediate::new(Counting { calls: 0 }),
                 )
             });
 
@@ -823,7 +888,7 @@ mod tests {
                 gpu_worker(
                     std::sync::Arc::new(std::sync::Mutex::new(input)),
                     ready,
-                    |inputs: Vec<Tensor>| {
+                    Immediate::new(|inputs: Vec<Tensor>| {
                         calls += 1;
                         if calls == 1 {
                             Err("model execution failed".to_string())
@@ -837,7 +902,7 @@ mod tests {
                                 })
                                 .collect())
                         }
-                    },
+                    }),
                 );
                 assert_eq!(calls, 2);
             });

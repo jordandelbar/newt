@@ -1,4 +1,4 @@
-use super::{ModelInstance, pack_inputs, split_outputs};
+use super::{RunBatch, pack_inputs, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::ModelInfo;
 use crate::tensor::Tensor;
@@ -29,8 +29,8 @@ impl TractInstance {
     }
 }
 
-impl ModelInstance for TractInstance {
-    fn infer(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
+impl RunBatch for TractInstance {
+    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
         let shape = pack_inputs(&self.info.input, inputs, &mut self.input)?;
         let input_tensor = tract_onnx::prelude::Tensor::from_shape(&shape, &self.input)
             .map_err(|e| e.to_string())?;
@@ -63,7 +63,7 @@ impl ModelInstance for TractInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::ModelInstance;
+    use crate::backend::RunBatch;
     use crate::tensor::tensors;
 
     const IMAGE: usize = 3 * 224 * 224;
@@ -90,13 +90,11 @@ mod tests {
         .expect("model setup failed");
         let first = vec![0.0; IMAGE];
         let second = fixed_image();
-        let first_alone = instance
-            .infer(tensors(std::slice::from_ref(&first)))
-            .unwrap();
+        let first_alone = instance.run(tensors(std::slice::from_ref(&first))).unwrap();
         let second_alone = instance
-            .infer(tensors(std::slice::from_ref(&second)))
+            .run(tensors(std::slice::from_ref(&second)))
             .unwrap();
-        let together = instance.infer(tensors(&[first, second.clone()])).unwrap();
+        let together = instance.run(tensors(&[first, second.clone()])).unwrap();
         assert_eq!(together.len(), 2);
         for (row, alone) in together
             .iter()
@@ -113,10 +111,10 @@ mod tests {
             }
         }
         assert!(
-            instance.infer(tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
+            instance.run(tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
             "short image accepted"
         );
-        let again = instance.infer(tensors(&[second])).unwrap();
+        let again = instance.run(tensors(&[second])).unwrap();
         assert!(
             again[0].tensors[0]
                 .iter()
