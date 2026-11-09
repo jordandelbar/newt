@@ -17,7 +17,8 @@ mod ffi {
 
         fn load_engine(bytes: &[u8]) -> Result<UniquePtr<TrtEngine>>;
         fn input_buffer(e: Pin<&mut TrtEngine>) -> &mut [f32];
-        fn output_buffer(e: &TrtEngine) -> &[f32];
+        fn output_buffer(e: &TrtEngine, index: usize) -> Result<&[f32]>;
+        fn io_tensor_count(e: &TrtEngine) -> i32;
         fn infer(e: Pin<&mut TrtEngine>, batch: i32) -> Result<()>;
         fn tensor_desc(e: &TrtEngine, index: i32) -> Result<TensorDesc>;
         fn compute_capability() -> Result<String>;
@@ -36,7 +37,7 @@ impl TensorrtInstance {
         let engine = ffi::load_engine(&bytes).map_err(|e| e.to_string())?;
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
-        for index in 0..2 {
+        for index in 0..ffi::io_tensor_count(&engine) {
             let desc = ffi::tensor_desc(&engine, index).map_err(|e| e.to_string())?;
             let tensor = TensorInfo {
                 name: desc.name,
@@ -50,7 +51,10 @@ impl TensorrtInstance {
             }
         }
         let info = ModelInfo::from_lists(inputs, outputs)?;
-        let max_batch = ffi::output_buffer(&engine).len() / info.outputs[0].item_len();
+        let max_batch = ffi::output_buffer(&engine, 0)
+            .map_err(|e| e.to_string())?
+            .len()
+            / info.outputs[0].item_len();
         Ok(Self {
             engine,
             info,
@@ -75,14 +79,24 @@ impl TensorrtInstance {
 
         ffi::infer(self.engine.pin_mut(), batch_size as i32).map_err(|e| e.to_string())?;
 
-        let out_len = batch_size * self.info.outputs[0].item_len();
-        let logits = ffi::output_buffer(&self.engine)[..out_len].to_vec();
-        Ok(split_outputs(&self.info.outputs[0], logits, batch_size)?
-            .into_iter()
-            .map(|tensor| InferenceOutput {
-                tensors: vec![tensor],
+        let mut results: Vec<InferenceOutput> = (0..batch_size)
+            .map(|_| InferenceOutput {
+                tensors: Vec::new(),
             })
-            .collect())
+            .collect();
+        for (index, output_info) in self.info.outputs.iter().enumerate() {
+            let len = batch_size * output_info.item_len();
+            let data =
+                ffi::output_buffer(&self.engine, index).map_err(|e| e.to_string())?[..len].to_vec();
+            for (result, tensor) in
+                results
+                    .iter_mut()
+                    .zip(split_outputs(output_info, data, batch_size)?)
+            {
+                result.tensors.push(tensor);
+            }
+        }
+        Ok(results)
     }
 
     pub fn info(&self) -> &ModelInfo {

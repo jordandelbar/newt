@@ -2,22 +2,13 @@
 
 mod common;
 
-use common::{http, http_bytes, multi_output_repo, start};
+use common::{from_le_bytes, http, http_bytes, le_bytes, multi_output_repo, start};
 use newt::proto::{
     ModelInferRequest,
     grpc_inference_service_client::GrpcInferenceServiceClient,
     model_infer_request::{InferInputTensor, InferRequestedOutputTensor},
 };
 use serde_json::{Value, json};
-
-fn from_le_bytes(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_metadata_lists_every_output_in_config_order() {
@@ -119,12 +110,7 @@ async fn grpc_infer_pairs_each_requested_output_with_its_own_bytes() {
             shape: vec![1, 4],
             ..Default::default()
         }],
-        raw_input_contents: vec![
-            [1.0f32, 2.0, 3.0, 4.0]
-                .iter()
-                .flat_map(|f| f.to_le_bytes())
-                .collect(),
-        ],
+        raw_input_contents: vec![le_bytes(&[1.0, 2.0, 3.0, 4.0])],
         outputs: vec![
             InferRequestedOutputTensor {
                 name: "scores".into(),
@@ -152,13 +138,13 @@ async fn grpc_infer_pairs_each_requested_output_with_its_own_bytes() {
         from_le_bytes(&response.raw_output_contents[1]),
         vec![4.0, 6.0]
     );
-    // Graceful shutdown waits for open connections to close.
+    // Drop the client first: graceful shutdown waits for open connections.
     drop(client);
     server.shutdown().await;
 }
 
-// Requests sent together share a batch, so this goes through the backend's split of
-// every output back into rows, which the frontend tests replace with a stub.
+// Frontend tests stub the backend, so only this test checks how the backend splits each
+// output back into rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_batched_together_each_get_their_own_row_of_every_output() {
     let server = start(multi_output_repo("batched"), true).await.unwrap();

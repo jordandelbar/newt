@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{CLASSES, FEATURES, http, infer_body, onnx_repo, start};
+use common::{CLASSES, FEATURES, from_le_bytes, http, infer_body, le_bytes, onnx_repo, start};
 use newt::proto::{
     ModelInferRequest, ModelMetadataRequest,
     grpc_inference_service_client::GrpcInferenceServiceClient,
@@ -102,7 +102,7 @@ async fn grpc_metadata_comes_from_the_onnx_file(
     assert_eq!(metadata.inputs[0].shape, vec![-1, FEATURES as i64]);
     assert_eq!(metadata.outputs[0].name, output);
     assert_eq!(metadata.outputs[0].shape, vec![-1, CLASSES as i64]);
-    // Graceful shutdown waits for open connections to close.
+    // Drop the client first: graceful shutdown waits for open connections.
     drop(client);
     server.shutdown().await;
 }
@@ -130,12 +130,7 @@ async fn grpc_infer_computes_with_the_loaded_model(
             shape: vec![1, FEATURES as i64],
             ..Default::default()
         }],
-        raw_input_contents: vec![
-            [1.0f32, 2.0, 3.0, 4.0]
-                .iter()
-                .flat_map(|f| f.to_le_bytes())
-                .collect(),
-        ],
+        raw_input_contents: vec![le_bytes(&[1.0, 2.0, 3.0, 4.0])],
         ..Default::default()
     };
 
@@ -143,14 +138,11 @@ async fn grpc_infer_computes_with_the_loaded_model(
 
     assert_eq!(response.model_name, model);
     assert_eq!(response.outputs[0].name, output);
-    let scores: Vec<f32> = response.raw_output_contents[0]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect();
-    assert_eq!(scores, vec![4.0, 6.0]);
-    // Graceful shutdown waits for open connections to close.
+    assert_eq!(
+        from_le_bytes(&response.raw_output_contents[0]),
+        vec![4.0, 6.0]
+    );
+    // Drop the client first: graceful shutdown waits for open connections.
     drop(client);
     server.shutdown().await;
 }
@@ -287,10 +279,8 @@ async fn loading_an_unknown_model_is_400() {
     server.shutdown().await;
 }
 
-/// Scenario: two clients keep calling mobilenet while it is reloaded three
-/// times. Each reload puts the new version in place first, then waits for the
-/// old pipeline to finish the jobs it already accepted, so every request
-/// should get a 200.
+/// A reload swaps the new version in first, then drains the old pipeline, so no
+/// request in flight should fail.
 #[tokio::test(flavor = "multi_thread")]
 async fn hot_swap_drops_no_request() {
     let server = std::sync::Arc::new(start(onnx_repo("hot_swap", false), true).await.unwrap());
@@ -346,9 +336,8 @@ async fn hot_swap_drops_no_request() {
         .await;
 }
 
-/// Scenario: after the first load, mobilenet's file on disk is replaced with
-/// garbage. A reload reads the file again and fails. The version already in
-/// memory keeps serving and the index still reports it as READY.
+/// A reload rereads the file from disk, so a broken file must fail the reload without
+/// touching the version already serving.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_reload_keeps_the_old_version_serving() {
     let repo = onnx_repo("failed_reload", false);
