@@ -83,7 +83,7 @@ std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes) {
     e->max_batch = max_in.d[0];
     check(cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking));
     check(cudaEventCreateWithFlags(&e->uploaded, cudaEventDisableTiming));
-    check(cudaEventCreateWithFlags(&e->done, cudaEventDisableTiming));
+    check(cudaEventCreateWithFlags(&e->done, cudaEventDisableTiming | cudaEventBlockingSync));
 
     e->in_len = volume(max_in);
     size_t in_bytes = e->in_len * sizeof(float);
