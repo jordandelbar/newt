@@ -32,7 +32,7 @@ class TrtEngine {
 };
 
 std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes);
-rust::Slice<float> input_buffer(TrtEngine& e);
+rust::Slice<uint8_t> input_buffer(TrtEngine& e);
 rust::Slice<const float> output_buffer(const TrtEngine& e, size_t index);
 int32_t io_tensor_count(const TrtEngine& e);
 void infer(TrtEngine& e, int32_t batch);

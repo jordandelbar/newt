@@ -3,6 +3,7 @@
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
 #include "newt/src/backend/tensorrt.rs.h"
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
@@ -109,7 +110,9 @@ std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes) {
     return e;
 }
 
-rust::Slice<float> input_buffer(TrtEngine& e) { return {static_cast<float*>(e.h_in), e.in_len}; }
+rust::Slice<uint8_t> input_buffer(TrtEngine& e) {
+    return {static_cast<uint8_t*>(e.h_in), e.in_len * sizeof(float)};
+}
 
 rust::Slice<const float> output_buffer(const TrtEngine& e, size_t index) {
     const OutputBuffer& output = e.outputs.at(index);

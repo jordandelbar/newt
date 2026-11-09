@@ -3,6 +3,9 @@ use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
 use crate::tensor::Tensor;
 
+#[cfg(target_endian = "big")]
+compile_error!("the TensorRT backend assumes a little-endian host");
+
 #[cxx::bridge]
 mod ffi {
     struct TensorDesc {
@@ -17,7 +20,7 @@ mod ffi {
         type TrtEngine;
 
         fn load_engine(bytes: &[u8]) -> Result<UniquePtr<TrtEngine>>;
-        fn input_buffer(e: Pin<&mut TrtEngine>) -> &mut [f32];
+        fn input_buffer(e: Pin<&mut TrtEngine>) -> &mut [u8];
         fn output_buffer(e: &TrtEngine, index: usize) -> Result<&[f32]>;
         fn io_tensor_count(e: &TrtEngine) -> i32;
         fn infer(e: Pin<&mut TrtEngine>, batch: i32) -> Result<()>;
@@ -64,20 +67,18 @@ impl TensorrtInstance {
     }
 
     fn run_batch(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
-        let item = self.info.input.item_len();
+        let item_bytes = 4 * self.info.input.item_len();
         let batch_size = inputs.len();
 
         let buffer = ffi::input_buffer(self.engine.pin_mut());
-        if batch_size == 0 || batch_size * item > buffer.len() {
+        if batch_size == 0 || batch_size * item_bytes > buffer.len() {
             return Err(format!("batch of {batch_size} does not fit the engine"));
         }
-        for (input, slot) in inputs.iter().zip(buffer.chunks_exact_mut(item)) {
-            if input.as_bytes().len() != 4 * item {
+        for (input, slot) in inputs.iter().zip(buffer.chunks_exact_mut(item_bytes)) {
+            if input.as_bytes().len() != item_bytes {
                 return Err("input size is incorrect".to_string());
             }
-            for (dst, value) in slot.iter_mut().zip(input.f32s()) {
-                *dst = value
-            }
+            slot.copy_from_slice(input.as_bytes());
         }
 
         ffi::infer(self.engine.pin_mut(), batch_size as i32).map_err(|e| e.to_string())?;
