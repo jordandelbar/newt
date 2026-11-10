@@ -59,7 +59,7 @@ jobs:
         run: nix develop --no-update-lock-file -c just coverage
       - name: Upload coverage reports
         if: hashFiles('Cargo.toml') != ''
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: coverage
           path: target/llvm-cov/
