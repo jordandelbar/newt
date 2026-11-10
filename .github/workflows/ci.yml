@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  checks:
+  lint:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -26,8 +26,6 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - name: Run local checks
         run: nix develop --no-update-lock-file -c lefthook run pre-push
-      - name: Run tests
-        run: nix develop --no-update-lock-file -c just test
       - name: Check commit messages
         if: github.event_name != 'workflow_dispatch'
         env:
@@ -45,26 +43,33 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: printf '%s\n' "$PR_TITLE" | nix develop --no-update-lock-file -c commitlint
 
-  coverage:
+  test:
+    name: test (${{ matrix.backend }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: ort-cuda
+            features: ""
+          - backend: tract
+            features: --no-default-features --features tract
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
-        if: hashFiles('Cargo.toml') != ''
-      - name: Generate coverage reports
-        if: hashFiles('Cargo.toml') != ''
-        run: nix develop --no-update-lock-file -c just coverage
-      - name: Upload coverage reports
-        if: hashFiles('Cargo.toml') != ''
-        uses: actions/upload-artifact@v7
+      - name: Test with coverage
+        run: >-
+          nix develop --no-update-lock-file -c
+          cargo llvm-cov -p newt --locked ${{ matrix.features }}
+          --lcov --output-path lcov.info
+      - uses: codecov/codecov-action@v7
         with:
-          name: coverage
-          path: target/llvm-cov/
-          if-no-files-found: error
-          retention-days: 14
-      - name: Await migration
-        if: hashFiles('Cargo.toml') == ''
-        run: echo 'Coverage starts when the root Cargo.toml is added.'
+          files: lcov.info
+          flags: ${{ matrix.backend }}
+          use_oidc: true
