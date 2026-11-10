@@ -26,6 +26,8 @@ pre-push:
       run: nix flake check --no-build --all-systems --no-update-lock-file
     actionlint:
       run: actionlint
+    gitleaks:
+      run: gitleaks git --redact --no-banner
     trailing-whitespace:
       file_types: text
       run: trailing-whitespace-fixer {all_files}

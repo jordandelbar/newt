@@ -31,6 +31,7 @@
             lefthook
             commitlint
             actionlint
+            gitleaks
             shellcheck
             nixfmt
             python3Packages.pre-commit-hooks

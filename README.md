@@ -1,5 +1,7 @@
 # Newt
 
+[![codecov](https://codecov.io/gh/jordandelbar/newt/graph/badge.svg?token=S8KKBGDDJH)](https://codecov.io/gh/jordandelbar/newt)
+
 ## What it is
 
 Open Inference Protocol compliant inference server over HTTP and gRPC for
