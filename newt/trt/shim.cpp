@@ -22,15 +22,6 @@ void check(cudaError_t err) {
         throw std::runtime_error(cudaGetErrorString(err));
 }
 
-cudaStream_t compute_stream() {
-    static cudaStream_t s = [] {
-        cudaStream_t s;
-        check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-        return s;
-    }();
-    return s;
-}
-
 int64_t volume(const nvinfer1::Dims& dims) {
     int64_t v = 1;
     for (int i = 0; i < dims.nbDims; i++)
@@ -57,6 +48,8 @@ TrtEngine::~TrtEngine() {
         cudaFree(output.device);
     if (stream)
         cudaStreamDestroy(stream);
+    if (compute)
+        cudaStreamDestroy(compute);
 }
 
 std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes) {
@@ -87,6 +80,7 @@ std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes) {
     auto max_in = e->engine->getProfileShape(in, 0, nvinfer1::OptProfileSelector::kMAX);
     e->max_batch = max_in.d[0];
     check(cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking));
+    check(cudaStreamCreateWithFlags(&e->compute, cudaStreamNonBlocking));
     e->in_len = volume(max_in);
 
     for (int32_t i = 0; i < count; i++) {
@@ -142,7 +136,7 @@ void enqueue(TrtEngine& e, uint32_t slot, int32_t batch) {
         throw std::runtime_error("bad input address");
 
     size_t in_bytes = e.in_len / e.max_batch * batch * sizeof(float);
-    cudaStream_t compute = compute_stream();
+    cudaStream_t compute = e.compute;
 
     check(cudaMemcpyAsync(s.d_in, s.h_in, in_bytes, cudaMemcpyHostToDevice, e.stream));
     check(cudaEventRecord(s.uploaded, e.stream));

@@ -28,6 +28,7 @@ class TrtEngine {
     std::unique_ptr<nvinfer1::ICudaEngine> engine;
     std::unique_ptr<nvinfer1::IExecutionContext> context;
     cudaStream_t stream = nullptr;
+    cudaStream_t compute = nullptr;
     std::string input_name;
     std::vector<OutputBuffer> outputs;
     Slot slots[2];
