@@ -7,3 +7,5 @@ license = "MIT OR Apache-2.0"
 
 [profile.release]
 strip = true
+lto = "fat"
+codegen-units = 1
