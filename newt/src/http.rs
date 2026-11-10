@@ -681,22 +681,27 @@ mod tests {
 
         const IMAGE: usize = 3 * 224 * 224;
 
-        fn valid_request_with(field: &str, value: Value) -> String {
+        fn valid_request_with(fields: Value) -> String {
             let mut request = json!({
                 "inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}],
             });
-            request[field] = value;
+            for (field, value) in fields.as_object().unwrap() {
+                request[field] = value.clone();
+            }
             request.to_string()
         }
 
         #[rstest]
-        #[case::every_output_binary("parameters", json!({"binary_data_output": true}))]
+        #[case::every_output_binary(json!({"parameters": {"binary_data_output": true}}))]
         #[case::our_output_binary(
-            "outputs",
-            json!([{"name": "logits", "parameters": {"binary_data": true}}])
+            json!({"outputs": [{"name": "logits", "parameters": {"binary_data": true}}]})
         )]
+        #[case::our_output_binary_overrides_every_output_not_binary(json!({
+            "parameters": {"binary_data_output": false},
+            "outputs": [{"name": "logits", "parameters": {"binary_data": true}}],
+        }))]
         #[tokio::test]
-        async fn is_the_raw_logits_after_the_json_head(#[case] field: &str, #[case] value: Value) {
+        async fn is_the_raw_logits_after_the_json_head(#[case] fields: Value) {
             let logits: Vec<f32> = (0..1000).map(|i| i as f32).collect();
             let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
             let state = AppState::with(vec![model]);
@@ -710,12 +715,7 @@ mod tests {
                     .unwrap();
             });
 
-            let response = post(
-                state,
-                "/v2/models/resnet/infer",
-                valid_request_with(field, value),
-            )
-            .await;
+            let response = post(state, "/v2/models/resnet/infer", valid_request_with(fields)).await;
 
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
@@ -746,17 +746,17 @@ mod tests {
         }
 
         #[rstest]
-        #[case::every_output_not_binary("parameters", json!({"binary_data_output": false}))]
+        #[case::every_output_not_binary(json!({"parameters": {"binary_data_output": false}}))]
         #[case::our_output_not_binary(
-            "outputs",
-            json!([{"name": "logits", "parameters": {"binary_data": false}}])
+            json!({"outputs": [{"name": "logits", "parameters": {"binary_data": false}}]})
         )]
-        #[case::our_output_without_parameters("outputs", json!([{"name": "logits"}]))]
+        #[case::our_output_without_parameters(json!({"outputs": [{"name": "logits"}]}))]
+        #[case::our_output_not_binary_overrides_every_output_binary(json!({
+            "parameters": {"binary_data_output": true},
+            "outputs": [{"name": "logits", "parameters": {"binary_data": false}}],
+        }))]
         #[tokio::test]
-        async fn stays_json_unless_our_output_is_asked_as_binary(
-            #[case] field: &str,
-            #[case] value: Value,
-        ) {
+        async fn stays_json_unless_our_output_is_asked_as_binary(#[case] fields: Value) {
             let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
             let state = AppState::with(vec![model]);
             tokio::spawn(async move {
@@ -768,12 +768,7 @@ mod tests {
                     .unwrap();
             });
 
-            let response = post(
-                state,
-                "/v2/models/resnet/infer",
-                valid_request_with(field, value),
-            )
-            .await;
+            let response = post(state, "/v2/models/resnet/infer", valid_request_with(fields)).await;
 
             assert_eq!(response.status(), StatusCode::OK);
             assert!(

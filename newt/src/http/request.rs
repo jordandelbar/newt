@@ -33,13 +33,15 @@ pub(super) struct WireInferRequest<T> {
 
 impl<T> WireInferRequest<T> {
     fn encoding(&self, output: &str) -> Encoding {
-        let all_binary = self.parameters.as_ref().and_then(|p| p.binary_data_output) == Some(true);
+        let default = self.parameters.as_ref().and_then(|p| p.binary_data_output);
+        let per_output = self
+            .outputs
+            .iter()
+            .flatten()
+            .find(|o| o.name == output)
+            .and_then(|o| o.parameters.as_ref().and_then(|p| p.binary_data));
 
-        let logits_binary = self.outputs.iter().flatten().any(|o| {
-            o.name == output && o.parameters.as_ref().and_then(|p| p.binary_data) == Some(true)
-        });
-
-        if all_binary || logits_binary {
+        if per_output.or(default).unwrap_or(false) {
             Encoding::Binary
         } else {
             Encoding::Json
