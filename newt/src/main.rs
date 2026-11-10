@@ -1,4 +1,5 @@
 use newt::{Config, Server};
+use tokio::signal::unix::{SignalKind, signal};
 
 fn main() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -10,14 +11,24 @@ fn main() {
 }
 
 async fn serve() {
-    let server = Server::start(Config::from_env())
+    let config = Config::from_env();
+    let exit_timeout = config.exit_timeout;
+    let server = Server::start(config).await.unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    let mut term = signal(SignalKind::terminate()).expect("failed to install the SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    if tokio::time::timeout(exit_timeout, server.shutdown())
         .await
-        .unwrap_or_else(|error| {
-            eprintln!("{error}");
-            std::process::exit(1);
-        });
-    let _ = tokio::signal::ctrl_c().await;
-    server.shutdown().await
+        .is_err()
+    {
+        eprintln!("shutdown did not finish within {exit_timeout:?}, exiting");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
