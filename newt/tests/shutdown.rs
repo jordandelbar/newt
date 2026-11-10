@@ -56,7 +56,10 @@ fn ready_status(addr: SocketAddr) -> Option<u16> {
 fn wait_until_ready(newt: &Newt) {
     let deadline = Instant::now() + STARTUP_LIMIT;
     while ready_status(newt.http_addr) != Some(200) {
-        assert!(Instant::now() < deadline, "newt was not ready within {STARTUP_LIMIT:?}");
+        assert!(
+            Instant::now() < deadline,
+            "newt was not ready within {STARTUP_LIMIT:?}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -75,7 +78,10 @@ fn wait_for_exit(newt: &mut Newt) -> ExitStatus {
         if let Some(status) = newt.process.try_wait().unwrap() {
             return status;
         }
-        assert!(Instant::now() < deadline, "newt did not exit within {EXIT_LIMIT:?}");
+        assert!(
+            Instant::now() < deadline,
+            "newt did not exit within {EXIT_LIMIT:?}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
