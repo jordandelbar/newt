@@ -7,6 +7,7 @@ pub struct Config {
     pub http_addr: SocketAddr,
     pub grpc_addr: SocketAddr,
     pub exit_on_error: bool,
+    pub exit_timeout: std::time::Duration,
 }
 
 impl Config {
@@ -22,6 +23,11 @@ impl Config {
                 .parse()
                 .expect("GRPC_ADDR must be host:port"),
             exit_on_error: var("EXIT_ON_ERROR", "true") != "false",
+            exit_timeout: std::time::Duration::from_secs(
+                var("EXIT_TIMEOUT_SECS", "25")
+                    .parse()
+                    .expect("EXIT_TIMEOUT_SECS must be a whole number of seconds"),
+            ),
         }
     }
 }
