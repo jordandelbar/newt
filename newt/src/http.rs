@@ -60,7 +60,7 @@ pub(crate) async fn model_metadata(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Result<axum::Json<ModelMetadata>, InferError> {
-    let model = state.models.find(&name)?;
+    let model = state.models.find(&name, "")?;
     let info = model.ready_info()?;
     Ok(axum::Json(ModelMetadata {
         name: model.name.clone(),
@@ -75,7 +75,7 @@ pub(crate) async fn model_ready(
     state: axum::extract::State<AppState>,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Result<StatusCode, InferError> {
-    let model = state.models.find(&name)?;
+    let model = state.models.find(&name, "")?;
     if model.ready_info().is_ok() {
         Ok(StatusCode::OK)
     } else {
@@ -95,7 +95,9 @@ impl axum::response::IntoResponse for InferError {
         let error = self.to_string();
         let status = match self {
             InferError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            InferError::UnknownModel(_) => StatusCode::NOT_FOUND,
+            InferError::UnknownModel(_) | InferError::UnknownModelVersion { .. } => {
+                StatusCode::NOT_FOUND
+            }
             InferError::QueueFull => StatusCode::TOO_MANY_REQUESTS,
             InferError::WorkerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             InferError::Timeout => StatusCode::GATEWAY_TIMEOUT,
@@ -114,7 +116,7 @@ pub(crate) async fn model_infer(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<response::InferResponse, InferError> {
-    let model = app_state.models.find(&name)?;
+    let model = app_state.models.find(&name, "")?;
     let info = model.ready_info()?;
     let request = InferRequest::from_wire(WireRequest::parse(&headers, body)?, &model.name, info)?;
     let result = submit(&model.job_tx, request.input).await?;

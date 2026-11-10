@@ -28,13 +28,30 @@ impl Models {
         }
     }
 
-    pub(crate) fn find(&self, name: &str) -> Result<Model, InferError> {
-        self.running
+    pub(crate) fn find(&self, name: &str, version: &str) -> Result<Model, InferError> {
+        let model = self
+            .running
             .read()
             .unwrap()
             .get(name)
             .cloned()
-            .ok_or_else(|| InferError::UnknownModel(name.to_string()))
+            .ok_or_else(|| InferError::UnknownModel(name.to_string()))?;
+
+        if version.is_empty() {
+            Ok(model)
+        } else {
+            let requested = version.parse::<u64>().map_err(|_| {
+                InferError::BadRequest(format!("model version {version:?} is not a number"))
+            })?;
+            if requested == model.version {
+                Ok(model)
+            } else {
+                Err(InferError::UnknownModelVersion {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                })
+            }
+        }
     }
 
     /// Every model has finished loading, successfully or not.
@@ -147,5 +164,58 @@ impl Models {
             .unwrap()
             .extend(models.into_iter().map(|m| (m.name.clone(), m)));
         this
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Models;
+    use crate::engine::InferError;
+    use crate::model::{Load, Model};
+
+    fn models() -> Models {
+        let (resnet, _jobs) = Model::stub("resnet", Load::Loading);
+        Models::with_running(vec![resnet])
+    }
+
+    #[test]
+    fn empty_version_finds_the_loaded_model() {
+        assert_eq!(models().find("resnet", "").unwrap().version, 1);
+    }
+
+    #[test]
+    fn matching_version_finds_the_model() {
+        assert_eq!(models().find("resnet", "1").unwrap().version, 1);
+    }
+
+    #[test]
+    fn version_is_compared_as_a_number() {
+        assert_eq!(models().find("resnet", "01").unwrap().version, 1);
+    }
+
+    #[test]
+    fn unknown_name_is_reported_before_the_version() {
+        let error = models().find("mobilenet", "1").err().unwrap();
+        assert!(matches!(error, InferError::UnknownModel(_)), "{error:?}");
+    }
+
+    #[test]
+    fn other_version_is_unknown_and_named_in_the_message() {
+        let error = models().find("resnet", "2").err().unwrap();
+        assert!(
+            matches!(error, InferError::UnknownModelVersion { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("resnet") && message.contains('2'),
+            "message should name model and version: {message}"
+        );
+    }
+
+    #[test]
+    fn non_numeric_version_is_a_bad_request() {
+        let error = models().find("resnet", "abc").err().unwrap();
+        assert!(matches!(error, InferError::BadRequest(_)), "{error:?}");
     }
 }
