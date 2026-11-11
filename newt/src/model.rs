@@ -146,6 +146,17 @@ fn exactly_one(tensors: Vec<TensorInfo>, kind: &str) -> Result<TensorInfo, Error
 }
 
 #[cfg(test)]
+impl Pipeline {
+    /// Nothing to drain; needs a tokio runtime for the batcher handle.
+    pub(crate) fn stub() -> Pipeline {
+        Pipeline {
+            batcher: tokio::spawn(async {}),
+            workers: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) enum Load {
     Loading,
     Loaded(ModelInfo),

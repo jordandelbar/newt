@@ -366,3 +366,35 @@ async fn a_failed_reload_keeps_the_old_version_serving() {
     assert_eq!(index_state(&index, "mobilenet").0, "READY");
     server.shutdown().await;
 }
+
+/// `load` and `unload` update `running` and `pipelines` under separate
+/// locks, so lifecycle calls on one model can interleave and one ends up joining a
+/// pipeline whose model is still in `running`, which never finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_lifecycle_calls_on_one_model_do_not_hang() {
+    let server = std::sync::Arc::new(
+        start(onnx_repo("concurrent_lifecycle", false), true)
+            .await
+            .unwrap(),
+    );
+
+    for round in 0..100 {
+        let calls: Vec<_> = ["load", "unload"]
+            .iter()
+            .cycle()
+            .take(8)
+            .map(|action| {
+                let server = server.clone();
+                let path = format!("/v2/repository/models/mobilenet/{action}");
+                tokio::spawn(async move { http(&server, "POST", &path, "").await })
+            })
+            .collect();
+        let all = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for call in calls {
+                call.await.unwrap();
+            }
+        })
+        .await;
+        assert!(all.is_ok(), "round {round}: a lifecycle call hung");
+    }
+}
