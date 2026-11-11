@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, RwLock};
+use std::sync::RwLock;
 
 use crate::engine::InferError;
 use crate::model::{Model, Pipeline};
@@ -13,27 +13,31 @@ pub(crate) struct IndexEntry {
     pub(crate) reason: String,
 }
 
+struct LoadedModel {
+    model: Model,
+    pipeline: Pipeline,
+}
+
 pub(crate) struct Models {
     repository: Repository,
-    running: RwLock<HashMap<String, Model>>,
-    pipelines: Mutex<HashMap<String, Pipeline>>,
+    loaded: RwLock<HashMap<String, LoadedModel>>,
 }
 
 impl Models {
     pub(crate) fn new(repository: Repository) -> Self {
         Self {
             repository,
-            running: RwLock::default(),
-            pipelines: Mutex::default(),
+            loaded: RwLock::default(),
         }
     }
 
     pub(crate) fn find(&self, name: &str, version: &str) -> Result<Model, InferError> {
         let model = self
-            .running
+            .loaded
             .read()
             .unwrap()
             .get(name)
+            .map(|loaded| &loaded.model)
             .cloned()
             .ok_or_else(|| InferError::UnknownModel(name.to_string()))?;
 
@@ -56,11 +60,11 @@ impl Models {
 
     /// Every model has finished loading, successfully or not.
     pub(crate) fn all_ready(&self) -> bool {
-        self.running
+        self.loaded
             .read()
             .unwrap()
             .values()
-            .all(|m| m.info.get().is_some())
+            .all(|m| m.model.info.get().is_some())
     }
 
     pub(crate) fn repository(&self) -> &Repository {
@@ -70,39 +74,38 @@ impl Models {
     pub(crate) async fn load(&self, name: &str) -> Result<(), String> {
         let entry = self.repository.entry(name)?;
         let (model, pipeline) = Model::start(entry);
+
         let info = model.info.clone();
         let outcome = tokio::task::spawn_blocking(move || info.wait().clone().map(|_| ()))
             .await
             .unwrap();
 
-        if outcome.is_err() && self.running.read().unwrap().contains_key(name) {
-            drop(model);
-            pipeline.join().await;
-            return outcome;
-        }
-        self.running
-            .write()
-            .unwrap()
-            .insert(name.to_string(), model);
-        let old = self
-            .pipelines
-            .lock()
-            .unwrap()
-            .insert(name.to_string(), pipeline);
-        if let Some(old) = old {
-            old.join().await; // drains what the old version already accepted
+        let new = LoadedModel { model, pipeline };
+        let leftover: Option<LoadedModel> = {
+            let mut loaded = self.loaded.write().unwrap();
+            if outcome.is_err() && loaded.contains_key(name) {
+                // reload failed and old version is serving
+                Some(new)
+            } else {
+                loaded.insert(name.to_string(), new)
+            }
+        };
+
+        if let Some(leftover) = leftover {
+            drop(leftover.model);
+            leftover.pipeline.join().await;
         }
         outcome
     }
 
     pub(crate) fn index(&self) -> Result<Vec<IndexEntry>, String> {
         let on_disk = self.repository.scan()?; // read the disk before taking the lock
-        let running = self.running.read().unwrap();
+        let loaded = self.loaded.read().unwrap();
         Ok(on_disk
             .into_iter()
             .map(|(name, entry)| {
-                let (version, state, reason) = match running.get(&name) {
-                    Some(model) => {
+                let (version, state, reason) = match loaded.get(&name) {
+                    Some(LoadedModel { model, .. }) => {
                         let (state, reason) = match model.info.get() {
                             Some(Ok(_)) => ("READY", String::new()),
                             Some(Err(reason)) => ("UNAVAILABLE", reason.clone()),
@@ -130,12 +133,11 @@ impl Models {
     }
 
     pub(crate) async fn unload(&self, name: &str) -> Result<(), String> {
-        let model = self.running.write().unwrap().remove(name);
-        let pipeline = self.pipelines.lock().unwrap().remove(name);
-        match (model, pipeline) {
-            (Some(model), Some(pipeline)) => {
-                drop(model);
-                pipeline.join().await;
+        let loaded_model = self.loaded.write().unwrap().remove(name);
+        match loaded_model {
+            Some(loaded_model) => {
+                drop(loaded_model.model);
+                loaded_model.pipeline.join().await;
                 Ok(())
             }
             _ => Err(format!("model {name} is not loaded")),
@@ -143,26 +145,29 @@ impl Models {
     }
 
     pub(crate) async fn shutdown(&self) {
-        self.running.write().unwrap().clear();
-        let pipelines: Vec<_> = self
-            .pipelines
-            .lock()
+        let drained: Vec<_> = self
+            .loaded
+            .write()
             .unwrap()
             .drain()
-            .map(|(_, p)| p)
+            .map(|(_, l)| l)
             .collect();
-        for pipeline in pipelines {
-            pipeline.join().await;
+        for loaded in drained {
+            drop(loaded.model);
+            loaded.pipeline.join().await;
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_running(models: Vec<Model>) -> Self {
         let this = Self::new(Repository::new("/nonexistent"));
-        this.running
+        this.loaded
             .write()
             .unwrap()
-            .extend(models.into_iter().map(|m| (m.name.clone(), m)));
+            .extend(models.into_iter().map(|model| {
+                let pipeline = Pipeline::stub();
+                (model.name.clone(), LoadedModel { model, pipeline })
+            }));
         this
     }
 }
@@ -178,29 +183,29 @@ mod tests {
         Models::with_running(vec![resnet])
     }
 
-    #[test]
-    fn empty_version_finds_the_loaded_model() {
+    #[tokio::test]
+    async fn empty_version_finds_the_loaded_model() {
         assert_eq!(models().find("resnet", "").unwrap().version, 1);
     }
 
-    #[test]
-    fn matching_version_finds_the_model() {
+    #[tokio::test]
+    async fn matching_version_finds_the_model() {
         assert_eq!(models().find("resnet", "1").unwrap().version, 1);
     }
 
-    #[test]
-    fn version_is_compared_as_a_number() {
+    #[tokio::test]
+    async fn version_is_compared_as_a_number() {
         assert_eq!(models().find("resnet", "01").unwrap().version, 1);
     }
 
-    #[test]
-    fn unknown_name_is_reported_before_the_version() {
+    #[tokio::test]
+    async fn unknown_name_is_reported_before_the_version() {
         let error = models().find("mobilenet", "1").err().unwrap();
         assert!(matches!(error, InferError::UnknownModel(_)), "{error:?}");
     }
 
-    #[test]
-    fn other_version_is_unknown_and_named_in_the_message() {
+    #[tokio::test]
+    async fn other_version_is_unknown_and_named_in_the_message() {
         let error = models().find("resnet", "2").err().unwrap();
         assert!(
             matches!(error, InferError::UnknownModelVersion { .. }),
@@ -213,8 +218,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn non_numeric_version_is_a_bad_request() {
+    #[tokio::test]
+    async fn non_numeric_version_is_a_bad_request() {
         let error = models().find("resnet", "abc").err().unwrap();
         assert!(matches!(error, InferError::BadRequest(_)), "{error:?}");
     }
