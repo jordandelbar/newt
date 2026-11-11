@@ -36,7 +36,10 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
         &self,
         request: tonic::Request<proto::ModelReadyRequest>,
     ) -> Result<tonic::Response<proto::ModelReadyResponse>, tonic::Status> {
-        let model = self.state.models.find(&request.get_ref().name)?;
+        let model = self
+            .state
+            .models
+            .find(&request.get_ref().name, &request.get_ref().version)?;
         Ok(tonic::Response::new(proto::ModelReadyResponse {
             ready: model.ready_info().is_ok(),
         }))
@@ -57,7 +60,10 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
         &self,
         request: tonic::Request<proto::ModelMetadataRequest>,
     ) -> Result<tonic::Response<proto::ModelMetadataResponse>, tonic::Status> {
-        let model = self.state.models.find(&request.get_ref().name)?;
+        let model = self
+            .state
+            .models
+            .find(&request.get_ref().name, &request.get_ref().version)?;
         let info = model.ready_info()?;
         Ok(tonic::Response::new(proto::ModelMetadataResponse {
             name: model.name.clone(),
@@ -73,7 +79,10 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
         &self,
         request: tonic::Request<proto::ModelInferRequest>,
     ) -> Result<tonic::Response<proto::ModelInferResponse>, tonic::Status> {
-        let model = self.state.models.find(&request.get_ref().model_name)?;
+        let model = self.state.models.find(
+            &request.get_ref().model_name,
+            &request.get_ref().model_version,
+        )?;
         let info = model.ready_info()?;
         let request = request.into_inner();
         let names: Vec<&str> = request
@@ -127,7 +136,9 @@ impl From<InferError> for tonic::Status {
         let message = error.to_string();
         match error {
             InferError::BadRequest(_) => tonic::Status::invalid_argument(message),
-            InferError::UnknownModel(_) => tonic::Status::not_found(message),
+            InferError::UnknownModel(_) | InferError::UnknownModelVersion { .. } => {
+                tonic::Status::not_found(message)
+            }
             InferError::QueueFull => tonic::Status::resource_exhausted(message),
             InferError::WorkerUnavailable => tonic::Status::unavailable(message),
             InferError::Timeout => tonic::Status::deadline_exceeded(message),
@@ -562,6 +573,36 @@ mod tests {
             let response = service.model_infer(Request::new(request)).await;
 
             let status = response.unwrap_err();
+            assert_eq!(status.code(), expected_code);
+            assert_eq!(status.message(), expected_message);
+            assert!(jobs.try_recv().is_err(), "the request was queued");
+        }
+
+        #[rstest]
+        #[case::other_version("2", Code::NotFound, "model resnet has no version 2")]
+        #[case::non_numeric_version(
+            "abc",
+            Code::InvalidArgument,
+            "model version \"abc\" is not a number"
+        )]
+        #[tokio::test]
+        async fn a_version_that_is_not_loaded_is_refused_before_queueing(
+            #[case] model_version: &str,
+            #[case] expected_code: Code,
+            #[case] expected_message: &str,
+        ) {
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let service = service(vec![model]);
+            let request = ModelInferRequest {
+                model_version: model_version.to_string(),
+                ..valid_request()
+            };
+
+            let status = service
+                .model_infer(Request::new(request))
+                .await
+                .unwrap_err();
+
             assert_eq!(status.code(), expected_code);
             assert_eq!(status.message(), expected_message);
             assert!(jobs.try_recv().is_err(), "the request was queued");

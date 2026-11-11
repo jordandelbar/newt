@@ -17,6 +17,8 @@ pub(crate) enum InferError {
     BadRequest(String),
     #[error("unknown model: {0}")]
     UnknownModel(String),
+    #[error("model {name} has no version {version}")]
+    UnknownModelVersion { name: String, version: String },
     #[error("queue is full")]
     QueueFull,
     #[error("worker unavailable")]
