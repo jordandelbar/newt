@@ -31,6 +31,7 @@ impl TractInstance {
 
 impl RunBatch for TractInstance {
     fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
+        let batch_sizes: Vec<usize> = inputs.iter().map(|tensor| tensor.batch_size()).collect();
         let shape = pack_inputs(&self.info.input, inputs, &mut self.input)?;
         let input_tensor = tract_onnx::prelude::Tensor::from_shape(&shape, &self.input)
             .map_err(|e| e.to_string())?;
@@ -41,17 +42,19 @@ impl RunBatch for TractInstance {
         if outputs.len() != self.info.outputs.len() {
             return Err("inference output count does not match model metadata".to_string());
         }
-        let mut results: Vec<InferenceOutput> = (0..shape[0])
+        let mut results: Vec<InferenceOutput> = (0..batch_sizes.len())
             .map(|_| InferenceOutput {
                 tensors: Vec::new(),
             })
             .collect();
         for (output_tensor, output_info) in outputs.iter().zip(&self.info.outputs) {
-            let output_data = output_tensor
+            let output_view = output_tensor
                 .to_plain_array_view::<f32>()
                 .map_err(|e| e.to_string())?;
-            let slices =
-                split_outputs(output_info, output_data.iter().copied().collect(), shape[0])?;
+            let output_data = output_view
+                .as_slice()
+                .ok_or_else(|| format!("output {} is not contiguous", output_info.name))?;
+            let slices = split_outputs(output_info, output_data, &batch_sizes)?;
             for (result, tensor) in results.iter_mut().zip(slices) {
                 result.tensors.push(tensor);
             }

@@ -40,8 +40,8 @@ impl OrtInstance {
 
 impl RunBatch for OrtInstance {
     fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
+        let batch_sizes: Vec<usize> = inputs.iter().map(|tensor| tensor.batch_size()).collect();
         let shape = pack_inputs(&self.info.input, inputs, &mut self.input)?;
-        let batch_size = shape[0];
         let input_tensor = ort::value::TensorRef::from_array_view((shape, self.input.as_slice()))
             .map_err(|error| error.to_string())?;
         let outputs = self
@@ -49,7 +49,7 @@ impl RunBatch for OrtInstance {
             .run(ort::inputs![self.info.input.name.as_str() => input_tensor])
             .map_err(|error| error.to_string())?;
 
-        let mut results: Vec<InferenceOutput> = (0..batch_size)
+        let mut results: Vec<InferenceOutput> = (0..batch_sizes.len())
             .map(|_| InferenceOutput {
                 tensors: Vec::new(),
             })
@@ -64,7 +64,7 @@ impl RunBatch for OrtInstance {
                 .try_extract_tensor::<f32>()
                 .map_err(|e| e.to_string())?;
 
-            let slices = split_outputs(output_info, output_data.to_vec(), batch_size)?;
+            let slices = split_outputs(output_info, output_data, &batch_sizes)?;
 
             for (result, tensor) in results.iter_mut().zip(slices) {
                 result.tensors.push(tensor)

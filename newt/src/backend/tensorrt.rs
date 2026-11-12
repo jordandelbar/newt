@@ -37,7 +37,7 @@ pub struct TensorrtInstance {
     engine: cxx::UniquePtr<ffi::TrtEngine>,
     info: ModelInfo,
     max_batch: usize,
-    in_flight: std::collections::VecDeque<(u32, usize)>,
+    in_flight: std::collections::VecDeque<(u32, Vec<usize>)>,
     next_slot: u32,
 }
 
@@ -84,21 +84,25 @@ impl ModelInstance for TensorrtInstance {
         if self.in_flight.len() == SLOTS as usize {
             return Err("both slots are in use".to_string());
         }
-        let rows = inputs.len();
+        let batch_sizes: Vec<usize> = inputs.iter().map(|tensor| tensor.batch_size()).collect();
+        let rows: usize = batch_sizes.iter().sum();
         if rows == 0 || rows > self.max_batch {
             return Err(format!("batch of {rows} does not fit the engine"));
         }
         let item_bytes = 4 * self.info.input.item_len();
         let slot = self.next_slot;
         let buffer = ffi::input_buffer(self.engine.pin_mut(), slot);
-        for (input, row) in inputs.iter().zip(buffer.chunks_exact_mut(item_bytes)) {
-            if input.as_bytes().len() != item_bytes {
+        let mut offset = 0;
+        for input in &inputs {
+            let bytes = input.as_bytes();
+            if bytes.len() != input.batch_size() * item_bytes {
                 return Err("input size is incorrect".to_string());
             }
-            row.copy_from_slice(input.as_bytes());
+            buffer[offset..offset + bytes.len()].copy_from_slice(bytes);
+            offset += bytes.len();
         }
         ffi::enqueue(self.engine.pin_mut(), slot, rows as i32).map_err(|e| e.to_string())?;
-        self.in_flight.push_back((slot, rows));
+        self.in_flight.push_back((slot, batch_sizes));
         self.next_slot = (slot + 1) % SLOTS;
         Ok(())
     }
@@ -110,21 +114,22 @@ impl ModelInstance for TensorrtInstance {
     }
 
     fn collect(&mut self) -> Result<Vec<InferenceOutput>, Error> {
-        let (slot, rows) = self.in_flight.pop_front().ok_or("no batch was submitted")?;
+        let (slot, batch_sizes) = self.in_flight.pop_front().ok_or("no batch was submitted")?;
         ffi::wait(&self.engine, slot).map_err(|e| e.to_string())?;
-        let mut results: Vec<InferenceOutput> = (0..rows)
+        let rows: usize = batch_sizes.iter().sum();
+        let mut results: Vec<InferenceOutput> = (0..batch_sizes.len())
             .map(|_| InferenceOutput {
                 tensors: Vec::new(),
             })
             .collect();
         for (index, output_info) in self.info.outputs.iter().enumerate() {
             let len = rows * output_info.item_len();
-            let data = ffi::output_buffer(&self.engine, slot, index).map_err(|e| e.to_string())?
-                [..len]
-                .to_vec();
-            for (result, tensor) in results
-                .iter_mut()
-                .zip(split_outputs(output_info, data, rows)?)
+            let data =
+                &ffi::output_buffer(&self.engine, slot, index).map_err(|e| e.to_string())?[..len];
+            for (result, tensor) in
+                results
+                    .iter_mut()
+                    .zip(split_outputs(output_info, data, &batch_sizes)?)
             {
                 result.tensors.push(tensor);
             }
