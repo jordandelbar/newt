@@ -67,7 +67,9 @@ pub(crate) fn check_raw_input(
             raw.len()
         )));
     }
-    Ok(Tensor::from_bytes(raw))
+    let mut shape = vec![batch_size];
+    shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
+    Ok(Tensor::from_bytes(raw, shape))
 }
 
 pub(crate) fn check_json_input(
@@ -80,5 +82,7 @@ pub(crate) fn check_json_input(
             "data length does not match shape".to_string(),
         ));
     }
-    Ok(Tensor::from_f32(data))
+    let mut shape = vec![batch_size];
+    shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
+    Ok(Tensor::from_f32(data, shape))
 }

@@ -258,7 +258,7 @@ mod tests {
         let (reply, receiver) = oneshot::channel();
         (
             Job {
-                tensor: Tensor::from_f32(&[value]),
+                tensor: Tensor::from_f32(&[value], vec![1, 1]),
                 reply,
                 deadline: std::time::Instant::now() + Duration::from_secs(30),
                 admission_timestamp: std::time::Instant::now(),
@@ -390,7 +390,7 @@ mod tests {
             let batch = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
             assert!(start.elapsed() >= delay, "partial batch flushed too early");
             assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].tensor, Tensor::from_f32(&[7.0]));
+            assert_eq!(batch[0].tensor, Tensor::from_f32(&[7.0], vec![1, 1]));
             drop(tx);
             timeout(LIMIT, task).await.unwrap().unwrap();
         }
@@ -433,7 +433,7 @@ mod tests {
             tx.try_send(job(3.0).0).unwrap();
             let batch = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
             assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].tensor, Tensor::from_f32(&[3.0]));
+            assert_eq!(batch[0].tensor, Tensor::from_f32(&[3.0], vec![1, 1]));
             drop(tx);
             timeout(LIMIT, task).await.unwrap().unwrap();
         }
@@ -1073,7 +1073,7 @@ mod tests {
                     .unwrap();
             });
 
-            let result = submit(&job_tx, Tensor::from_f32(&[1.0, 2.0])).await;
+            let result = submit(&job_tx, Tensor::from_f32(&[1.0, 2.0], vec![1, 2])).await;
 
             assert_eq!(
                 result.unwrap(),
@@ -1089,7 +1089,7 @@ mod tests {
             let (job_tx, mut jobs) = mpsc::channel(1);
             let worker = tokio::spawn(async move { jobs.recv().await.unwrap() });
 
-            let result = submit(&job_tx, Tensor::from_f32(&[1.0])).await;
+            let result = submit(&job_tx, Tensor::from_f32(&[1.0], vec![1, 1])).await;
 
             let job = worker.await.unwrap();
             assert!(matches!(result, Err(InferError::Timeout)), "{result:?}");
