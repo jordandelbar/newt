@@ -173,7 +173,8 @@ fn start(
     if batch.is_empty() {
         return;
     }
-    METRICS.batch_size.observe(batch.len() as f64);
+    let rows: usize = batch.iter().map(|job| job.tensor.batch_size()).sum();
+    METRICS.batch_size.observe(rows as f64);
     let (inputs, replies): (Vec<Tensor>, Vec<_>) =
         batch.into_iter().map(|job| (job.tensor, job.reply)).unzip();
     let started = std::time::Instant::now();
