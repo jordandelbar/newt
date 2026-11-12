@@ -18,7 +18,7 @@ pub(crate) fn check_input(
     datatype: &str,
     shape: &[i64],
     max_batch: usize,
-) -> Result<(), InferError> {
+) -> Result<usize, InferError> {
     if name != expected.name {
         return Err(InferError::BadRequest(format!(
             "wrong name. expected {}",
@@ -31,7 +31,7 @@ pub(crate) fn check_input(
             expected.datatype
         )));
     }
-    let Some((&n, rest)) = shape.split_first() else {
+    let Some((&batch_size, rest)) = shape.split_first() else {
         return Err(InferError::BadRequest(format!(
             "unexpected shape for input '{name}', expected {:?}, got {shape:?}",
             expected.shape
@@ -43,19 +43,27 @@ pub(crate) fn check_input(
             expected.shape
         )));
     }
-    if n <= 0 || n > max_batch as i64 {
-        return Err(InferError::BadRequest(format!(
-            "inference request batch-size must be between 1 and {max_batch}, got {n}"
-        )));
-    }
-    Ok(())
+    let batch_size = match usize::try_from(batch_size) {
+        Ok(batch_size) if (1..=max_batch).contains(&batch_size) => batch_size,
+        _ => {
+            return Err(InferError::BadRequest(format!(
+                "inference request batch-size must be between 1 and {max_batch}, got {batch_size}"
+            )));
+        }
+    };
+    Ok(batch_size)
 }
 
-pub(crate) fn check_raw_input(expected: &TensorInfo, raw: Bytes) -> Result<Tensor, InferError> {
-    let input_bytes = 4 * expected.item_len();
+pub(crate) fn check_raw_input(
+    expected: &TensorInfo,
+    raw: Bytes,
+    batch_size: usize,
+) -> Result<Tensor, InferError> {
+    let input_bytes = batch_size * 4 * expected.item_len();
     if raw.len() != input_bytes {
         return Err(InferError::BadRequest(format!(
-            "expected {input_bytes} bytes, got {}",
+            "input byte size mismatch for input '{}', expected {input_bytes}, got {}",
+            expected.name,
             raw.len()
         )));
     }

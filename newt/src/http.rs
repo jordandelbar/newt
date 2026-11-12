@@ -629,13 +629,13 @@ mod tests {
             head(4 * IMAGE),
             vec![0; 4 * IMAGE - 4],
             None,
-            "expected 602112 bytes, got 602108"
+            "binary_data_size is 602112, but 602108 bytes were sent"
         )]
         #[case::announced_size_is_not_one_image(
             head(4 * IMAGE - 4),
             vec![0; 4 * IMAGE - 4],
             None,
-            "binary_data_size must match the shape"
+            "input byte size mismatch for input 'image', expected 602112, got 602108"
         )]
         #[case::data_and_binary_together(
             json!({"inputs": [{

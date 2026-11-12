@@ -166,7 +166,7 @@ fn decode(
     max_batch: usize,
 ) -> Result<(String, Tensor), InferError> {
     let input = single_input(request.inputs)?;
-    check_input(
+    let batch_size = check_input(
         expected,
         &input.name,
         &input.datatype,
@@ -176,7 +176,10 @@ fn decode(
     let raw = request.raw_input_contents.first().ok_or_else(|| {
         InferError::BadRequest("send the input in raw_input_contents".to_string())
     })?;
-    Ok((request.id, check_raw_input(expected, raw.clone())?))
+    Ok((
+        request.id,
+        check_raw_input(expected, raw.clone(), batch_size)?,
+    ))
 }
 
 #[cfg(test)]
@@ -622,11 +625,11 @@ mod tests {
         )]
         #[case::short_raw_bytes(
             ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE - 4].into()], ..valid_request() },
-            "expected 602112 bytes, got 602108"
+            "input byte size mismatch for input 'image', expected 602112, got 602108"
         )]
         #[case::too_many_raw_bytes(
             ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE + 4].into()], ..valid_request() },
-            "expected 602112 bytes, got 602116"
+            "input byte size mismatch for input 'image', expected 602112, got 602116"
         )]
         #[case::wrong_input_name(
             ModelInferRequest { inputs: vec![tensor("pixels", "FP32", &[1, 3, 224, 224])], ..valid_request() },

@@ -140,14 +140,14 @@ impl InferRequest {
                     .map(|&index| request.encoding(&info.outputs[index].name))
                     .collect();
                 let input = single_input(request.inputs)?;
-                check_input(
+                let batch_size = check_input(
                     expected,
                     &input.name,
                     &input.datatype,
                     &input.shape,
                     max_batch,
                 )?;
-                if input.data.len() != expected.item_len() {
+                if input.data.len() != batch_size * expected.item_len() {
                     return Err(InferError::BadRequest(
                         "data length does not match shape".to_string(),
                     ));
@@ -172,21 +172,23 @@ impl InferRequest {
                     .map(|&index| request.encoding(&info.outputs[index].name))
                     .collect();
                 let input = single_input(request.inputs)?;
-                check_input(
+                let batch_size = check_input(
                     expected,
                     &input.name,
                     &input.datatype,
                     &input.shape,
                     max_batch,
                 )?;
-                if input.parameters.binary_data_size != 4 * expected.item_len() {
-                    return Err(InferError::BadRequest(
-                        "binary_data_size must match the shape".to_string(),
-                    ));
+                if input.parameters.binary_data_size != raw.len() {
+                    return Err(InferError::BadRequest(format!(
+                        "binary_data_size is {}, but {} bytes were sent",
+                        input.parameters.binary_data_size,
+                        raw.len()
+                    )));
                 }
                 Ok(InferRequest {
                     id: request.id,
-                    input: check_raw_input(expected, raw)?,
+                    input: check_raw_input(expected, raw, batch_size)?,
                     selected,
                     encodings,
                 })
