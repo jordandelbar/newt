@@ -92,6 +92,7 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
             .collect();
         let selected = select_outputs(&model.name, info, &names)?;
         let (id, input) = decode(&info.input, request, model.max_batch)?;
+        let batch_size = input.batch_size();
         let result = submit(&model.job_tx, input).await?;
         if result.tensors.len() != info.outputs.len() {
             return Err(tonic::Status::internal(
@@ -120,7 +121,11 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
                     |output_info| proto::model_infer_response::InferOutputTensor {
                         name: output_info.name.clone(),
                         datatype: output_info.datatype.clone(),
-                        shape: output_info.item_shape(),
+                        shape: {
+                            let mut shape = output_info.item_shape();
+                            shape[0] = batch_size as i64;
+                            shape
+                        },
                         parameters: Default::default(),
                         contents: None,
                     },

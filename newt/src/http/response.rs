@@ -109,6 +109,7 @@ impl InferResponse {
         outputs: &[TensorInfo],
         selected: &[usize],
         encodings: &[Encoding],
+        batch_size: usize,
     ) -> Result<Self, InferError> {
         if result.tensors.len() != outputs.len() || encodings.len() != selected.len() {
             return Err(InferError::Worker(
@@ -138,7 +139,11 @@ impl InferResponse {
             };
             response_outputs.push(InferOutputTensor {
                 name: output_info.name.clone(),
-                shape: output_info.item_shape(),
+                shape: {
+                    let mut shape = output_info.item_shape();
+                    shape[0] = batch_size as i64;
+                    shape
+                },
                 datatype: output_info.datatype.clone(),
                 data,
                 parameters,

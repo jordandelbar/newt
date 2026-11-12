@@ -124,6 +124,7 @@ pub(crate) async fn model_infer(
         info,
         model.max_batch,
     )?;
+    let batch_size = request.input.batch_size();
     let result = submit(&model.job_tx, request.input).await?;
     response::InferResponse::from_inference(
         &model,
@@ -132,6 +133,7 @@ pub(crate) async fn model_infer(
         &info.outputs,
         &request.selected,
         &request.encodings,
+        batch_size,
     )
 }
 
