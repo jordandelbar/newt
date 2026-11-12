@@ -91,7 +91,7 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
             .map(|output| output.name.as_str())
             .collect();
         let selected = select_outputs(&model.name, info, &names)?;
-        let (id, input) = decode(&info.input, request)?;
+        let (id, input) = decode(&info.input, request, model.max_batch)?;
         let result = submit(&model.job_tx, input).await?;
         if result.tensors.len() != info.outputs.len() {
             return Err(tonic::Status::internal(
@@ -163,9 +163,16 @@ impl From<&TensorInfo> for proto::model_metadata_response::TensorMetadata {
 fn decode(
     expected: &TensorInfo,
     request: proto::ModelInferRequest,
+    max_batch: usize,
 ) -> Result<(String, Tensor), InferError> {
     let input = single_input(request.inputs)?;
-    check_input(expected, &input.name, &input.datatype, &input.shape)?;
+    check_input(
+        expected,
+        &input.name,
+        &input.datatype,
+        &input.shape,
+        max_batch,
+    )?;
     let raw = request.raw_input_contents.first().ok_or_else(|| {
         InferError::BadRequest("send the input in raw_input_contents".to_string())
     })?;
@@ -631,7 +638,7 @@ mod tests {
         )]
         #[case::wrong_shape(
             ModelInferRequest { inputs: vec![tensor("image", "FP32", &[1, 3, 32, 32])], ..valid_request() },
-            "wrong shape"
+            "unexpected shape for input 'image'"
         )]
         #[case::two_inputs(
             ModelInferRequest {

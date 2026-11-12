@@ -118,7 +118,12 @@ pub(crate) async fn model_infer(
 ) -> Result<response::InferResponse, InferError> {
     let model = app_state.models.find(&name, "")?;
     let info = model.ready_info()?;
-    let request = InferRequest::from_wire(WireRequest::parse(&headers, body)?, &model.name, info)?;
+    let request = InferRequest::from_wire(
+        WireRequest::parse(&headers, body)?,
+        &model.name,
+        info,
+        model.max_batch,
+    )?;
     let result = submit(&model.job_tx, request.input).await?;
     response::InferResponse::from_inference(
         &model,
@@ -467,11 +472,15 @@ mod tests {
         )]
         #[case::wrong_shape(
             json!({"inputs": [{"name": "image", "shape": [1, 224, 224, 3], "datatype": "FP32", "data": vec![0.0; IMAGE]}]}).to_string(),
-            "wrong shape"
+            "unexpected shape for input 'image'"
         )]
-        #[case::batch_of_two(
-            json!({"inputs": [{"name": "image", "shape": [2, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; 2 * IMAGE]}]}).to_string(),
-            "wrong shape"
+        #[case::batch_over_max(
+            json!({"inputs": [{"name": "image", "shape": [9, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; 9 * IMAGE]}]}).to_string(),
+            "batch-size must be between 1 and 8, got 9"
+        )]
+        #[case::negative_batch(
+            json!({"inputs": [{"name": "image", "shape": [-1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}]}).to_string(),
+            "batch-size must be between 1 and 8, got -1"
         )]
         #[case::data_shorter_than_shape(
             json!({"inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE - 1]}]}).to_string(),

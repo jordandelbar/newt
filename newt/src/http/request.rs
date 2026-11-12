@@ -123,6 +123,7 @@ impl InferRequest {
         wire: WireRequest,
         model_name: &str,
         info: &ModelInfo,
+        max_batch: usize,
     ) -> Result<Self, InferError> {
         let expected = &info.input;
         match wire {
@@ -139,7 +140,13 @@ impl InferRequest {
                     .map(|&index| request.encoding(&info.outputs[index].name))
                     .collect();
                 let input = single_input(request.inputs)?;
-                check_input(expected, &input.name, &input.datatype, &input.shape)?;
+                check_input(
+                    expected,
+                    &input.name,
+                    &input.datatype,
+                    &input.shape,
+                    max_batch,
+                )?;
                 if input.data.len() != expected.item_len() {
                     return Err(InferError::BadRequest(
                         "data length does not match shape".to_string(),
@@ -165,7 +172,13 @@ impl InferRequest {
                     .map(|&index| request.encoding(&info.outputs[index].name))
                     .collect();
                 let input = single_input(request.inputs)?;
-                check_input(expected, &input.name, &input.datatype, &input.shape)?;
+                check_input(
+                    expected,
+                    &input.name,
+                    &input.datatype,
+                    &input.shape,
+                    max_batch,
+                )?;
                 if input.parameters.binary_data_size != 4 * expected.item_len() {
                     return Err(InferError::BadRequest(
                         "binary_data_size must match the shape".to_string(),

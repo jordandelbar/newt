@@ -17,6 +17,7 @@ pub(crate) fn check_input(
     name: &str,
     datatype: &str,
     shape: &[i64],
+    max_batch: usize,
 ) -> Result<(), InferError> {
     if name != expected.name {
         return Err(InferError::BadRequest(format!(
@@ -30,10 +31,21 @@ pub(crate) fn check_input(
             expected.datatype
         )));
     }
-    if shape != expected.item_shape() {
+    let Some((&n, rest)) = shape.split_first() else {
         return Err(InferError::BadRequest(format!(
-            "wrong shape, expected {:?}",
-            expected.item_shape()
+            "unexpected shape for input '{name}', expected {:?}, got {shape:?}",
+            expected.shape
+        )));
+    };
+    if rest != &expected.item_shape()[1..] {
+        return Err(InferError::BadRequest(format!(
+            "unexpected shape for input '{name}', expected {:?}, got {shape:?}",
+            expected.shape
+        )));
+    }
+    if n <= 0 || n > max_batch as i64 {
+        return Err(InferError::BadRequest(format!(
+            "inference request batch-size must be between 1 and {max_batch}, got {n}"
         )));
     }
     Ok(())
