@@ -497,6 +497,38 @@ mod tests {
             );
         }
 
+        #[tokio::test]
+        async fn a_request_of_two_rows_gets_both_rows_back_in_order() {
+            let pixels: Vec<f32> = (0..2 * 784).map(|i| i as f32).collect();
+            let probs: Vec<f32> = (0..2 * 10).map(|i| i as f32).collect();
+            let (model, mut jobs) = Model::stub("mnist", Load::Loaded(ModelInfo::mnist()));
+            let service = service(vec![model]);
+            let (expected, reply) = (pixels.clone(), probs.clone());
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                assert_eq!(job.tensor.batch_size(), 2);
+                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
+            });
+            let request = ModelInferRequest {
+                model_name: "mnist".to_string(),
+                inputs: vec![tensor("pixels", "FP32", &[2, 784])],
+                raw_input_contents: vec![le_bytes(&pixels).into()],
+                ..Default::default()
+            };
+
+            let response = service.model_infer(Request::new(request)).await;
+
+            worker.await.unwrap();
+            let response = response.unwrap().into_inner();
+            assert_eq!(response.outputs[0].shape, vec![2, 10]);
+            assert_eq!(response.raw_output_contents, vec![le_bytes(&probs)]);
+        }
+
         #[rstest]
         #[case::all_when_none_requested(&[], &["embedding", "logits", "probs"])]
         #[case::subset(&["probs"], &["probs"])]

@@ -375,6 +375,37 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_request_of_two_rows_gets_both_rows_back_in_order() {
+            let pixels: Vec<f32> = (0..2 * 784).map(|i| i as f32).collect();
+            let probs: Vec<f32> = (0..2 * 10).map(|i| i as f32).collect();
+            let (model, mut jobs) = Model::stub("mnist", Load::Loaded(ModelInfo::mnist()));
+            let state = AppState::with(vec![model]);
+            let (expected, reply) = (pixels.clone(), probs.clone());
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                assert_eq!(job.tensor.batch_size(), 2);
+                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
+            });
+            let request = json!({
+                "inputs": [{"name": "pixels", "shape": [2, 784], "datatype": "FP32", "data": pixels}],
+            });
+
+            let response = post(state, "/v2/models/mnist/infer", request.to_string()).await;
+
+            worker.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json(response).await["outputs"],
+                json!([{"name": "probs", "shape": [2, 10], "datatype": "FP32", "data": probs}])
+            );
+        }
+
+        #[tokio::test]
         async fn omits_the_id_when_the_request_has_none() {
             let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
             let state = AppState::with(vec![model]);
@@ -612,6 +643,43 @@ mod tests {
             worker.await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(json(response).await["id"], "bin-1");
+        }
+
+        #[tokio::test]
+        async fn a_request_of_two_rows_gets_both_rows_back_in_order() {
+            let pixels: Vec<f32> = (0..2 * 784).map(|i| i as f32).collect();
+            let probs: Vec<f32> = (0..2 * 10).map(|i| i as f32).collect();
+            let (model, mut jobs) = Model::stub("mnist", Load::Loaded(ModelInfo::mnist()));
+            let state = AppState::with(vec![model]);
+            let (expected, reply) = (pixels.clone(), probs.clone());
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                assert_eq!(job.tensor.batch_size(), 2);
+                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
+            });
+            let head = json!({
+                "inputs": [{
+                    "name": "pixels",
+                    "shape": [2, 784],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 4 * 2 * 784},
+                }],
+            });
+            let request = binary_request("/v2/models/mnist/infer", &head, &le_bytes(&pixels));
+
+            let response = send(state, request).await;
+
+            worker.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json(response).await["outputs"],
+                json!([{"name": "probs", "shape": [2, 10], "datatype": "FP32", "data": probs}])
+            );
         }
 
         #[rstest]
