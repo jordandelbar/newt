@@ -4,8 +4,9 @@ use super::InferRequest;
 use super::response::Encoding;
 use crate::engine::InferError;
 use crate::model::ModelInfo;
-use crate::protocol::{check_input, check_raw_input, select_outputs, single_input};
-use crate::tensor::Tensor;
+use crate::protocol::{
+    check_input, check_json_input, check_raw_input, select_outputs, single_input,
+};
 
 #[derive(serde::Deserialize)]
 struct RequestParameters {
@@ -32,6 +33,25 @@ pub(super) struct WireInferRequest<T> {
 }
 
 impl<T> WireInferRequest<T> {
+    fn outputs(
+        &self,
+        model_name: &str,
+        info: &ModelInfo,
+    ) -> Result<(Vec<usize>, Vec<Encoding>), InferError> {
+        let names: Vec<&str> = self
+            .outputs
+            .iter()
+            .flatten()
+            .map(|output| output.name.as_str())
+            .collect();
+        let selected = select_outputs(model_name, info, &names)?;
+        let encodings = selected
+            .iter()
+            .map(|&index| self.encoding(&info.outputs[index].name))
+            .collect();
+        Ok((selected, encodings))
+    }
+
     fn encoding(&self, output: &str) -> Encoding {
         let default = self.parameters.as_ref().and_then(|p| p.binary_data_output);
         let per_output = self
@@ -123,57 +143,47 @@ impl InferRequest {
         wire: WireRequest,
         model_name: &str,
         info: &ModelInfo,
+        max_batch: usize,
     ) -> Result<Self, InferError> {
         let expected = &info.input;
         match wire {
             WireRequest::Json(request) => {
-                let names: Vec<&str> = request
-                    .outputs
-                    .iter()
-                    .flatten()
-                    .map(|output| output.name.as_str())
-                    .collect();
-                let selected = select_outputs(model_name, info, &names)?;
-                let encodings = selected
-                    .iter()
-                    .map(|&index| request.encoding(&info.outputs[index].name))
-                    .collect();
+                let (selected, encodings) = request.outputs(model_name, info)?;
                 let input = single_input(request.inputs)?;
-                check_input(expected, &input.name, &input.datatype, &input.shape)?;
-                if input.data.len() != expected.item_len() {
-                    return Err(InferError::BadRequest(
-                        "data length does not match shape".to_string(),
-                    ));
-                }
+                let batch_size = check_input(
+                    expected,
+                    &input.name,
+                    &input.datatype,
+                    &input.shape,
+                    max_batch,
+                )?;
                 Ok(InferRequest {
                     id: request.id,
-                    input: Tensor::from_f32(&input.data),
+                    input: check_json_input(expected, &input.data, batch_size)?,
                     selected,
                     encodings,
                 })
             }
             WireRequest::Binary(request, raw) => {
-                let names: Vec<&str> = request
-                    .outputs
-                    .iter()
-                    .flatten()
-                    .map(|output| output.name.as_str())
-                    .collect();
-                let selected = select_outputs(model_name, info, &names)?;
-                let encodings = selected
-                    .iter()
-                    .map(|&index| request.encoding(&info.outputs[index].name))
-                    .collect();
+                let (selected, encodings) = request.outputs(model_name, info)?;
                 let input = single_input(request.inputs)?;
-                check_input(expected, &input.name, &input.datatype, &input.shape)?;
-                if input.parameters.binary_data_size != 4 * expected.item_len() {
-                    return Err(InferError::BadRequest(
-                        "binary_data_size must match the shape".to_string(),
-                    ));
+                let batch_size = check_input(
+                    expected,
+                    &input.name,
+                    &input.datatype,
+                    &input.shape,
+                    max_batch,
+                )?;
+                if input.parameters.binary_data_size != raw.len() {
+                    return Err(InferError::BadRequest(format!(
+                        "binary_data_size is {}, but {} bytes were sent",
+                        input.parameters.binary_data_size,
+                        raw.len()
+                    )));
                 }
                 Ok(InferRequest {
                     id: request.id,
-                    input: check_raw_input(expected, raw)?,
+                    input: check_raw_input(expected, raw, batch_size)?,
                     selected,
                     encodings,
                 })

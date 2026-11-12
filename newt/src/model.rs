@@ -27,6 +27,7 @@ pub struct Model {
     pub info: std::sync::Arc<std::sync::OnceLock<Result<ModelInfo, String>>>,
     pub version: u64,
     pub platform: String,
+    pub max_batch: usize,
 }
 
 impl Model {
@@ -63,6 +64,7 @@ impl Model {
             info: std::sync::Arc::new(std::sync::OnceLock::new()),
             version: entry.version,
             platform: config.platform.clone(),
+            max_batch,
         };
         let batch_rx = std::sync::Arc::new(std::sync::Mutex::new(batch_rx));
         let entry = std::sync::Arc::new(entry);
@@ -179,6 +181,7 @@ impl Model {
             info: std::sync::Arc::new(info),
             version: 1,
             platform: "onnxruntime_onnx".to_string(),
+            max_batch: 8,
         };
         (model, jobs)
     }
@@ -234,7 +237,7 @@ fn parked_job() -> Job {
     let now = std::time::Instant::now();
     Job {
         reply,
-        tensor: crate::tensor::Tensor::from_f32(&[]),
+        tensor: crate::tensor::Tensor::from_f32(&[], vec![1, 0]),
         deadline: now + std::time::Duration::from_secs(30),
         admission_timestamp: now,
     }

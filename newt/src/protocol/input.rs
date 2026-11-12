@@ -17,7 +17,8 @@ pub(crate) fn check_input(
     name: &str,
     datatype: &str,
     shape: &[i64],
-) -> Result<(), InferError> {
+    max_batch: usize,
+) -> Result<usize, InferError> {
     if name != expected.name {
         return Err(InferError::BadRequest(format!(
             "wrong name. expected {}",
@@ -30,22 +31,58 @@ pub(crate) fn check_input(
             expected.datatype
         )));
     }
-    if shape != expected.item_shape() {
+    let Some((&batch_size, rest)) = shape.split_first() else {
         return Err(InferError::BadRequest(format!(
-            "wrong shape, expected {:?}",
-            expected.item_shape()
+            "unexpected shape for input '{name}', expected {:?}, got {shape:?}",
+            expected.shape
+        )));
+    };
+    if rest != &expected.item_shape()[1..] {
+        return Err(InferError::BadRequest(format!(
+            "unexpected shape for input '{name}', expected {:?}, got {shape:?}",
+            expected.shape
         )));
     }
-    Ok(())
+    let batch_size = match usize::try_from(batch_size) {
+        Ok(batch_size) if (1..=max_batch).contains(&batch_size) => batch_size,
+        _ => {
+            return Err(InferError::BadRequest(format!(
+                "inference request batch-size must be between 1 and {max_batch}, got {batch_size}"
+            )));
+        }
+    };
+    Ok(batch_size)
 }
 
-pub(crate) fn check_raw_input(expected: &TensorInfo, raw: Bytes) -> Result<Tensor, InferError> {
-    let input_bytes = 4 * expected.item_len();
+pub(crate) fn check_raw_input(
+    expected: &TensorInfo,
+    raw: Bytes,
+    batch_size: usize,
+) -> Result<Tensor, InferError> {
+    let input_bytes = batch_size * 4 * expected.item_len();
     if raw.len() != input_bytes {
         return Err(InferError::BadRequest(format!(
-            "expected {input_bytes} bytes, got {}",
+            "input byte size mismatch for input '{}', expected {input_bytes}, got {}",
+            expected.name,
             raw.len()
         )));
     }
-    Ok(Tensor::from_bytes(raw))
+    let mut shape = vec![batch_size];
+    shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
+    Ok(Tensor::from_bytes(raw, shape))
+}
+
+pub(crate) fn check_json_input(
+    expected: &TensorInfo,
+    data: &[f32],
+    batch_size: usize,
+) -> Result<Tensor, InferError> {
+    if data.len() != batch_size * expected.item_len() {
+        return Err(InferError::BadRequest(
+            "data length does not match shape".to_string(),
+        ));
+    }
+    let mut shape = vec![batch_size];
+    shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
+    Ok(Tensor::from_f32(data, shape))
 }

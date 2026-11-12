@@ -91,7 +91,8 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
             .map(|output| output.name.as_str())
             .collect();
         let selected = select_outputs(&model.name, info, &names)?;
-        let (id, input) = decode(&info.input, request)?;
+        let (id, input) = decode(&info.input, request, model.max_batch)?;
+        let batch_size = input.batch_size();
         let result = submit(&model.job_tx, input).await?;
         if result.tensors.len() != info.outputs.len() {
             return Err(tonic::Status::internal(
@@ -120,7 +121,11 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
                     |output_info| proto::model_infer_response::InferOutputTensor {
                         name: output_info.name.clone(),
                         datatype: output_info.datatype.clone(),
-                        shape: output_info.item_shape(),
+                        shape: {
+                            let mut shape = output_info.item_shape();
+                            shape[0] = batch_size as i64;
+                            shape
+                        },
                         parameters: Default::default(),
                         contents: None,
                     },
@@ -163,13 +168,23 @@ impl From<&TensorInfo> for proto::model_metadata_response::TensorMetadata {
 fn decode(
     expected: &TensorInfo,
     request: proto::ModelInferRequest,
+    max_batch: usize,
 ) -> Result<(String, Tensor), InferError> {
     let input = single_input(request.inputs)?;
-    check_input(expected, &input.name, &input.datatype, &input.shape)?;
+    let batch_size = check_input(
+        expected,
+        &input.name,
+        &input.datatype,
+        &input.shape,
+        max_batch,
+    )?;
     let raw = request.raw_input_contents.first().ok_or_else(|| {
         InferError::BadRequest("send the input in raw_input_contents".to_string())
     })?;
-    Ok((request.id, check_raw_input(expected, raw.clone())?))
+    Ok((
+        request.id,
+        check_raw_input(expected, raw.clone(), batch_size)?,
+    ))
 }
 
 #[cfg(test)]
@@ -482,6 +497,38 @@ mod tests {
             );
         }
 
+        #[tokio::test]
+        async fn a_request_of_two_rows_gets_both_rows_back_in_order() {
+            let pixels: Vec<f32> = (0..2 * 784).map(|i| i as f32).collect();
+            let probs: Vec<f32> = (0..2 * 10).map(|i| i as f32).collect();
+            let (model, mut jobs) = Model::stub("mnist", Load::Loaded(ModelInfo::mnist()));
+            let service = service(vec![model]);
+            let (expected, reply) = (pixels.clone(), probs.clone());
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                assert_eq!(job.tensor.batch_size(), 2);
+                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
+            });
+            let request = ModelInferRequest {
+                model_name: "mnist".to_string(),
+                inputs: vec![tensor("pixels", "FP32", &[2, 784])],
+                raw_input_contents: vec![le_bytes(&pixels).into()],
+                ..Default::default()
+            };
+
+            let response = service.model_infer(Request::new(request)).await;
+
+            worker.await.unwrap();
+            let response = response.unwrap().into_inner();
+            assert_eq!(response.outputs[0].shape, vec![2, 10]);
+            assert_eq!(response.raw_output_contents, vec![le_bytes(&probs)]);
+        }
+
         #[rstest]
         #[case::all_when_none_requested(&[], &["embedding", "logits", "probs"])]
         #[case::subset(&["probs"], &["probs"])]
@@ -615,11 +662,11 @@ mod tests {
         )]
         #[case::short_raw_bytes(
             ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE - 4].into()], ..valid_request() },
-            "expected 602112 bytes, got 602108"
+            "input byte size mismatch for input 'image', expected 602112, got 602108"
         )]
         #[case::too_many_raw_bytes(
             ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE + 4].into()], ..valid_request() },
-            "expected 602112 bytes, got 602116"
+            "input byte size mismatch for input 'image', expected 602112, got 602116"
         )]
         #[case::wrong_input_name(
             ModelInferRequest { inputs: vec![tensor("pixels", "FP32", &[1, 3, 224, 224])], ..valid_request() },
@@ -631,7 +678,7 @@ mod tests {
         )]
         #[case::wrong_shape(
             ModelInferRequest { inputs: vec![tensor("image", "FP32", &[1, 3, 32, 32])], ..valid_request() },
-            "wrong shape"
+            "unexpected shape for input 'image'"
         )]
         #[case::two_inputs(
             ModelInferRequest {

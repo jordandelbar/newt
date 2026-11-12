@@ -29,10 +29,10 @@ pub fn pack_inputs(
     if inputs.is_empty() {
         return Err("inputs is empty".to_string());
     }
-    let batch_size = inputs.len();
+    let batch_size: usize = inputs.iter().map(|tensor| tensor.batch_size()).sum();
     buffer.clear();
     for input in inputs {
-        if input.as_bytes().len() != 4 * expected.item_len() {
+        if input.as_bytes().len() != input.batch_size() * 4 * expected.item_len() {
             return Err("input size is incorrect".to_string());
         }
         buffer.extend(input.f32s());
@@ -44,19 +44,23 @@ pub fn pack_inputs(
 
 pub fn split_outputs(
     expected: &TensorInfo,
-    batched_outputs: OutputTensor,
-    batch_size: usize,
+    batched_outputs: &[f32],
+    batch_sizes: &[usize],
 ) -> Result<Vec<OutputTensor>, Error> {
-    if batch_size == 0 {
+    if batch_sizes.is_empty() {
         return Err("batch size is zero".to_string());
     }
-    if batched_outputs.len() != batch_size * expected.item_len() {
+    if batched_outputs.len() != batch_sizes.iter().sum::<usize>() * expected.item_len() {
         return Err("buffer length is incorrect".to_string());
     }
-    Ok(batched_outputs
-        .chunks_exact(expected.item_len())
-        .map(|chunk| chunk.to_vec())
-        .collect())
+    let mut outputs = Vec::with_capacity(batch_sizes.len());
+    let mut offset = 0;
+    for &batch_size in batch_sizes {
+        let length = batch_size * expected.item_len();
+        outputs.push(batched_outputs[offset..offset + length].to_vec());
+        offset += length;
+    }
+    Ok(outputs)
 }
 
 #[cfg(any(feature = "ort", feature = "tract", test))]
@@ -215,8 +219,8 @@ mod tests {
             let expected = scores.clone();
             let outputs = split_outputs(
                 &crate::model::ModelInfo::resnet().outputs.remove(0),
-                scores,
-                1,
+                &scores,
+                &[1],
             )
             .unwrap();
             assert_eq!(outputs, vec![expected]);
@@ -227,8 +231,8 @@ mod tests {
             let scores: Vec<f32> = (0..3000).map(|value| value as f32).collect();
             let outputs = split_outputs(
                 &crate::model::ModelInfo::resnet().outputs.remove(0),
-                scores,
-                3,
+                &scores,
+                &[1, 1, 1],
             )
             .unwrap();
             assert_eq!(outputs.len(), 3);
@@ -245,7 +249,7 @@ mod tests {
             let probs = crate::model::ModelInfo::mnist().outputs.remove(0);
             let scores: Vec<f32> = (0..20).map(|value| value as f32).collect();
 
-            let outputs = split_outputs(&probs, scores, 2).unwrap();
+            let outputs = split_outputs(&probs, &scores, &[1, 1]).unwrap();
 
             assert_eq!(
                 outputs,
@@ -256,33 +260,49 @@ mod tests {
             );
         }
 
+        #[test]
+        fn each_input_gets_all_of_its_rows_in_one_piece() {
+            let probs = crate::model::ModelInfo::mnist().outputs.remove(0);
+            let scores: Vec<f32> = (0..30).map(|value| value as f32).collect();
+
+            let outputs = split_outputs(&probs, &scores, &[2, 1]).unwrap();
+
+            assert_eq!(
+                outputs,
+                vec![
+                    (0..20).map(|v| v as f32).collect::<Vec<_>>(),
+                    (20..30).map(|v| v as f32).collect()
+                ]
+            );
+        }
+
         #[rstest]
-        #[case::zero_batch_size(ModelInfo::resnet().outputs.remove(0), vec![], 0, "batch size is zero")]
+        #[case::no_inputs(ModelInfo::resnet().outputs.remove(0), vec![], vec![], "batch size is zero")]
         #[case::missing_scores(
             ModelInfo::resnet().outputs.remove(0),
             vec![0.0; 1999],
-            2,
+            vec![1, 1],
             "buffer length is incorrect"
         )]
         #[case::extra_scores(
             ModelInfo::resnet().outputs.remove(0),
             vec![0.0; 2001],
-            2,
+            vec![1, 1],
             "buffer length is incorrect"
         )]
         #[case::scores_sized_for_another_model(
             ModelInfo::mnist().outputs.remove(0),
             vec![0.0; 2000],
-            2,
+            vec![1, 1],
             "buffer length is incorrect"
         )]
         fn rejects_scores_that_do_not_fill_the_batch(
             #[case] output: TensorInfo,
             #[case] scores: Vec<f32>,
-            #[case] batch_size: usize,
+            #[case] batch_sizes: Vec<usize>,
             #[case] expected_error: &str,
         ) {
-            let outputs = split_outputs(&output, scores, batch_size);
+            let outputs = split_outputs(&output, &scores, &batch_sizes);
 
             assert_eq!(outputs.unwrap_err(), expected_error);
         }

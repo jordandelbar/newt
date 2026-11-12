@@ -61,13 +61,20 @@ pub async fn batcher(
     mut ready_rx: mpsc::Receiver<()>,
     batch_tx: mpsc::Sender<Batch>,
     delay: std::time::Duration,
-    batch_size: usize,
+    max_batch: usize,
 ) {
+    let mut leftover: Option<Job> = None;
+
     loop {
         if ready_rx.recv().await.is_none() {
             return;
         };
-        let (mut batch, deadline) = match job_rx.recv().await {
+        let first = match leftover.take() {
+            Some(job) => Some(job),
+            None => job_rx.recv().await,
+        };
+
+        let (mut batch, deadline) = match first {
             Some(job) => {
                 let deadline = job.admission_timestamp + delay;
                 (vec![job], deadline)
@@ -75,9 +82,20 @@ pub async fn batcher(
             None => return,
         };
 
-        while batch.len() < batch_size {
+        let mut seats_filled = batch[0].tensor.batch_size();
+
+        while seats_filled < max_batch {
             match tokio::time::timeout_at(deadline.into(), job_rx.recv()).await {
-                Ok(Some(job)) => batch.push(job),
+                Ok(Some(job)) => {
+                    let tensor_batch_size = job.tensor.batch_size();
+                    if seats_filled + tensor_batch_size <= max_batch {
+                        batch.push(job);
+                        seats_filled += tensor_batch_size;
+                    } else {
+                        leftover = Some(job);
+                        break;
+                    }
+                }
                 Ok(None) => {
                     let _ = batch_tx.send(batch).await;
                     return;
@@ -155,7 +173,8 @@ fn start(
     if batch.is_empty() {
         return;
     }
-    METRICS.batch_size.observe(batch.len() as f64);
+    let rows: usize = batch.iter().map(|job| job.tensor.batch_size()).sum();
+    METRICS.batch_size.observe(rows as f64);
     let (inputs, replies): (Vec<Tensor>, Vec<_>) =
         batch.into_iter().map(|job| (job.tensor, job.reply)).unzip();
     let started = std::time::Instant::now();
@@ -258,7 +277,7 @@ mod tests {
         let (reply, receiver) = oneshot::channel();
         (
             Job {
-                tensor: Tensor::from_f32(&[value]),
+                tensor: Tensor::from_f32(&[value], vec![1, 1]),
                 reply,
                 deadline: std::time::Instant::now() + Duration::from_secs(30),
                 admission_timestamp: std::time::Instant::now(),
@@ -390,7 +409,7 @@ mod tests {
             let batch = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
             assert!(start.elapsed() >= delay, "partial batch flushed too early");
             assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].tensor, Tensor::from_f32(&[7.0]));
+            assert_eq!(batch[0].tensor, Tensor::from_f32(&[7.0], vec![1, 1]));
             drop(tx);
             timeout(LIMIT, task).await.unwrap().unwrap();
         }
@@ -433,7 +452,7 @@ mod tests {
             tx.try_send(job(3.0).0).unwrap();
             let batch = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
             assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].tensor, Tensor::from_f32(&[3.0]));
+            assert_eq!(batch[0].tensor, Tensor::from_f32(&[3.0], vec![1, 1]));
             drop(tx);
             timeout(LIMIT, task).await.unwrap().unwrap();
         }
@@ -488,6 +507,86 @@ mod tests {
             .unwrap();
             assert_eq!(sizes, vec![3, 3, 2]);
             assert_eq!(values, (0..8).map(|n| n as f32).collect::<Vec<_>>());
+            timeout(LIMIT, task).await.unwrap().unwrap();
+        }
+
+        fn job_of(batch_size: usize, value: f32) -> Job {
+            let (mut job, _) = job(value);
+            job.tensor = Tensor::from_f32(&vec![value; batch_size], vec![batch_size, 1]);
+            job
+        }
+
+        async fn batch_sizes_of(batches: &mut mpsc::Receiver<Vec<Job>>) -> Vec<Vec<usize>> {
+            timeout(LIMIT, async {
+                let mut sizes = Vec::new();
+                while let Some(batch) = batches.recv().await {
+                    sizes.push(batch.iter().map(|job| job.tensor.batch_size()).collect());
+                }
+                sizes
+            })
+            .await
+            .unwrap()
+        }
+
+        #[rstest::rstest]
+        #[case::a_job_that_does_not_fit_opens_the_next_batch(&[6, 4, 2], vec![vec![6], vec![4, 2]])]
+        #[case::no_batch_holds_more_than_max_batch_rows(&[3, 3, 3, 3, 2], vec![vec![3, 3], vec![3, 3, 2]])]
+        #[case::a_job_left_over_when_input_closes_is_still_sent(&[6, 4], vec![vec![6], vec![4]])]
+        #[tokio::test]
+        async fn jobs_are_packed_by_rows_up_to_max_batch(
+            #[case] job_sizes: &[usize],
+            #[case] expected: Vec<Vec<usize>>,
+        ) {
+            let (tx, rx) = mpsc::channel(job_sizes.len());
+            let (out, mut batches) = mpsc::channel(1);
+            for (value, &batch_size) in job_sizes.iter().enumerate() {
+                tx.try_send(job_of(batch_size, value as f32)).unwrap();
+            }
+            drop(tx);
+
+            let task = tokio::spawn(batcher(rx, out, Duration::from_secs(30), 8));
+            let sizes = batch_sizes_of(&mut batches).await;
+
+            assert_eq!(sizes, expected);
+            timeout(LIMIT, task).await.unwrap().unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_job_of_max_batch_rows_is_sent_without_waiting() {
+            let (tx, rx) = mpsc::channel(1);
+            let (out, mut batches) = mpsc::channel(1);
+            tx.try_send(job_of(8, 0.0)).unwrap();
+
+            let task = tokio::spawn(batcher(rx, out, Duration::from_secs(30), 8));
+            let batch = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
+
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].tensor.batch_size(), 8);
+            drop(tx);
+            timeout(LIMIT, task).await.unwrap().unwrap();
+        }
+
+        #[tokio::test]
+        async fn jobs_of_different_sizes_keep_their_arrival_order() {
+            let (tx, rx) = mpsc::channel(5);
+            let (out, mut batches) = mpsc::channel(1);
+            for (batch_size, value) in [(5, 0.0), (1, 1.0), (4, 2.0), (2, 3.0), (7, 4.0)] {
+                tx.try_send(job_of(batch_size, value)).unwrap();
+            }
+            drop(tx);
+
+            let task = tokio::spawn(batcher(rx, out, Duration::from_secs(30), 8));
+            let values = timeout(LIMIT, async {
+                let mut values = Vec::new();
+                while let Some(batch) = batches.recv().await {
+                    values.extend(batch.iter().map(|job| job.tensor.f32s().next().unwrap()));
+                }
+                values
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(values, vec![0.0, 1.0, 2.0, 3.0, 4.0]);
             timeout(LIMIT, task).await.unwrap().unwrap();
         }
 
@@ -1073,7 +1172,7 @@ mod tests {
                     .unwrap();
             });
 
-            let result = submit(&job_tx, Tensor::from_f32(&[1.0, 2.0])).await;
+            let result = submit(&job_tx, Tensor::from_f32(&[1.0, 2.0], vec![1, 2])).await;
 
             assert_eq!(
                 result.unwrap(),
@@ -1089,7 +1188,7 @@ mod tests {
             let (job_tx, mut jobs) = mpsc::channel(1);
             let worker = tokio::spawn(async move { jobs.recv().await.unwrap() });
 
-            let result = submit(&job_tx, Tensor::from_f32(&[1.0])).await;
+            let result = submit(&job_tx, Tensor::from_f32(&[1.0], vec![1, 1])).await;
 
             let job = worker.await.unwrap();
             assert!(matches!(result, Err(InferError::Timeout)), "{result:?}");

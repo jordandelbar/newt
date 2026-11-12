@@ -118,7 +118,13 @@ pub(crate) async fn model_infer(
 ) -> Result<response::InferResponse, InferError> {
     let model = app_state.models.find(&name, "")?;
     let info = model.ready_info()?;
-    let request = InferRequest::from_wire(WireRequest::parse(&headers, body)?, &model.name, info)?;
+    let request = InferRequest::from_wire(
+        WireRequest::parse(&headers, body)?,
+        &model.name,
+        info,
+        model.max_batch,
+    )?;
+    let batch_size = request.input.batch_size();
     let result = submit(&model.job_tx, request.input).await?;
     response::InferResponse::from_inference(
         &model,
@@ -127,6 +133,7 @@ pub(crate) async fn model_infer(
         &info.outputs,
         &request.selected,
         &request.encodings,
+        batch_size,
     )
 }
 
@@ -368,6 +375,37 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_request_of_two_rows_gets_both_rows_back_in_order() {
+            let pixels: Vec<f32> = (0..2 * 784).map(|i| i as f32).collect();
+            let probs: Vec<f32> = (0..2 * 10).map(|i| i as f32).collect();
+            let (model, mut jobs) = Model::stub("mnist", Load::Loaded(ModelInfo::mnist()));
+            let state = AppState::with(vec![model]);
+            let (expected, reply) = (pixels.clone(), probs.clone());
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                assert_eq!(job.tensor.batch_size(), 2);
+                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
+            });
+            let request = json!({
+                "inputs": [{"name": "pixels", "shape": [2, 784], "datatype": "FP32", "data": pixels}],
+            });
+
+            let response = post(state, "/v2/models/mnist/infer", request.to_string()).await;
+
+            worker.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json(response).await["outputs"],
+                json!([{"name": "probs", "shape": [2, 10], "datatype": "FP32", "data": probs}])
+            );
+        }
+
+        #[tokio::test]
         async fn omits_the_id_when_the_request_has_none() {
             let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
             let state = AppState::with(vec![model]);
@@ -467,11 +505,15 @@ mod tests {
         )]
         #[case::wrong_shape(
             json!({"inputs": [{"name": "image", "shape": [1, 224, 224, 3], "datatype": "FP32", "data": vec![0.0; IMAGE]}]}).to_string(),
-            "wrong shape"
+            "unexpected shape for input 'image'"
         )]
-        #[case::batch_of_two(
-            json!({"inputs": [{"name": "image", "shape": [2, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; 2 * IMAGE]}]}).to_string(),
-            "wrong shape"
+        #[case::batch_over_max(
+            json!({"inputs": [{"name": "image", "shape": [9, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; 9 * IMAGE]}]}).to_string(),
+            "batch-size must be between 1 and 8, got 9"
+        )]
+        #[case::negative_batch(
+            json!({"inputs": [{"name": "image", "shape": [-1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}]}).to_string(),
+            "batch-size must be between 1 and 8, got -1"
         )]
         #[case::data_shorter_than_shape(
             json!({"inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE - 1]}]}).to_string(),
@@ -603,6 +645,43 @@ mod tests {
             assert_eq!(json(response).await["id"], "bin-1");
         }
 
+        #[tokio::test]
+        async fn a_request_of_two_rows_gets_both_rows_back_in_order() {
+            let pixels: Vec<f32> = (0..2 * 784).map(|i| i as f32).collect();
+            let probs: Vec<f32> = (0..2 * 10).map(|i| i as f32).collect();
+            let (model, mut jobs) = Model::stub("mnist", Load::Loaded(ModelInfo::mnist()));
+            let state = AppState::with(vec![model]);
+            let (expected, reply) = (pixels.clone(), probs.clone());
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                assert_eq!(job.tensor.batch_size(), 2);
+                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
+            });
+            let head = json!({
+                "inputs": [{
+                    "name": "pixels",
+                    "shape": [2, 784],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 4 * 2 * 784},
+                }],
+            });
+            let request = binary_request("/v2/models/mnist/infer", &head, &le_bytes(&pixels));
+
+            let response = send(state, request).await;
+
+            worker.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json(response).await["outputs"],
+                json!([{"name": "probs", "shape": [2, 10], "datatype": "FP32", "data": probs}])
+            );
+        }
+
         #[rstest]
         #[case::header_past_the_body(
             head(4 * IMAGE),
@@ -620,13 +699,13 @@ mod tests {
             head(4 * IMAGE),
             vec![0; 4 * IMAGE - 4],
             None,
-            "expected 602112 bytes, got 602108"
+            "binary_data_size is 602112, but 602108 bytes were sent"
         )]
         #[case::announced_size_is_not_one_image(
             head(4 * IMAGE - 4),
             vec![0; 4 * IMAGE - 4],
             None,
-            "binary_data_size must match the shape"
+            "input byte size mismatch for input 'image', expected 602112, got 602108"
         )]
         #[case::data_and_binary_together(
             json!({"inputs": [{

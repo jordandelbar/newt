@@ -38,7 +38,7 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     );
     registry.register(
         "batch_size",
-        "Jobs sent to one infer call",
+        "Rows sent to one infer call",
         batch_size.clone(),
     );
     registry.register("requests", "HTTP requests by status code", requests.clone());
