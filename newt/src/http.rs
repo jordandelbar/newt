@@ -116,9 +116,12 @@ pub(crate) async fn model_infer(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<response::InferResponse, InferError> {
+    use tracing::Instrument as _;
+    let span = tracing::info_span!("infer", model = %name);
     infer(app_state, &name, headers, body)
+        .instrument(span.clone())
         .await
-        .inspect_err(|error| error.log(&name))
+        .inspect_err(|error| span.in_scope(|| error.log(&name)))
 }
 
 async fn infer(

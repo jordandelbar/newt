@@ -81,11 +81,14 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
     ) -> Result<tonic::Response<proto::ModelInferResponse>, tonic::Status> {
         let request = request.into_inner();
         let name = request.model_name.clone();
+        use tracing::Instrument as _;
+        let span = tracing::info_span!("infer", model = %name);
         self.infer(request)
+            .instrument(span.clone())
             .await
             .map(tonic::Response::new)
             .map_err(|error| {
-                error.log(&name);
+                span.in_scope(|| error.log(&name));
                 error.into()
             })
     }
