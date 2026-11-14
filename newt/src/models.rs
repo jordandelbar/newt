@@ -80,9 +80,9 @@ impl Models {
             .await
             .unwrap();
         match &outcome {
-            Ok(()) => tracing::info!(model = name, version = %model.version, "model loaded"),
+            Ok(()) => tracing::info!(model = %name, version = %model.version, "model loaded"),
             Err(error) => {
-                tracing::error!(model = name, version = %model.version, %error, "model not loaded")
+                tracing::error!(model = %name, version = %model.version, %error, "model not loaded")
             }
         }
 
@@ -142,9 +142,12 @@ impl Models {
         let loaded_model = self.loaded.write().unwrap().remove(name);
         match loaded_model {
             Some(loaded_model) => {
+                let served = matches!(loaded_model.model.info.get(), Some(Ok(_)));
                 drop(loaded_model.model);
                 loaded_model.pipeline.join().await;
-                tracing::info!(model = name, "model unloaded");
+                if served {
+                    tracing::info!(model = %name, "model unloaded");
+                }
                 Ok(())
             }
             _ => Err(format!("model {name} is not loaded")),
@@ -154,9 +157,13 @@ impl Models {
     pub(crate) async fn shutdown(&self) {
         let drained: Vec<_> = self.loaded.write().unwrap().drain().collect();
         for (name, loaded) in drained {
+            // A model that failed to load stays in the map so index can report it; don't call that an unload.
+            let served = matches!(loaded.model.info.get(), Some(Ok(_)));
             drop(loaded.model);
             loaded.pipeline.join().await;
-            tracing::info!(model = %name, "model unloaded");
+            if served {
+                tracing::info!(model = %name, "model unloaded");
+            }
         }
     }
 

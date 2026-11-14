@@ -33,6 +33,25 @@ pub(crate) enum InferError {
     ModelFailed { name: String, reason: String },
 }
 
+impl InferError {
+    pub(crate) fn log(&self, model: &str) {
+        match self {
+            InferError::Worker(_) | InferError::WorkerUnavailable => {
+                tracing::error!(model = %model, error = %self, "request failed");
+            }
+            InferError::BadRequest(_)
+            | InferError::UnknownModel(_)
+            | InferError::UnknownModelVersion { .. }
+            | InferError::QueueFull
+            | InferError::Timeout
+            | InferError::ModelNotReady(_)
+            | InferError::ModelFailed { .. } => {
+                tracing::warn!(model = %model, error = %self, "request rejected");
+            }
+        }
+    }
+}
+
 pub struct Job {
     pub reply: Sender<Result<InferenceOutput, Error>>,
     pub tensor: Tensor,

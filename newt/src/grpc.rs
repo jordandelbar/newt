@@ -79,12 +79,28 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
         &self,
         request: tonic::Request<proto::ModelInferRequest>,
     ) -> Result<tonic::Response<proto::ModelInferResponse>, tonic::Status> {
-        let model = self.state.models.find(
-            &request.get_ref().model_name,
-            &request.get_ref().model_version,
-        )?;
-        let info = model.ready_info()?;
         let request = request.into_inner();
+        let name = request.model_name.clone();
+        self.infer(request)
+            .await
+            .map(tonic::Response::new)
+            .map_err(|error| {
+                error.log(&name);
+                error.into()
+            })
+    }
+}
+
+impl Service {
+    async fn infer(
+        &self,
+        request: proto::ModelInferRequest,
+    ) -> Result<proto::ModelInferResponse, InferError> {
+        let model = self
+            .state
+            .models
+            .find(&request.model_name, &request.model_version)?;
+        let info = model.ready_info()?;
         let names: Vec<&str> = request
             .outputs
             .iter()
@@ -95,8 +111,8 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
         let batch_size = input.batch_size();
         let result = submit(&model.job_tx, input).await?;
         if result.tensors.len() != info.outputs.len() {
-            return Err(tonic::Status::internal(
-                "inference output count does not match model metadata",
+            return Err(InferError::Worker(
+                "inference output count does not match model metadata".to_string(),
             ));
         }
         let raw_output_contents = selected
@@ -109,7 +125,7 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
                     .collect()
             })
             .collect();
-        Ok(tonic::Response::new(proto::ModelInferResponse {
+        Ok(proto::ModelInferResponse {
             model_name: model.name.clone(),
             model_version: model.version.to_string(),
             id,
@@ -132,7 +148,7 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
                 )
                 .collect(),
             raw_output_contents,
-        }))
+        })
     }
 }
 
