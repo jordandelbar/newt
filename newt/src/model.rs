@@ -80,7 +80,6 @@ impl Model {
                         gpu_worker(batch_rx, ready_tx, instance)
                     }
                     Err(error) => {
-                        eprintln!("model {}: {error}", entry.config.name);
                         let _ = info.set(Err(error));
                     }
                 })

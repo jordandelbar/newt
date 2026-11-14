@@ -2,6 +2,8 @@ use newt::{Config, Server};
 use tokio::signal::unix::{SignalKind, signal};
 
 fn main() {
+    init_logging();
+
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     cap_malloc_arenas();
 
@@ -14,7 +16,7 @@ async fn serve() {
     let config = Config::from_env();
     let exit_timeout = config.exit_timeout;
     let server = Server::start(config).await.unwrap_or_else(|error| {
-        eprintln!("{error}");
+        tracing::error!(%error, "failed to start");
         std::process::exit(1);
     });
     let mut term = signal(SignalKind::terminate()).expect("failed to install the SIGTERM handler");
@@ -22,12 +24,25 @@ async fn serve() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+    tracing::info!("shutting down");
     if tokio::time::timeout(exit_timeout, server.shutdown())
         .await
         .is_err()
     {
-        eprintln!("shutdown did not finish within {exit_timeout:?}, exiting");
+        tracing::error!(?exit_timeout, "shutdown did not finish in time, exiting");
         std::process::exit(1);
+    }
+    tracing::info!("shutdown complete");
+}
+
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let logs = tracing_subscriber::fmt().with_env_filter(filter);
+    if std::env::var("LOG_FORMAT").is_ok_and(|format| format == "json") {
+        logs.json().init();
+    } else {
+        logs.init();
     }
 }
 
@@ -38,6 +53,6 @@ fn cap_malloc_arenas() {
     }
     // SAFETY: mallopt only changes allocator parameters; it takes no pointers.
     if unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) } == 0 {
-        eprintln!("warning: mallopt(M_ARENA_MAX) failed, keeping the glibc default");
+        tracing::warn!("mallopt(M_ARENA_MAX) failed, keeping the glibc default");
     }
 }

@@ -28,6 +28,7 @@ impl Server {
             .map_err(|e| format!("{}: {e}", config.grpc_addr))?;
         let http_addr = http.local_addr().map_err(|e| e.to_string())?;
         let grpc_addr = grpc.local_addr().map_err(|e| e.to_string())?;
+        tracing::info!(http = %http_addr, grpc = %grpc_addr, "listening");
 
         let (shutdown, signal) = tokio::sync::watch::channel(false);
         let stopped = |mut signal: tokio::sync::watch::Receiver<bool>| async move {
@@ -52,10 +53,10 @@ impl Server {
         let serving = tokio::spawn(async move {
             let (http, grpc) = tokio::join!(http.into_future(), grpc);
             if let Err(e) = http {
-                eprintln!("http: {e}");
+                tracing::error!(error = %e, "http server failed");
             }
             if let Err(e) = grpc {
-                eprintln!("grpc: {e}");
+                tracing::error!(error = %e, "grpc server failed");
             }
             // The front doors are closed: unload every model, draining what is in flight.
             models.shutdown().await;
@@ -85,13 +86,12 @@ impl Server {
 async fn start_models(models: &Models, exit_on_error: bool) -> Result<(), String> {
     let mut failed = false;
     for (name, entry) in models.repository().scan()? {
-        let loaded = match entry {
-            Ok(_) => models.load(&name).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = loaded {
-            eprintln!("model {name} not loaded: {error}");
-            failed = true;
+        match entry {
+            Ok(_) => failed |= models.load(&name).await.is_err(),
+            Err(error) => {
+                tracing::error!(model = %name, %error, "model not loaded");
+                failed = true;
+            }
         }
     }
     if failed && exit_on_error {

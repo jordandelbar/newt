@@ -79,6 +79,12 @@ impl Models {
         let outcome = tokio::task::spawn_blocking(move || info.wait().clone().map(|_| ()))
             .await
             .unwrap();
+        match &outcome {
+            Ok(()) => tracing::info!(model = name, version = %model.version, "model loaded"),
+            Err(error) => {
+                tracing::error!(model = name, version = %model.version, %error, "model not loaded")
+            }
+        }
 
         let new = LoadedModel { model, pipeline };
         let leftover: Option<LoadedModel> = {
@@ -138,6 +144,7 @@ impl Models {
             Some(loaded_model) => {
                 drop(loaded_model.model);
                 loaded_model.pipeline.join().await;
+                tracing::info!(model = name, "model unloaded");
                 Ok(())
             }
             _ => Err(format!("model {name} is not loaded")),
@@ -145,16 +152,11 @@ impl Models {
     }
 
     pub(crate) async fn shutdown(&self) {
-        let drained: Vec<_> = self
-            .loaded
-            .write()
-            .unwrap()
-            .drain()
-            .map(|(_, l)| l)
-            .collect();
-        for loaded in drained {
+        let drained: Vec<_> = self.loaded.write().unwrap().drain().collect();
+        for (name, loaded) in drained {
             drop(loaded.model);
             loaded.pipeline.join().await;
+            tracing::info!(model = %name, "model unloaded");
         }
     }
 

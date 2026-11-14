@@ -28,6 +28,8 @@ tract-linalg = { version = "=0.23.9", features = ["multithread-mm"], optional = 
 cxx = { version = "1.0.205", optional = true }
 prost-reflect = { version = "0.16", features = ["text-format"] }
 bytes = "1.12"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2.191"
