@@ -80,7 +80,6 @@ impl Model {
                         gpu_worker(batch_rx, ready_tx, instance)
                     }
                     Err(error) => {
-                        eprintln!("model {}: {error}", entry.config.name);
                         let _ = info.set(Err(error));
                     }
                 })
@@ -240,6 +239,8 @@ fn parked_job() -> Job {
         tensor: crate::tensor::Tensor::from_f32(&[], vec![1, 0]),
         deadline: now + std::time::Duration::from_secs(30),
         admission_timestamp: now,
+        request: tracing::Span::none(),
+        phase: tracing::Span::none(),
     }
 }
 

@@ -33,11 +33,32 @@ pub(crate) enum InferError {
     ModelFailed { name: String, reason: String },
 }
 
+impl InferError {
+    pub(crate) fn log(&self, model: &str) {
+        match self {
+            InferError::Worker(_) | InferError::WorkerUnavailable => {
+                tracing::error!(model = %model, error = %self, "request failed");
+            }
+            InferError::BadRequest(_)
+            | InferError::UnknownModel(_)
+            | InferError::UnknownModelVersion { .. }
+            | InferError::QueueFull
+            | InferError::Timeout
+            | InferError::ModelNotReady(_)
+            | InferError::ModelFailed { .. } => {
+                tracing::warn!(model = %model, error = %self, "request rejected");
+            }
+        }
+    }
+}
+
 pub struct Job {
     pub reply: Sender<Result<InferenceOutput, Error>>,
     pub tensor: Tensor,
     pub deadline: std::time::Instant,
     pub admission_timestamp: std::time::Instant,
+    pub request: tracing::Span,
+    pub phase: tracing::Span,
 }
 
 impl Job {
@@ -47,12 +68,20 @@ impl Job {
         deadline: std::time::Instant,
     ) -> Self {
         let admission_timestamp = std::time::Instant::now();
+        let request = tracing::Span::current();
+        let phase = tracing::info_span!(parent: &request, "queue_wait");
         Self {
             reply: reply_tx,
             tensor,
             deadline,
             admission_timestamp,
+            request,
+            phase,
         }
+    }
+
+    fn start_batch(&mut self) {
+        self.phase = tracing::info_span!(parent: &self.request, "batch");
     }
 }
 
@@ -75,7 +104,8 @@ pub async fn batcher(
         };
 
         let (mut batch, deadline) = match first {
-            Some(job) => {
+            Some(mut job) => {
+                job.start_batch();
                 let deadline = job.admission_timestamp + delay;
                 (vec![job], deadline)
             }
@@ -86,7 +116,8 @@ pub async fn batcher(
 
         while seats_filled < max_batch {
             match tokio::time::timeout_at(deadline.into(), job_rx.recv()).await {
-                Ok(Some(job)) => {
+                Ok(Some(mut job)) => {
+                    job.start_batch();
                     let tensor_batch_size = job.tensor.batch_size();
                     if seats_filled + tensor_batch_size <= max_batch {
                         batch.push(job);
@@ -113,6 +144,7 @@ pub async fn batcher(
 struct InFlight {
     replies: Vec<Sender<Result<InferenceOutput, Error>>>,
     started: std::time::Instant,
+    _compute: Vec<tracing::Span>,
 }
 
 pub fn gpu_worker(
@@ -175,11 +207,19 @@ fn start(
     }
     let rows: usize = batch.iter().map(|job| job.tensor.batch_size()).sum();
     METRICS.batch_size.observe(rows as f64);
+    let compute = batch
+        .iter()
+        .map(|job| tracing::info_span!(parent: &job.request, "compute", batch_size = rows))
+        .collect();
     let (inputs, replies): (Vec<Tensor>, Vec<_>) =
         batch.into_iter().map(|job| (job.tensor, job.reply)).unzip();
     let started = std::time::Instant::now();
     match instance.submit(inputs) {
-        Ok(()) => in_flight.push_back(InFlight { replies, started }),
+        Ok(()) => in_flight.push_back(InFlight {
+            replies,
+            started,
+            _compute: compute,
+        }),
         Err(error) => fail(replies, &error),
     }
 }
@@ -281,6 +321,8 @@ mod tests {
                 reply,
                 deadline: std::time::Instant::now() + Duration::from_secs(30),
                 admission_timestamp: std::time::Instant::now(),
+                request: tracing::Span::none(),
+                phase: tracing::Span::none(),
             },
             receiver,
         )
@@ -1043,6 +1085,79 @@ mod tests {
 
     mod pipeline {
         use super::*;
+
+        struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+        impl<S> tracing_subscriber::Layer<S> for Recorder
+        where
+            S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+        {
+            fn on_new_span(
+                &self,
+                attrs: &tracing::span::Attributes<'_>,
+                id: &tracing::span::Id,
+                ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let parent = ctx.span(id).unwrap().parent().map(|p| p.name());
+                let entry = format!(
+                    "opened {} in {}",
+                    attrs.metadata().name(),
+                    parent.unwrap_or("-")
+                );
+                self.0.lock().unwrap().push(entry);
+            }
+
+            fn on_close(
+                &self,
+                id: tracing::span::Id,
+                ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let entry = format!("closed {}", ctx.span(&id).unwrap().name());
+                self.0.lock().unwrap().push(entry);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_request_records_queue_wait_then_batch_then_compute_under_its_span() {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let dispatch = tracing::Dispatch::new(
+                tracing_subscriber::registry().with(Recorder(events.clone())),
+            );
+            let _guard = tracing::dispatcher::set_default(&dispatch);
+
+            let (jobs, input) = mpsc::channel(1);
+            let (output, batches) = mpsc::channel(1);
+            let (ready, signals) = mpsc::channel(1);
+            let task = tokio::spawn(batcher(input, signals, output, Duration::ZERO, 1));
+            let worker = std::thread::spawn(move || {
+                let _guard = tracing::dispatcher::set_default(&dispatch);
+                fake_gpu_worker(batches, ready)
+            });
+
+            use tracing::Instrument as _;
+            submit(&jobs, Tensor::from_f32(&[1.0], vec![1, 1]))
+                .instrument(tracing::info_span!("infer"))
+                .await
+                .unwrap();
+            drop(jobs);
+            timeout(LIMIT, task).await.unwrap().unwrap();
+            join_worker(worker).await;
+
+            assert_eq!(
+                *events.lock().unwrap(),
+                [
+                    "opened infer in -",
+                    "opened queue_wait in infer",
+                    "opened batch in infer",
+                    "closed queue_wait",
+                    "opened compute in infer",
+                    "closed batch",
+                    "closed compute",
+                    "closed infer",
+                ]
+            );
+        }
 
         #[tokio::test]
         async fn real_handshake_drains_multiple_batches_and_routes_every_reply() {

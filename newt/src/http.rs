@@ -116,7 +116,21 @@ pub(crate) async fn model_infer(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<response::InferResponse, InferError> {
-    let model = app_state.models.find(&name, "")?;
+    use tracing::Instrument as _;
+    let span = tracing::info_span!("infer", model = %name);
+    infer(app_state, &name, headers, body)
+        .instrument(span.clone())
+        .await
+        .inspect_err(|error| span.in_scope(|| error.log(&name)))
+}
+
+async fn infer(
+    app_state: AppState,
+    name: &str,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<response::InferResponse, InferError> {
+    let model = app_state.models.find(name, "")?;
     let info = model.ready_info()?;
     let request = InferRequest::from_wire(
         WireRequest::parse(&headers, body)?,
