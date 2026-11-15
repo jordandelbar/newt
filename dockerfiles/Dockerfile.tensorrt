@@ -1,7 +1,9 @@
 # Tensorrt
-FROM nvidia/cuda:13.0.2-devel-ubuntu24.04 AS sdk
+FROM nvidia/cuda:13.0.2-base-ubuntu24.04 AS sdk
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
+        cuda-cudart-dev-13-0=13.0.96-1 \
+        cuda-crt-13-0=13.0.88-1 \
         libnvinfer-lean10=10.14.1.48-1+cuda13.0 \
         libnvinfer-headers-dev=10.14.1.48-1+cuda13.0 \
     && rm -rf /var/lib/apt/lists/*
