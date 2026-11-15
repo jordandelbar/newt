@@ -1,4 +1,4 @@
-name: CI
+name: lint
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: lint-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -42,34 +42,3 @@ jobs:
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: printf '%s\n' "$PR_TITLE" | nix develop --no-update-lock-file -c commitlint
-
-  test:
-    name: test (${{ matrix.backend }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - backend: ort-cuda
-            features: ""
-          - backend: tract
-            features: --no-default-features --features tract
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@v31
-      - name: Test with coverage
-        run: >-
-          nix develop --no-update-lock-file -c
-          cargo llvm-cov -p newt --locked ${{ matrix.features }}
-          --lcov --output-path lcov.info
-      - uses: codecov/codecov-action@v7
-        with:
-          files: lcov.info
-          flags: ${{ matrix.backend }}
-          use_oidc: true
