@@ -15,7 +15,6 @@ pub struct Server {
 impl Server {
     pub async fn start(config: Config) -> Result<Server, String> {
         let models = std::sync::Arc::new(Models::new(config.repository));
-        start_models(&models, config.exit_on_error).await?;
         let state = AppState {
             models: models.clone(),
         };
@@ -28,6 +27,7 @@ impl Server {
             .map_err(|e| format!("{}: {e}", config.grpc_addr))?;
         let http_addr = http.local_addr().map_err(|e| e.to_string())?;
         let grpc_addr = grpc.local_addr().map_err(|e| e.to_string())?;
+        start_models(&models, config.exit_on_error).await?;
         tracing::info!(http = %http_addr, grpc = %grpc_addr, "listening");
 
         let (shutdown, signal) = tokio::sync::watch::channel(false);
@@ -44,8 +44,6 @@ impl Server {
         let grpc = tonic::transport::Server::builder()
             .add_service(GrpcInferenceServiceServer::new(Service { state }))
             .serve_with_incoming_shutdown(
-                // tonic only sets TCP_NODELAY on listeners it binds itself; without it, Nagle plus
-                // delayed ACKs add about 40 ms to every small response.
                 tonic::transport::server::TcpIncoming::from(grpc).with_nodelay(Some(true)),
                 stopped(signal),
             );
@@ -58,7 +56,6 @@ impl Server {
             if let Err(e) = grpc {
                 tracing::error!(error = %e, "grpc server failed");
             }
-            // The front doors are closed: unload every model, draining what is in flight.
             models.shutdown().await;
         });
         Ok(Server {
