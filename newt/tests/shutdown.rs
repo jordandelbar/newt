@@ -4,7 +4,8 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command, ExitStatus};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use common::onnx_repo;
@@ -32,12 +33,18 @@ fn free_addr() -> SocketAddr {
         .unwrap()
 }
 
+fn newt_command(repository: &Path, http_addr: SocketAddr) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_newt"));
+    command
+        .env("MODEL_REPOSITORY", repository)
+        .env("HTTP_ADDR", http_addr.to_string())
+        .env("GRPC_ADDR", free_addr().to_string());
+    command
+}
+
 fn spawn_newt(name: &str) -> Newt {
     let http_addr = free_addr();
-    let process = Command::new(env!("CARGO_BIN_EXE_newt"))
-        .env("MODEL_REPOSITORY", onnx_repo(name, false))
-        .env("HTTP_ADDR", http_addr.to_string())
-        .env("GRPC_ADDR", free_addr().to_string())
+    let process = newt_command(&onnx_repo(name, false), http_addr)
         .spawn()
         .unwrap();
     Newt { process, http_addr }
@@ -97,4 +104,54 @@ fn newt_drains_and_exits_cleanly_on(#[case] signal: &str) {
     let status = wait_for_exit(&mut newt);
 
     assert!(status.success(), "newt exited with {status} after {signal}");
+}
+
+#[test]
+fn json_logs_and_an_unreachable_trace_collector_do_not_stop_a_clean_run() {
+    let http_addr = free_addr();
+    let process = newt_command(&onnx_repo("json_and_otel", false), http_addr)
+        .env("LOG_FORMAT", "json")
+        // Nothing listens there: exporting fails, serving should still work.
+        .env(
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            format!("http://{}", free_addr()),
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut newt = Newt { process, http_addr };
+    wait_until_ready(&newt);
+
+    send(&newt, "-TERM");
+    let status = wait_for_exit(&mut newt);
+    let mut stdout = String::new();
+    newt.process
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+
+    assert!(status.success(), "newt exited with {status}");
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line["fields"]["message"] == "listening"),
+        "no listening line in {stdout}"
+    );
+}
+
+#[test]
+fn newt_exits_with_an_error_when_the_model_repository_is_missing() {
+    let output = newt_command(Path::new("/nonexistent/newt-repository"), free_addr())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("failed to start"), "stdout: {stdout}");
 }
