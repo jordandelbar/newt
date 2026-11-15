@@ -55,6 +55,28 @@ Version 2.0 (see LICENSE-APACHE).
 
 ## Not included in this repository
 
-TensorRT (headers and `libnvinfer_lean`) is used from a local installation at
-build time and is not part of this repository. Container images that bundle
-`libnvinfer_lean` are subject to NVIDIA's TensorRT license.
+The TensorRT and CUDA SDKs are not part of this repository; they are fetched at
+build time.
+
+## Container images
+
+The container images built from `dockerfiles/` contain more than newt's own
+code. These components keep their own licenses and are not covered by newt's
+MIT OR Apache-2.0 license.
+
+- **tensorrt:** `libnvinfer_lean` is proprietary NVIDIA software under the
+  [TensorRT Software License Agreement](https://docs.nvidia.com/deeplearning/tensorrt/latest/reference/sla.html).
+  The CUDA runtime (`libcudart_static`) is linked into the `newt` binary and is
+  under the [CUDA EULA](https://docs.nvidia.com/cuda/eula/).
+- **ort-cuda:** the CUDA runtime, cuBLAS and cuRAND are proprietary NVIDIA
+  software under the CUDA EULA; cuBLAS and cuRAND include third-party
+  components whose notices are listed in Attachment B of that EULA. cuDNN is
+  proprietary NVIDIA software under the
+  [cuDNN Software License Agreement](https://docs.nvidia.com/deeplearning/cudnn/latest/reference/eula.html).
+  ONNX Runtime is linked into the `newt` binary, with its CUDA providers
+  shipped alongside it; MIT License, Copyright (c) Microsoft Corporation.
+- **ort-cpu:** ONNX Runtime is linked into the `newt` binary; MIT License,
+  Copyright (c) Microsoft Corporation.
+
+NVIDIA's components are licensed only for use on systems with NVIDIA GPUs and
+only through newt; they may not be extracted and redistributed on their own.
