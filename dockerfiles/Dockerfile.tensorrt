@@ -1,14 +1,22 @@
+# Tensorrt
+FROM nvidia/cuda:13.0.2-devel-ubuntu24.04 AS sdk
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libnvinfer-lean10=10.14.1.48-1+cuda13.0 \
+        libnvinfer-headers-dev=10.14.1.48-1+cuda13.0 \
+    && rm -rf /var/lib/apt/lists/*
+
 # Build
 FROM rust:1.99-trixie AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=tensorrt include /opt/tensorrt/include
-COPY --from=tensorrt lib/libnvinfer_lean.so.10.14.1 /opt/tensorrt/lib/
+COPY --from=sdk /usr/include/x86_64-linux-gnu/Nv*.h /opt/tensorrt/include/
+COPY --from=sdk /usr/lib/x86_64-linux-gnu/libnvinfer_lean.so.10.14.1 /opt/tensorrt/lib/
 RUN ln -s libnvinfer_lean.so.10.14.1 /opt/tensorrt/lib/libnvinfer_lean.so.10 \
     && ln -s libnvinfer_lean.so.10 /opt/tensorrt/lib/libnvinfer_lean.so
-COPY --from=cuda include /opt/cuda/include
-COPY --from=cuda lib/libcudart_static.a /opt/cuda/lib/
+COPY --from=sdk /usr/local/cuda/targets/x86_64-linux/include /opt/cuda/include
+COPY --from=sdk /usr/local/cuda/targets/x86_64-linux/lib/libcudart_static.a /opt/cuda/lib/
 ENV TENSORRT_ROOT=/opt/tensorrt CUDA_ROOT=/opt/cuda
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
