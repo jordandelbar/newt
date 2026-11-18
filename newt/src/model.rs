@@ -1,5 +1,5 @@
 use crate::engine::{Error, InferError, Job, batcher, gpu_worker};
-use crate::grpc::proto::model_config::SchedulingChoice;
+use crate::grpc::proto::{ModelConfig, ModelQueuePolicy, model_config::SchedulingChoice};
 use crate::repository::ModelEntry;
 
 pub struct Pipeline {
@@ -53,7 +53,7 @@ impl Model {
         };
         let instances = config.instance_group.first().map_or(1, |g| g.count.max(1)) as usize;
 
-        let (job_tx, job_rx) = tokio::sync::mpsc::channel(100);
+        let (job_tx, job_rx) = tokio::sync::mpsc::channel(queue_capacity(config));
         let (batch_tx, batch_rx) = tokio::sync::mpsc::channel(1);
         let (ready_tx, ready_rx) = tokio::sync::mpsc::channel::<()>(1);
         let batcher = tokio::spawn(batcher(job_rx, ready_rx, batch_tx, delay, max_batch));
@@ -86,6 +86,20 @@ impl Model {
             })
             .collect();
         (model, Pipeline { batcher, workers })
+    }
+}
+
+fn queue_policy(config: &ModelConfig) -> ModelQueuePolicy {
+    match &config.scheduling_choice {
+        Some(SchedulingChoice::DynamicBatching(d)) => d.default_queue_policy.unwrap_or_default(),
+        _ => ModelQueuePolicy::default(),
+    }
+}
+
+fn queue_capacity(config: &ModelConfig) -> usize {
+    match queue_policy(config).max_queue_size {
+        0 => tokio::sync::Semaphore::MAX_PERMITS,
+        n => n as usize,
     }
 }
 
@@ -390,6 +404,52 @@ mod tests {
             let info = ModelInfo::from_lists(inputs, outputs);
 
             assert_eq!(info.unwrap_err(), expected_error);
+        }
+    }
+
+    mod queue_capacity {
+        use crate::grpc::proto::model_config::SchedulingChoice;
+        use crate::grpc::proto::{ModelConfig, ModelDynamicBatching, ModelQueuePolicy};
+        use crate::model::queue_capacity;
+        use rstest::rstest;
+        use tokio::sync::Semaphore;
+
+        fn batching(policy: Option<ModelQueuePolicy>) -> Option<SchedulingChoice> {
+            Some(SchedulingChoice::DynamicBatching(ModelDynamicBatching {
+                default_queue_policy: policy,
+                ..Default::default()
+            }))
+        }
+
+        fn policy(
+            max_queue_size: u32,
+            default_timeout_microseconds: u64,
+        ) -> Option<ModelQueuePolicy> {
+            Some(ModelQueuePolicy {
+                max_queue_size,
+                default_timeout_microseconds,
+                ..Default::default()
+            })
+        }
+
+        #[rstest]
+        #[case::no_dynamic_batching(None, Semaphore::MAX_PERMITS)]
+        #[case::no_queue_policy(batching(None), Semaphore::MAX_PERMITS)]
+        #[case::explicit_zero(batching(policy(0, 0)), Semaphore::MAX_PERMITS)]
+        #[case::only_a_timeout(batching(policy(0, 1000)), Semaphore::MAX_PERMITS)]
+        #[case::configured(batching(policy(50, 0)), 50)]
+        fn follows_max_queue_size_with_zero_as_unlimited(
+            #[case] scheduling_choice: Option<SchedulingChoice>,
+            #[case] expected: usize,
+        ) {
+            let config = ModelConfig {
+                scheduling_choice,
+                ..Default::default()
+            };
+
+            assert_eq!(queue_capacity(&config), expected);
+            // The capacity must be one tokio accepts, or the model panics on load.
+            drop(tokio::sync::mpsc::channel::<()>(expected));
         }
     }
 }
