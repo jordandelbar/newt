@@ -8,6 +8,7 @@ pub struct Config {
     pub grpc_addr: SocketAddr,
     pub exit_on_error: bool,
     pub exit_timeout: std::time::Duration,
+    pub grpc_max_request_bytes: usize,
 }
 
 impl Config {
@@ -28,6 +29,9 @@ impl Config {
                     .parse()
                     .expect("EXIT_TIMEOUT_SECS must be a whole number of seconds"),
             ),
+            grpc_max_request_bytes: var("GRPC_MAX_REQUEST_BYTES", "16777216") // 16 MiB
+                .parse()
+                .expect("GRPC_MAX_REQUEST_BYTES must be a positive number"),
         }
     }
 }

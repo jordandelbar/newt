@@ -148,6 +148,47 @@ async fn grpc_infer_computes_with_the_loaded_model(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn grpc_rejects_requests_over_the_size_limit_and_keeps_serving() {
+    let server = start(onnx_repo("grpc_size_limit", false), true)
+        .await
+        .unwrap();
+    let mut client = GrpcInferenceServiceClient::connect(format!("http://{}", server.grpc_addr()))
+        .await
+        .unwrap();
+    let request = |raw: Vec<u8>| ModelInferRequest {
+        model_name: "image_classifier".into(),
+        inputs: vec![InferInputTensor {
+            name: "image".into(),
+            datatype: "FP32".into(),
+            shape: vec![1, FEATURES as i64],
+            ..Default::default()
+        }],
+        raw_input_contents: vec![raw.into()],
+        ..Default::default()
+    };
+
+    // The common server uses the 16 MiB default, above tonic's own 4 MiB. The 8 MiB
+    // payload does not match the shape, so the handler rejects it, but not for its size.
+    let under_limit = client
+        .model_infer(request(vec![0; 8 * 1024 * 1024]))
+        .await
+        .expect_err("the payload does not match the shape");
+    let oversized = client
+        .model_infer(request(vec![0; 17 * 1024 * 1024]))
+        .await
+        .expect_err("a 17 MiB request must be rejected");
+    let ok = client
+        .model_infer(request(le_bytes(&[1.0, 2.0, 3.0, 4.0])))
+        .await;
+
+    assert_ne!(under_limit.code(), tonic::Code::OutOfRange, "{under_limit}");
+    assert_eq!(oversized.code(), tonic::Code::OutOfRange, "{oversized}");
+    assert!(ok.is_ok(), "a valid request after it must succeed: {ok:?}");
+    drop(client);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_broken_model_fails_startup_by_default() {
     let repo = onnx_repo("strict", true);
 
