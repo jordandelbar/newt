@@ -42,7 +42,10 @@ impl Server {
         )
         .with_graceful_shutdown(stopped(signal.clone()));
         let grpc = tonic::transport::Server::builder()
-            .add_service(GrpcInferenceServiceServer::new(Service { state }))
+            .add_service(
+                GrpcInferenceServiceServer::new(Service { state })
+                    .max_decoding_message_size(config.grpc_max_request_bytes),
+            )
             .serve_with_incoming_shutdown(
                 tonic::transport::server::TcpIncoming::from(grpc).with_nodelay(Some(true)),
                 stopped(signal),
