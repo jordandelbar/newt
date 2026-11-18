@@ -12,7 +12,7 @@ mod response;
 use request::WireRequest;
 use response::{Encoding, ErrorBody, ModelMetadata, ServerMetadata, TensorMetadata};
 
-pub(crate) fn app(state: AppState) -> axum::Router {
+pub(crate) fn app(state: AppState, max_request_bytes: usize) -> axum::Router {
     use axum::routing::{get, post};
     axum::Router::new()
         .route("/v2/models/{name}/infer", post(model_infer))
@@ -29,7 +29,7 @@ pub(crate) fn app(state: AppState) -> axum::Router {
             "/v2/repository/models/{name}/unload",
             post(repository_unload),
         )
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)) // worst case ~25 chars per f32 x 150528 = 3.8 MB
+        .layer(axum::extract::DefaultBodyLimit::max(max_request_bytes))
         .with_state(state)
 }
 
@@ -193,7 +193,10 @@ mod tests {
     use tower::ServiceExt;
 
     async fn send(state: crate::AppState, request: Request<Body>) -> Response {
-        super::app(state).oneshot(request).await.unwrap()
+        super::app(state, 16 * 1024 * 1024)
+            .oneshot(request)
+            .await
+            .unwrap()
     }
 
     async fn get(state: crate::AppState, path: &str) -> Response {
@@ -345,6 +348,31 @@ mod tests {
         use serde_json::json;
 
         const IMAGE: usize = 3 * 224 * 224;
+
+        #[rstest]
+        // Garbage at the limit reaches the handler, which rejects it as invalid JSON.
+        #[case::at_the_limit(1024, StatusCode::BAD_REQUEST)]
+        #[case::over_the_limit(1025, StatusCode::PAYLOAD_TOO_LARGE)]
+        #[tokio::test]
+        async fn the_body_limit_is_the_configured_one(
+            #[case] body_len: usize,
+            #[case] expected: StatusCode,
+        ) {
+            use axum::{body::Body, http::Request};
+            use tower::ServiceExt;
+            let (model, _jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let request = Request::post("/v2/models/resnet/infer")
+                .body(Body::from(vec![b'x'; body_len]))
+                .unwrap();
+
+            // 1 KiB is far below axum's own 2 MiB default, so a 413 here comes from the argument.
+            let response = crate::http::app(AppState::with(vec![model]), 1024)
+                .oneshot(request)
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), expected);
+        }
 
         fn valid_request() -> String {
             json!({

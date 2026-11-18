@@ -120,6 +120,7 @@ pub async fn start(repository: impl Into<PathBuf>, exit_on_error: bool) -> Resul
         exit_on_error,
         exit_timeout: std::time::Duration::from_secs(25),
         grpc_max_request_bytes: 16 * 1024 * 1024,
+        http_max_request_bytes: 16 * 1024 * 1024,
     })
     .await
 }

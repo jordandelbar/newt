@@ -38,7 +38,7 @@ impl Server {
             axum::serve::ListenerExt::tap_io(http, |tcp| {
                 let _ = tcp.set_nodelay(true);
             }),
-            app(state.clone()),
+            app(state.clone(), config.http_max_request_bytes),
         )
         .with_graceful_shutdown(stopped(signal.clone()));
         let grpc = tonic::transport::Server::builder()
