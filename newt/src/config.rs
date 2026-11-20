@@ -9,6 +9,7 @@ pub struct Config {
     pub exit_on_error: bool,
     pub exit_timeout: std::time::Duration,
     pub grpc_max_request_bytes: usize,
+    pub http_max_request_bytes: usize,
 }
 
 impl Config {
@@ -32,6 +33,9 @@ impl Config {
             grpc_max_request_bytes: var("GRPC_MAX_REQUEST_BYTES", "16777216") // 16 MiB
                 .parse()
                 .expect("GRPC_MAX_REQUEST_BYTES must be a positive number"),
+            http_max_request_bytes: var("HTTP_MAX_REQUEST_BYTES", "16777216") // 16 MiB
+                .parse()
+                .expect("HTTP_MAX_REQUEST_BYTES must be a positive number"),
         }
     }
 }
