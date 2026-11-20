@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use tokio::sync::{mpsc, oneshot, oneshot::Sender};
 
 use crate::{backend::ModelInstance, metrics::METRICS, tensor::Tensor};
@@ -55,7 +57,7 @@ impl InferError {
 pub struct Job {
     pub reply: Sender<Result<InferenceOutput, Error>>,
     pub tensor: Tensor,
-    pub deadline: std::time::Instant,
+    pub deadline: Option<std::time::Instant>,
     pub admission_timestamp: std::time::Instant,
     pub request: tracing::Span,
     pub phase: tracing::Span,
@@ -65,7 +67,7 @@ impl Job {
     fn new(
         reply_tx: oneshot::Sender<Result<InferenceOutput, Error>>,
         tensor: Tensor,
-        deadline: std::time::Instant,
+        deadline: Option<std::time::Instant>,
     ) -> Self {
         let admission_timestamp = std::time::Instant::now();
         let request = tracing::Span::current();
@@ -263,7 +265,10 @@ fn live_jobs(batch: Batch) -> Batch {
                     .inc();
                 return None;
             }
-            if std::time::Instant::now() >= job.deadline {
+            if job
+                .deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
                 METRICS
                     .skipped_jobs
                     .get_or_create(&vec![("reason".to_string(), "expired".to_string())])
@@ -282,18 +287,25 @@ fn live_jobs(batch: Batch) -> Batch {
 pub(crate) async fn submit(
     job_tx: &mpsc::Sender<Job>,
     tensor: Tensor,
+    timeout: Option<Duration>,
 ) -> Result<InferenceOutput, InferError> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
     let (sender, receiver) = oneshot::channel();
     let job = Job::new(sender, tensor, deadline);
+
     match job_tx.try_send(job) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => return Err(InferError::QueueFull),
         Err(mpsc::error::TrySendError::Closed(_)) => return Err(InferError::WorkerUnavailable),
     };
-    let reply = tokio::time::timeout_at(deadline.into(), receiver)
-        .await
-        .map_err(|_| InferError::Timeout)?;
+
+    let reply = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), receiver)
+            .await
+            .map_err(|_| InferError::Timeout)?,
+        None => receiver.await,
+    };
+
     match reply {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(InferError::Worker(error)),
@@ -319,7 +331,7 @@ mod tests {
             Job {
                 tensor: Tensor::from_f32(&[value], vec![1, 1]),
                 reply,
-                deadline: std::time::Instant::now() + Duration::from_secs(30),
+                deadline: Some(std::time::Instant::now() + Duration::from_secs(30)),
                 admission_timestamp: std::time::Instant::now(),
                 request: tracing::Span::none(),
                 phase: tracing::Span::none(),
@@ -330,7 +342,7 @@ mod tests {
 
     fn expired_job(value: f32) -> (Job, Reply) {
         let (mut request, reply) = job(value);
-        request.deadline = std::time::Instant::now() - Duration::from_secs(1);
+        request.deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
         (request, reply)
     }
 
@@ -1136,10 +1148,14 @@ mod tests {
             });
 
             use tracing::Instrument as _;
-            submit(&jobs, Tensor::from_f32(&[1.0], vec![1, 1]))
-                .instrument(tracing::info_span!("infer"))
-                .await
-                .unwrap();
+            submit(
+                &jobs,
+                Tensor::from_f32(&[1.0], vec![1, 1]),
+                Some(Duration::from_millis(500)),
+            )
+            .instrument(tracing::info_span!("infer"))
+            .await
+            .unwrap();
             drop(jobs);
             timeout(LIMIT, task).await.unwrap().unwrap();
             join_worker(worker).await;
@@ -1197,7 +1213,7 @@ mod tests {
             let (output, batches) = mpsc::channel(1);
             let (ready, signals) = mpsc::channel(1);
             let (mut request, reply) = job(7.0);
-            request.deadline = std::time::Instant::now() + Duration::from_millis(50);
+            request.deadline = Some(std::time::Instant::now() + Duration::from_millis(50));
             jobs.try_send(request).unwrap();
             drop(jobs);
             let task = tokio::spawn(batcher(
@@ -1287,7 +1303,12 @@ mod tests {
                     .unwrap();
             });
 
-            let result = submit(&job_tx, Tensor::from_f32(&[1.0, 2.0], vec![1, 2])).await;
+            let result = submit(
+                &job_tx,
+                Tensor::from_f32(&[1.0, 2.0], vec![1, 2]),
+                Some(std::time::Duration::from_millis(500)),
+            )
+            .await;
 
             assert_eq!(
                 result.unwrap(),
@@ -1303,7 +1324,12 @@ mod tests {
             let (job_tx, mut jobs) = mpsc::channel(1);
             let worker = tokio::spawn(async move { jobs.recv().await.unwrap() });
 
-            let result = submit(&job_tx, Tensor::from_f32(&[1.0], vec![1, 1])).await;
+            let result = submit(
+                &job_tx,
+                Tensor::from_f32(&[1.0], vec![1, 1]),
+                Some(std::time::Duration::from_millis(500)),
+            )
+            .await;
 
             let job = worker.await.unwrap();
             assert!(matches!(result, Err(InferError::Timeout)), "{result:?}");
@@ -1312,5 +1338,29 @@ mod tests {
                 "the worker cannot tell the caller left"
             );
         }
+
+        // Paused: the worker answers long after the old 500 ms deadline without real waiting.
+        #[tokio::test(start_paused = true)]
+        async fn without_a_timeout_it_waits_for_the_reply() {
+            let (job_tx, mut jobs) = mpsc::channel::<Job>(1);
+            tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                assert_eq!(job.deadline, None);
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let _ = job.reply.send(Ok(InferenceOutput { tensors: vec![] }));
+            });
+
+            let result = submit(&job_tx, Tensor::from_f32(&[1.0], vec![1, 1]), None).await;
+
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_without_a_deadline_never_expires() {
+        let (mut request, _reply) = job(1.0);
+        request.deadline = None;
+
+        assert_eq!(live_jobs(vec![request]).len(), 1);
     }
 }

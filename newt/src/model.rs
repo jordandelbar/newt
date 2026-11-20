@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::engine::{Error, InferError, Job, batcher, gpu_worker};
 use crate::grpc::proto::{ModelConfig, ModelQueuePolicy, model_config::SchedulingChoice};
 use crate::repository::ModelEntry;
@@ -28,6 +30,7 @@ pub struct Model {
     pub version: u64,
     pub platform: String,
     pub max_batch: usize,
+    pub timeout: Option<Duration>,
 }
 
 impl Model {
@@ -57,6 +60,7 @@ impl Model {
         let (batch_tx, batch_rx) = tokio::sync::mpsc::channel(1);
         let (ready_tx, ready_rx) = tokio::sync::mpsc::channel::<()>(1);
         let batcher = tokio::spawn(batcher(job_rx, ready_rx, batch_tx, delay, max_batch));
+        let timeout = request_timeout(config);
 
         let model = Model {
             name: config.name.clone(),
@@ -65,6 +69,7 @@ impl Model {
             version: entry.version,
             platform: config.platform.clone(),
             max_batch,
+            timeout,
         };
         let batch_rx = std::sync::Arc::new(std::sync::Mutex::new(batch_rx));
         let entry = std::sync::Arc::new(entry);
@@ -100,6 +105,13 @@ fn queue_capacity(config: &ModelConfig) -> usize {
     match queue_policy(config).max_queue_size {
         0 => tokio::sync::Semaphore::MAX_PERMITS,
         n => n as usize,
+    }
+}
+
+fn request_timeout(config: &ModelConfig) -> Option<Duration> {
+    match queue_policy(config).default_timeout_microseconds {
+        0 => None,
+        us => Some(Duration::from_micros(us)),
     }
 }
 
@@ -195,6 +207,7 @@ impl Model {
             version: 1,
             platform: "onnxruntime_onnx".to_string(),
             max_batch: 8,
+            timeout: Some(Duration::from_millis(500)),
         };
         (model, jobs)
     }
@@ -251,7 +264,7 @@ fn parked_job() -> Job {
     Job {
         reply,
         tensor: crate::tensor::Tensor::from_f32(&[], vec![1, 0]),
-        deadline: now + std::time::Duration::from_secs(30),
+        deadline: Some(now + std::time::Duration::from_secs(30)),
         admission_timestamp: now,
         request: tracing::Span::none(),
         phase: tracing::Span::none(),
@@ -450,6 +463,41 @@ mod tests {
             assert_eq!(queue_capacity(&config), expected);
             // The capacity must be one tokio accepts, or the model panics on load.
             drop(tokio::sync::mpsc::channel::<()>(expected));
+        }
+    }
+
+    mod request_timeout {
+        use crate::grpc::proto::model_config::SchedulingChoice;
+        use crate::grpc::proto::{ModelConfig, ModelDynamicBatching, ModelQueuePolicy};
+        use crate::model::request_timeout;
+        use rstest::rstest;
+        use std::time::Duration;
+
+        fn timeout_us(default_timeout_microseconds: Option<u64>) -> Option<SchedulingChoice> {
+            Some(SchedulingChoice::DynamicBatching(ModelDynamicBatching {
+                default_queue_policy: default_timeout_microseconds.map(|us| ModelQueuePolicy {
+                    default_timeout_microseconds: us,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        }
+
+        #[rstest]
+        #[case::no_dynamic_batching(None, None)]
+        #[case::no_queue_policy(timeout_us(None), None)]
+        #[case::explicit_zero(timeout_us(Some(0)), None)]
+        #[case::configured(timeout_us(Some(1000)), Some(Duration::from_millis(1)))]
+        fn follows_default_timeout_with_zero_as_none(
+            #[case] scheduling_choice: Option<SchedulingChoice>,
+            #[case] expected: Option<Duration>,
+        ) {
+            let config = ModelConfig {
+                scheduling_choice,
+                ..Default::default()
+            };
+
+            assert_eq!(request_timeout(&config), expected);
         }
     }
 }
