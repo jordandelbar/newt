@@ -112,7 +112,7 @@ impl Service {
         let selected = select_outputs(&model.name, info, &names)?;
         let (id, input) = decode(&info.input, request, model.max_batch)?;
         let batch_size = input.batch_size();
-        let result = submit(&model.job_tx, input).await?;
+        let result = submit(&model.job_tx, input, model.timeout).await?;
         if result.tensors.len() != info.outputs.len() {
             return Err(InferError::Worker(
                 "inference output count does not match model metadata".to_string(),
@@ -163,7 +163,7 @@ impl From<InferError> for tonic::Status {
             InferError::UnknownModel(_) | InferError::UnknownModelVersion { .. } => {
                 tonic::Status::not_found(message)
             }
-            InferError::QueueFull => tonic::Status::resource_exhausted(message),
+            InferError::QueueFull => tonic::Status::unavailable(message),
             InferError::WorkerUnavailable => tonic::Status::unavailable(message),
             InferError::Timeout => tonic::Status::deadline_exceeded(message),
             InferError::Worker(_) => tonic::Status::internal(message),
@@ -735,7 +735,7 @@ mod tests {
 
         #[rstest]
         #[case::worker_is_gone(Worker::IsGone, Code::Unavailable, "worker unavailable")]
-        #[case::queue_is_full(Worker::IsBusy, Code::ResourceExhausted, "queue is full")]
+        #[case::queue_is_full(Worker::IsBusy, Code::Unavailable, "queue is full")]
         #[case::inference_fails(
             Worker::Fails("inference failed"),
             Code::Internal,

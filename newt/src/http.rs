@@ -98,7 +98,7 @@ impl axum::response::IntoResponse for InferError {
             InferError::UnknownModel(_) | InferError::UnknownModelVersion { .. } => {
                 StatusCode::NOT_FOUND
             }
-            InferError::QueueFull => StatusCode::TOO_MANY_REQUESTS,
+            InferError::QueueFull => StatusCode::SERVICE_UNAVAILABLE,
             InferError::WorkerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             InferError::Timeout => StatusCode::GATEWAY_TIMEOUT,
             InferError::Worker(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -139,7 +139,7 @@ async fn infer(
         model.max_batch,
     )?;
     let batch_size = request.input.batch_size();
-    let result = submit(&model.job_tx, request.input).await?;
+    let result = submit(&model.job_tx, request.input, model.timeout).await?;
     response::InferResponse::from_inference(
         &model,
         request.id,
@@ -593,7 +593,7 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "worker unavailable"
         )]
-        #[case::queue_is_full(Worker::IsBusy, StatusCode::TOO_MANY_REQUESTS, "queue is full")]
+        #[case::queue_is_full(Worker::IsBusy, StatusCode::SERVICE_UNAVAILABLE, "queue is full")]
         #[case::inference_fails(
             Worker::Fails("inference failed"),
             StatusCode::INTERNAL_SERVER_ERROR,
