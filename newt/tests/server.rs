@@ -2,7 +2,10 @@
 
 mod common;
 
-use common::{CLASSES, FEATURES, from_le_bytes, http, infer_body, le_bytes, onnx_repo, start};
+use common::{
+    CLASSES, FEATURES, from_le_bytes, http, infer_body, le_bytes, model_dir, onnx_model, onnx_repo,
+    start,
+};
 use newt::proto::{
     ModelInferRequest, ModelMetadataRequest,
     grpc_inference_service_client::GrpcInferenceServiceClient,
@@ -317,6 +320,33 @@ async fn loading_an_unknown_model_is_400() {
     let (status, body) = http(&server, "POST", "/v2/repository/models/nope/load", "").await;
 
     assert_eq!(status, 400, "{body}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn loading_a_model_outside_the_repository_is_400() {
+    let repo = onnx_repo("load_outside", false);
+    let outside = repo.parent().unwrap().join("load_outside_escape");
+    let _ = std::fs::remove_dir_all(&outside);
+    let version = model_dir(
+        outside.parent().unwrap(),
+        "load_outside_escape",
+        "platform: \"onnxruntime_onnx\"\nmax_batch_size: 8\n",
+    );
+    std::fs::write(version.join("model.onnx"), onnx_model("image", "logits")).unwrap();
+    let server = start(repo, true).await.unwrap();
+
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/v2/repository/models/..%2Fload_outside_escape/load",
+        "",
+    )
+    .await;
+
+    assert_eq!(status, 400, "{body}");
+    let (_, index) = http(&server, "POST", "/v2/repository/index", "").await;
+    assert!(!index.contains("load_outside_escape"), "{index}");
     server.shutdown().await;
 }
 

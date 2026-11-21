@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use prost_reflect::{DescriptorPool, DynamicMessage};
 
@@ -25,6 +25,14 @@ impl Repository {
     }
 
     pub(crate) fn entry(&self, name: &str) -> Result<ModelEntry, Error> {
+        let parts: Vec<_> = Path::new(name).components().collect();
+        if !matches!(parts.as_slice(), [Component::Normal(_)]) {
+            return Err(format!("\"{name}\" is not a model folder name"));
+        }
+        let path = self.root.join(name);
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+            return Err(format!("\"{name}\" is a symlink, which is not allowed"));
+        }
         ModelEntry::load(&self.root.join(name))
     }
 
@@ -113,6 +121,101 @@ mod tests {
         std::env::temp_dir()
             .join(format!("newt-tests-{}", std::process::id()))
             .join(name)
+    }
+
+    mod entry {
+        use super::*;
+
+        fn sandbox(name: &str) -> (PathBuf, PathBuf) {
+            let sandbox = scratch("repository_entry").join(name);
+            let _ = std::fs::remove_dir_all(&sandbox);
+            let (repo, outside) = (sandbox.join("repo"), sandbox.join("outside"));
+            valid_model(&repo);
+            valid_model(&outside);
+            (repo, outside)
+        }
+
+        fn valid_model(dir: &Path) {
+            std::fs::create_dir_all(dir.join("1")).unwrap();
+            std::fs::write(dir.join("config.pbtxt"), "max_batch_size: 8\n").unwrap();
+        }
+
+        #[test]
+        fn loads_a_model_folder_in_the_repository() {
+            let (repo, _) = sandbox("plain");
+            valid_model(&repo.join("resnet"));
+
+            let entry = Repository::new(&repo).entry("resnet");
+
+            assert!(entry.is_ok(), "{:?}", entry.err());
+        }
+
+        #[test]
+        fn refuses_a_parent_folder() {
+            let (repo, _) = sandbox("parent");
+
+            let entry = Repository::new(&repo).entry("../outside");
+
+            assert!(entry.is_err());
+        }
+
+        #[test]
+        fn refuses_an_absolute_path() {
+            let (repo, outside) = sandbox("absolute");
+
+            let entry = Repository::new(&repo).entry(outside.to_str().unwrap());
+
+            assert!(entry.is_err());
+        }
+
+        #[test]
+        fn refuses_a_nested_folder() {
+            let (repo, _) = sandbox("nested");
+            valid_model(&repo.join("group").join("resnet"));
+
+            let entry = Repository::new(&repo).entry("group/resnet");
+
+            assert!(entry.is_err());
+        }
+
+        #[test]
+        fn refuses_an_empty_name() {
+            let (repo, _) = sandbox("empty");
+
+            let entry = Repository::new(&repo).entry("");
+
+            assert!(entry.is_err());
+        }
+
+        #[test]
+        fn refuses_the_repository_itself() {
+            let (repo, _) = sandbox("dot");
+
+            let entry = Repository::new(&repo).entry(".");
+
+            assert!(entry.is_err());
+        }
+
+        #[test]
+        fn refuses_a_symlink_to_a_folder_outside() {
+            let (repo, outside) = sandbox("symlink_outside");
+            std::os::unix::fs::symlink(&outside, repo.join("link")).unwrap();
+
+            let entry = Repository::new(&repo).entry("link");
+
+            assert!(entry.is_err());
+        }
+
+        #[test]
+        fn refuses_a_symlink_to_a_folder_inside() {
+            let (repo, _) = sandbox("symlink_inside");
+            valid_model(&repo.join("resnet"));
+            std::os::unix::fs::symlink(repo.join("resnet"), repo.join("latest")).unwrap();
+
+            let entry = Repository::new(&repo).entry("latest");
+
+            assert!(entry.is_err());
+        }
     }
 
     mod config {
