@@ -73,6 +73,13 @@ impl Models {
 
     pub(crate) async fn load(&self, name: &str) -> Result<(), String> {
         let entry = self.repository.entry(name)?;
+        if !entry.ignored.is_empty() {
+            tracing::warn!(
+                model = %name,
+                fields = entry.ignored.join(", "),
+                "config.pbtxt sets fields newt ignores"
+            );
+        }
         let (model, pipeline) = Model::start(entry);
 
         let info = model.info.clone();

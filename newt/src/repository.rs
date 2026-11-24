@@ -5,6 +5,8 @@ use prost_reflect::{DescriptorPool, DynamicMessage};
 use crate::engine::Error;
 use crate::grpc::proto::ModelConfig;
 
+mod support;
+
 static DESCRIPTOR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inference_descriptor.bin"));
 
 pub struct Repository {
@@ -15,6 +17,7 @@ pub(crate) type ModelFolder = (String, Result<ModelEntry, Error>);
 
 pub struct ModelEntry {
     pub config: ModelConfig,
+    pub ignored: Vec<String>,
     pub version: u64,
     pub version_dir: PathBuf,
 }
@@ -55,7 +58,7 @@ impl Repository {
 
 impl ModelEntry {
     fn load(model_dir: &Path) -> Result<Self, Error> {
-        let config = ModelConfig::read(model_dir)?;
+        let (config, ignored) = ModelConfig::read(model_dir)?;
         let version = std::fs::read_dir(model_dir)
             .map_err(|e| format!("{}: {e}", model_dir.display()))?
             .filter_map(|entry| entry.ok())
@@ -65,6 +68,7 @@ impl ModelEntry {
             .ok_or_else(|| format!("{}: no numbered version folder", model_dir.display()))?;
         Ok(Self {
             config,
+            ignored,
             version,
             version_dir: model_dir.join(version.to_string()),
         })
@@ -72,7 +76,7 @@ impl ModelEntry {
 }
 
 impl ModelConfig {
-    pub fn read(model_dir: &Path) -> Result<Self, Error> {
+    pub fn read(model_dir: &Path) -> Result<(Self, Vec<String>), Error> {
         let path = model_dir.join("config.pbtxt");
         let raw = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
 
@@ -94,12 +98,14 @@ impl ModelConfig {
             .ok_or("ModelConfig missing from descriptor")?;
         let message = DynamicMessage::parse_text_format(schema, &text)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut cfg: Self = message.transcode_to().map_err(|e| e.to_string())?;
-
         let folder = model_dir
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("{}: not a model folder", model_dir.display()))?;
+        let ignored =
+            support::ignored_fields(&message).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut cfg: Self = message.transcode_to().map_err(|e| e.to_string())?;
+
         if cfg.name.is_empty() {
             cfg.name = folder.to_string();
         } else if cfg.name != folder {
@@ -109,7 +115,31 @@ impl ModelConfig {
                 cfg.name
             ));
         }
-        Ok(cfg)
+
+        let from_backend = match cfg.backend.as_str() {
+            "" => None,
+            "onnxruntime" => Some("onnxruntime_onnx"),
+            "tensorrt" => Some("tensorrt_plan"),
+            other => {
+                return Err(format!(
+                    "{}: backend \"{other}\" is not supported",
+                    path.display()
+                ));
+            }
+        };
+        if let Some(platform) = from_backend {
+            if cfg.platform.is_empty() {
+                cfg.platform = platform.to_string();
+            } else if cfg.platform != platform {
+                return Err(format!(
+                    "{}: platform \"{}\" contradicts backend \"{}\"",
+                    path.display(),
+                    cfg.platform,
+                    cfg.backend
+                ));
+            }
+        }
+        Ok((cfg, ignored))
     }
 }
 
@@ -232,9 +262,13 @@ mod tests {
         fn reads_a_triton_onnxruntime_config_as_is() {
             // The config.pbtxt Triton itself served this model with.
             let dir = tmp_model("image_classifier", TRITON_CONFIG);
-            let cfg = ModelConfig::read(&dir).unwrap();
+            let (cfg, ignored) = ModelConfig::read(&dir).unwrap();
+            assert!(
+                ignored.contains(&"input[0].dims".to_string()),
+                "{ignored:?}"
+            );
             assert_eq!(cfg.name, "image_classifier");
-            assert_eq!(cfg.backend, "onnxruntime");
+            assert_eq!(cfg.platform, "onnxruntime_onnx", "taken from backend");
             assert_eq!(cfg.max_batch_size, 16);
             assert_eq!(cfg.input.len(), 1);
             assert_eq!(cfg.input[0].name, "image");
@@ -281,7 +315,7 @@ instance_group [
         cc_model_filenames [ { key: "7.5" value: "sm_75.fp16.engine" } ]
         "#,
             );
-            let cfg = ModelConfig::read(&dir).unwrap();
+            let cfg = ModelConfig::read(&dir).unwrap().0;
             assert_eq!(cfg.platform, "tensorrt_plan");
             assert_eq!(cfg.max_batch_size, 8);
             assert_eq!(cfg.instance_group[0].count, 2);
@@ -323,10 +357,44 @@ instance_group [
 
             let unnamed = tmp_model("folder_c", "max_batch_size: 8\n");
             assert_eq!(
-                ModelConfig::read(&unnamed).unwrap().name,
+                ModelConfig::read(&unnamed).unwrap().0.name,
                 "folder_c",
                 "an empty name takes the folder's name"
             );
+        }
+
+        #[test]
+        fn backend_sets_the_platform_when_they_agree() {
+            for (folder, config, platform) in [
+                (
+                    "backend_ort",
+                    "backend: \"onnxruntime\"",
+                    "onnxruntime_onnx",
+                ),
+                ("backend_trt", "backend: \"tensorrt\"", "tensorrt_plan"),
+                (
+                    "backend_both",
+                    "backend: \"onnxruntime\" platform: \"onnxruntime_onnx\"",
+                    "onnxruntime_onnx",
+                ),
+            ] {
+                let dir = tmp_model(folder, config);
+                assert_eq!(ModelConfig::read(&dir).unwrap().0.platform, platform);
+            }
+        }
+
+        #[test]
+        fn a_contradicting_or_unknown_backend_is_an_error() {
+            let both = tmp_model(
+                "backend_conflict",
+                "backend: \"onnxruntime\" platform: \"tensorrt_plan\"",
+            );
+            let err = ModelConfig::read(&both).unwrap_err();
+            assert!(err.contains("contradicts"), "{err}");
+
+            let unknown = tmp_model("backend_python", "backend: \"python\"");
+            let err = ModelConfig::read(&unknown).unwrap_err();
+            assert!(err.contains("\"python\""), "{err}");
         }
     }
 
