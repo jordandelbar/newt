@@ -72,6 +72,8 @@ async fn metrics_endpoint_serves_prometheus_text() {
 #[case::ok("/v2/models/mobilenet/infer", infer_body("input"), 200)]
 #[case::malformed("/v2/models/mobilenet/infer", r#"{"inputs":[]}"#.to_string(), 400)]
 #[case::unknown_model("/v2/models/nope/infer", infer_body("input"), 404)]
+#[case::versioned("/v2/models/mobilenet/versions/1/infer", infer_body("input"), 200)]
+#[case::other_version("/v2/models/mobilenet/versions/2/infer", infer_body("input"), 404)]
 #[tokio::test(flavor = "multi_thread")]
 async fn each_infer_status_is_counted_once(
     #[case] path: &str,
