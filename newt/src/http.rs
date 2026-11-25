@@ -16,13 +16,22 @@ pub(crate) fn app(state: AppState, max_request_bytes: usize) -> axum::Router {
     use axum::routing::{get, post};
     axum::Router::new()
         .route("/v2/models/{name}/infer", post(model_infer))
+        .route(
+            "/v2/models/{name}/versions/{version}/infer",
+            post(model_infer),
+        )
         .layer(axum::middleware::from_fn(crate::metrics::count_requests))
         .route("/metrics", get(crate::metrics::metrics))
         .route("/v2", get(server_metadata))
         .route("/v2/health/live", get(live))
         .route("/v2/health/ready", get(ready))
         .route("/v2/models/{name}", get(model_metadata))
+        .route("/v2/models/{name}/versions/{version}", get(model_metadata))
         .route("/v2/models/{name}/ready", get(model_ready))
+        .route(
+            "/v2/models/{name}/versions/{version}/ready",
+            get(model_ready),
+        )
         .route("/v2/repository/index", post(repository_index))
         .route("/v2/repository/models/{name}/load", post(repository_load))
         .route(
@@ -31,6 +40,13 @@ pub(crate) fn app(state: AppState, max_request_bytes: usize) -> axum::Router {
         )
         .layer(axum::extract::DefaultBodyLimit::max(max_request_bytes))
         .with_state(state)
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct ModelPath {
+    name: String,
+    #[serde(default)]
+    version: String,
 }
 
 pub(crate) async fn ready(
@@ -58,9 +74,9 @@ pub(crate) async fn server_metadata() -> axum::Json<ServerMetadata> {
 
 pub(crate) async fn model_metadata(
     axum::extract::State(state): axum::extract::State<AppState>,
-    axum::extract::Path(name): axum::extract::Path<String>,
+    axum::extract::Path(path): axum::extract::Path<ModelPath>,
 ) -> Result<axum::Json<ModelMetadata>, InferError> {
-    let model = state.models.find(&name, "")?;
+    let model = state.models.find(&path.name, &path.version)?;
     let info = model.ready_info()?;
     Ok(axum::Json(ModelMetadata {
         name: model.name.clone(),
@@ -73,9 +89,9 @@ pub(crate) async fn model_metadata(
 
 pub(crate) async fn model_ready(
     state: axum::extract::State<AppState>,
-    axum::extract::Path(name): axum::extract::Path<String>,
+    axum::extract::Path(path): axum::extract::Path<ModelPath>,
 ) -> Result<StatusCode, InferError> {
-    let model = state.models.find(&name, "")?;
+    let model = state.models.find(&path.name, &path.version)?;
     if model.ready_info().is_ok() {
         Ok(StatusCode::OK)
     } else {
@@ -112,25 +128,25 @@ impl axum::response::IntoResponse for InferError {
 
 pub(crate) async fn model_infer(
     axum::extract::State(app_state): axum::extract::State<AppState>,
-    axum::extract::Path(name): axum::extract::Path<String>,
+    axum::extract::Path(path): axum::extract::Path<ModelPath>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<response::InferResponse, InferError> {
     use tracing::Instrument as _;
-    let span = tracing::info_span!("infer", model = %name);
-    infer(app_state, &name, headers, body)
+    let span = tracing::info_span!("infer", model = %path.name);
+    infer(app_state, &path, headers, body)
         .instrument(span.clone())
         .await
-        .inspect_err(|error| span.in_scope(|| error.log(&name)))
+        .inspect_err(|error| span.in_scope(|| error.log(&path.name)))
 }
 
 async fn infer(
     app_state: AppState,
-    name: &str,
+    path: &ModelPath,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<response::InferResponse, InferError> {
-    let model = app_state.models.find(name, "")?;
+    let model = app_state.models.find(&path.name, &path.version)?;
     let info = model.ready_info()?;
     let request = InferRequest::from_wire(
         WireRequest::parse(&headers, body)?,
@@ -1085,6 +1101,83 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             let body = bytes(response).await;
             assert_eq!(from_le_bytes(&body[body.len() - 40..]), probs);
+        }
+    }
+
+    mod versioned_routes {
+        use super::{get, json, post};
+        use crate::AppState;
+        use crate::model::{Load, Model, ModelInfo};
+        use axum::http::StatusCode;
+        use rstest::rstest;
+        use serde_json::json;
+
+        const IMAGE: usize = 3 * 224 * 224;
+
+        fn request() -> String {
+            json!({
+                "inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}],
+            })
+            .to_string()
+        }
+
+        #[rstest]
+        #[case::metadata_other("GET", "/v2/models/resnet/versions/2", StatusCode::NOT_FOUND)]
+        #[case::ready_other("GET", "/v2/models/resnet/versions/2/ready", StatusCode::NOT_FOUND)]
+        #[case::infer_other("POST", "/v2/models/resnet/versions/2/infer", StatusCode::NOT_FOUND)]
+        #[case::metadata_nan("GET", "/v2/models/resnet/versions/abc", StatusCode::BAD_REQUEST)]
+        #[case::ready_nan("GET", "/v2/models/resnet/versions/abc/ready", StatusCode::BAD_REQUEST)]
+        #[case::infer_nan(
+            "POST",
+            "/v2/models/resnet/versions/abc/infer",
+            StatusCode::BAD_REQUEST
+        )]
+        #[tokio::test]
+        async fn a_version_that_is_not_loaded_is_refused_before_queueing(
+            #[case] method: &str,
+            #[case] path: &str,
+            #[case] expected: StatusCode,
+        ) {
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+
+            let response = match method {
+                "GET" => get(state, path).await,
+                _ => post(state, path, request()).await,
+            };
+
+            assert_eq!(response.status(), expected);
+            let wanted = match expected {
+                StatusCode::NOT_FOUND => "model resnet has no version 2",
+                _ => "model version \"abc\" is not a number",
+            };
+            assert_eq!(json(response).await["error"], wanted);
+            assert!(jobs.try_recv().is_err(), "the request was queued");
+        }
+
+        #[tokio::test]
+        async fn the_loaded_version_is_served_on_every_route() {
+            let (model, mut jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![vec![0.0; 1000]],
+                    }))
+                    .unwrap();
+            });
+
+            let metadata = get(state.clone(), "/v2/models/resnet/versions/1").await;
+            let ready = get(state.clone(), "/v2/models/resnet/versions/1/ready").await;
+            let infer = post(state, "/v2/models/resnet/versions/1/infer", request()).await;
+
+            worker.await.unwrap();
+            assert_eq!(metadata.status(), StatusCode::OK);
+            assert_eq!(json(metadata).await["versions"], json!(["1"]));
+            assert_eq!(ready.status(), StatusCode::OK);
+            assert_eq!(infer.status(), StatusCode::OK);
+            assert_eq!(json(infer).await["model_version"], "1");
         }
     }
 
