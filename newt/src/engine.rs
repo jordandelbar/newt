@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, oneshot::Sender};
+use tokio::sync::{
+    mpsc,
+    oneshot::{self, Sender},
+};
 
 use crate::{backend::ModelInstance, metrics::METRICS, tensor::Tensor};
 
@@ -117,8 +120,20 @@ pub async fn batcher(
         let mut seats_filled = batch[0].tensor.batch_size();
 
         while seats_filled < max_batch {
-            match tokio::time::timeout_at(deadline.into(), job_rx.recv()).await {
-                Ok(Some(mut job)) => {
+            let next: Option<Job> = if std::time::Instant::now() >= deadline {
+                match job_rx.try_recv() {
+                    Ok(job) => Some(job),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => None,
+                }
+            } else {
+                match tokio::time::timeout_at(deadline.into(), job_rx.recv()).await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                }
+            };
+            match next {
+                Some(mut job) => {
                     job.start_batch();
                     let tensor_batch_size = job.tensor.batch_size();
                     if seats_filled + tensor_batch_size <= max_batch {
@@ -129,11 +144,10 @@ pub async fn batcher(
                         break;
                     }
                 }
-                Ok(None) => {
+                None => {
                     let _ = batch_tx.send(batch).await;
                     return;
                 }
-                Err(_) => break,
             };
         }
 
@@ -466,6 +480,35 @@ mod tests {
             assert_eq!(batch[0].tensor, Tensor::from_f32(&[7.0], vec![1, 1]));
             drop(tx);
             timeout(LIMIT, task).await.unwrap().unwrap();
+        }
+
+        async fn median_overshoot(delay: Duration) -> Duration {
+            let (tx, rx) = mpsc::channel(1);
+            let (out, mut batches) = mpsc::channel(1);
+            let task = tokio::spawn(batcher(rx, out, delay, 8));
+            let mut overshoots = Vec::new();
+            for _ in 0..51 {
+                let (job, _reply) = job(0.0);
+                let admitted = job.admission_timestamp;
+                tx.send(job).await.unwrap();
+                timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
+                overshoots.push(admitted.elapsed().saturating_sub(delay));
+            }
+            drop(tx);
+            timeout(LIMIT, task).await.unwrap().unwrap();
+            overshoots.sort();
+            overshoots[overshoots.len() / 2]
+        }
+
+        #[tokio::test]
+        async fn lone_job_is_not_held_past_its_delay() {
+            for delay in [Duration::ZERO, Duration::from_micros(2500)] {
+                let overshoot = median_overshoot(delay).await;
+                assert!(
+                    overshoot < Duration::from_micros(100),
+                    "delay {delay:?} overshot by {overshoot:?}"
+                );
+            }
         }
 
         #[tokio::test]
