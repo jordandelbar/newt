@@ -3,6 +3,7 @@ use std::time::Duration;
 use crate::engine::{Error, InferError, Job, batcher, gpu_worker};
 use crate::grpc::proto::{ModelConfig, ModelQueuePolicy, model_config::SchedulingChoice};
 use crate::repository::ModelEntry;
+use crate::tensor::DataType;
 
 pub struct Pipeline {
     batcher: std::thread::JoinHandle<()>,
@@ -118,7 +119,7 @@ fn request_timeout(config: &ModelConfig) -> Option<Duration> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TensorInfo {
     pub name: String,
-    pub datatype: String,
+    pub datatype: DataType,
     pub shape: Vec<i64>,
 }
 
@@ -276,7 +277,7 @@ impl ModelInfo {
     pub(crate) fn resnet() -> Self {
         let tensor = |name: &str, shape: &[i64]| TensorInfo {
             name: name.to_string(),
-            datatype: "FP32".to_string(),
+            datatype: DataType::Fp32,
             shape: shape.to_vec(),
         };
         ModelInfo {
@@ -289,7 +290,7 @@ impl ModelInfo {
     pub(crate) fn resnet_multi() -> Self {
         let tensor = |name: &str, shape: &[i64]| TensorInfo {
             name: name.to_string(),
-            datatype: "FP32".to_string(),
+            datatype: DataType::Fp32,
             shape: shape.to_vec(),
         };
         ModelInfo {
@@ -305,7 +306,7 @@ impl ModelInfo {
     pub(crate) fn mnist() -> Self {
         let tensor = |name: &str, shape: &[i64]| TensorInfo {
             name: name.to_string(),
-            datatype: "FP32".to_string(),
+            datatype: DataType::Fp32,
             shape: shape.to_vec(),
         };
         ModelInfo {
@@ -319,12 +320,13 @@ impl ModelInfo {
 mod tests {
     mod from_lists {
         use crate::model::{ModelInfo, TensorInfo};
+        use crate::tensor::DataType;
         use rstest::rstest;
 
         fn tensor(name: &str, shape: &[i64]) -> TensorInfo {
             TensorInfo {
                 name: name.to_string(),
-                datatype: "FP32".to_string(),
+                datatype: DataType::Fp32,
                 shape: shape.to_vec(),
             }
         }

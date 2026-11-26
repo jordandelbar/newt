@@ -407,9 +407,7 @@ mod tests {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), vec![0.0; IMAGE]);
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput {
-                        tensors: vec![reply],
-                    }))
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
             });
             let request = json!({
@@ -444,9 +442,7 @@ mod tests {
                 assert_eq!(job.tensor.batch_size(), 2);
                 assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput {
-                        tensors: vec![reply],
-                    }))
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
             });
             let request = json!({
@@ -470,9 +466,9 @@ mod tests {
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput {
-                        tensors: vec![vec![0.0; 1000]],
-                    }))
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![
+                        vec![0.0; 1000],
+                    ])))
                     .unwrap();
             });
 
@@ -493,9 +489,9 @@ mod tests {
                 for job in [second, first] {
                     let tag = job.tensor.f32s().next().unwrap();
                     job.reply
-                        .send(Ok(crate::engine::InferenceOutput {
-                            tensors: vec![vec![tag; 1000]],
-                        }))
+                        .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![
+                            vec![tag; 1000],
+                        ])))
                         .unwrap();
                 }
             });
@@ -685,9 +681,9 @@ mod tests {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput {
-                        tensors: vec![vec![0.0; 1000]],
-                    }))
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![
+                        vec![0.0; 1000],
+                    ])))
                     .unwrap();
             });
             let request = binary_request(
@@ -715,9 +711,7 @@ mod tests {
                 assert_eq!(job.tensor.batch_size(), 2);
                 assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput {
-                        tensors: vec![reply],
-                    }))
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
             });
             let head = json!({
@@ -848,9 +842,7 @@ mod tests {
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput {
-                        tensors: vec![reply],
-                    }))
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
             });
 
@@ -901,9 +893,9 @@ mod tests {
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput {
-                        tensors: vec![vec![0.0; 1000]],
-                    }))
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![
+                        vec![0.0; 1000],
+                    ])))
                     .unwrap();
             });
 
@@ -949,9 +941,9 @@ mod tests {
             let worker = tokio::spawn(async move {
                 let job = mobilenet_jobs.recv().await.unwrap();
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput {
-                        tensors: vec![vec![0.0; 1000]],
-                    }))
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![
+                        vec![0.0; 1000],
+                    ])))
                     .unwrap();
             });
             let request = json!({
@@ -1028,9 +1020,7 @@ mod tests {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.tensor.f32s().count(), 784);
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput {
-                        tensors: vec![reply],
-                    }))
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
             });
             let request = json!({
@@ -1079,9 +1069,7 @@ mod tests {
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput {
-                        tensors: vec![reply],
-                    }))
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
             });
             let head = json!({
@@ -1162,9 +1150,9 @@ mod tests {
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput {
-                        tensors: vec![vec![0.0; 1000]],
-                    }))
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![
+                        vec![0.0; 1000],
+                    ])))
                     .unwrap();
             });
 
@@ -1287,7 +1275,7 @@ mod tests {
                     let tensors = vec![marker("logits"), marker("probs"), marker("embedding")];
                     let _ = job
                         .reply
-                        .send(Ok(crate::engine::InferenceOutput { tensors }));
+                        .send(Ok(crate::engine::InferenceOutput::from_f32s(tensors)));
                 }
             });
             AppState::with(vec![model])

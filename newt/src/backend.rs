@@ -1,4 +1,4 @@
-use crate::engine::{Error, InferenceOutput, OutputTensor};
+use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
 use crate::tensor::Tensor;
 
@@ -32,7 +32,9 @@ pub fn pack_inputs(
     let batch_size: usize = inputs.iter().map(|tensor| tensor.batch_size()).sum();
     buffer.clear();
     for input in inputs {
-        if input.as_bytes().len() != input.batch_size() * 4 * expected.item_len() {
+        if input.as_bytes().len()
+            != input.batch_size() * expected.datatype.size() * expected.item_len()
+        {
             return Err("input size is incorrect".to_string());
         }
         buffer.extend(input.f32s());
@@ -46,7 +48,7 @@ pub fn split_outputs(
     expected: &TensorInfo,
     batched_outputs: &[f32],
     batch_sizes: &[usize],
-) -> Result<Vec<OutputTensor>, Error> {
+) -> Result<Vec<Tensor>, Error> {
     if batch_sizes.is_empty() {
         return Err("batch size is zero".to_string());
     }
@@ -57,7 +59,12 @@ pub fn split_outputs(
     let mut offset = 0;
     for &batch_size in batch_sizes {
         let length = batch_size * expected.item_len();
-        outputs.push(batched_outputs[offset..offset + length].to_vec());
+        let mut shape = vec![batch_size];
+        shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
+        outputs.push(Tensor::from_f32(
+            &batched_outputs[offset..offset + length],
+            shape,
+        ));
         offset += length;
     }
     Ok(outputs)
@@ -211,19 +218,19 @@ mod tests {
 
         use crate::backend::split_outputs;
         use crate::model::{ModelInfo, TensorInfo};
+        use crate::tensor::Tensor;
         use rstest::rstest;
 
         #[test]
         fn single_image_keeps_its_thousand_scores() {
             let scores: Vec<f32> = (0..1000).map(|value| value as f32).collect();
-            let expected = scores.clone();
             let outputs = split_outputs(
                 &crate::model::ModelInfo::resnet().outputs.remove(0),
                 &scores,
                 &[1],
             )
             .unwrap();
-            assert_eq!(outputs, vec![expected]);
+            assert_eq!(outputs, vec![Tensor::from_f32(&scores, vec![1, 1000])]);
         }
 
         #[test]
@@ -236,7 +243,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(outputs.len(), 3);
-            for (row, scores) in outputs.iter().enumerate() {
+            for (row, tensor) in outputs.iter().enumerate() {
+                assert_eq!(tensor.batch_size(), 1);
+                let scores: Vec<f32> = tensor.f32s().collect();
                 assert_eq!(scores.len(), 1000);
                 for (column, &score) in scores.iter().enumerate() {
                     assert_eq!(score, (row * 1000 + column) as f32);
@@ -254,8 +263,8 @@ mod tests {
             assert_eq!(
                 outputs,
                 vec![
-                    (0..10).map(|v| v as f32).collect::<Vec<_>>(),
-                    (10..20).map(|v| v as f32).collect()
+                    Tensor::from_f32(&scores[..10], vec![1, 10]),
+                    Tensor::from_f32(&scores[10..], vec![1, 10]),
                 ]
             );
         }
@@ -270,8 +279,8 @@ mod tests {
             assert_eq!(
                 outputs,
                 vec![
-                    (0..20).map(|v| v as f32).collect::<Vec<_>>(),
-                    (20..30).map(|v| v as f32).collect()
+                    Tensor::from_f32(&scores[..20], vec![2, 10]),
+                    Tensor::from_f32(&scores[20..], vec![1, 10]),
                 ]
             );
         }

@@ -1,6 +1,6 @@
 use crate::engine::InferError;
 use crate::model::TensorInfo;
-use crate::tensor::Tensor;
+use crate::tensor::{DataType, Tensor};
 use bytes::Bytes;
 
 pub(crate) fn single_input<T>(inputs: Vec<T>) -> Result<T, InferError> {
@@ -25,10 +25,10 @@ pub(crate) fn check_input(
             expected.name
         )));
     }
-    if datatype != expected.datatype {
+    if DataType::parse(datatype) != Some(expected.datatype) {
         return Err(InferError::BadRequest(format!(
             "expected datatype {}, got {datatype}",
-            expected.datatype
+            expected.datatype.as_str()
         )));
     }
     let Some((&batch_size, rest)) = shape.split_first() else {
@@ -59,7 +59,7 @@ pub(crate) fn check_raw_input(
     raw: Bytes,
     batch_size: usize,
 ) -> Result<Tensor, InferError> {
-    let input_bytes = batch_size * 4 * expected.item_len();
+    let input_bytes = batch_size * expected.datatype.size() * expected.item_len();
     if raw.len() != input_bytes {
         return Err(InferError::BadRequest(format!(
             "input byte size mismatch for input '{}', expected {input_bytes}, got {}",
@@ -69,7 +69,7 @@ pub(crate) fn check_raw_input(
     }
     let mut shape = vec![batch_size];
     shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
-    Ok(Tensor::from_bytes(raw, shape))
+    Ok(Tensor::from_bytes(raw, shape, expected.datatype))
 }
 
 pub(crate) fn check_json_input(

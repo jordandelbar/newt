@@ -7,13 +7,26 @@ use tokio::sync::{
 
 use crate::{backend::ModelInstance, metrics::METRICS, tensor::Tensor};
 
-pub(crate) type OutputTensor = Vec<f32>;
+pub(crate) type OutputTensor = Tensor;
 pub(crate) type Error = String;
 type Batch = Vec<Job>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InferenceOutput {
     pub(crate) tensors: Vec<OutputTensor>,
+}
+
+#[cfg(test)]
+impl InferenceOutput {
+    /// Test helper: one FP32 output per list, each shaped `[1, len]`.
+    pub(crate) fn from_f32s(outputs: Vec<Vec<f32>>) -> Self {
+        Self {
+            tensors: outputs
+                .iter()
+                .map(|values| Tensor::from_f32(values, vec![1, values.len()]))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -393,9 +406,7 @@ mod tests {
                 ));
                 Ok(inputs
                     .into_iter()
-                    .map(|tensor| InferenceOutput {
-                        tensors: vec![tensor.f32s().collect()],
-                    })
+                    .map(|tensor| InferenceOutput::from_f32s(vec![tensor.f32s().collect()]))
                     .collect())
             }),
         );
@@ -831,9 +842,7 @@ mod tests {
                 let add = self.calls as f32;
                 Ok(inputs
                     .into_iter()
-                    .map(|t| InferenceOutput {
-                        tensors: vec![t.f32s().map(|v| v + add).collect()],
-                    })
+                    .map(|t| InferenceOutput::from_f32s(vec![t.f32s().map(|v| v + add).collect()]))
                     .collect())
             }
         }
@@ -857,9 +866,7 @@ mod tests {
             for (value, reply) in replies.into_iter().rev() {
                 assert_eq!(
                     timeout(LIMIT, reply).await.unwrap().unwrap().unwrap(),
-                    InferenceOutput {
-                        tensors: vec![vec![value]]
-                    }
+                    InferenceOutput::from_f32s(vec![vec![value]])
                 );
             }
             join_worker(worker).await;
@@ -898,9 +905,7 @@ mod tests {
                         .try_recv()
                         .expect("worker signalled before replying")
                         .unwrap(),
-                    InferenceOutput {
-                        tensors: vec![vec![value]]
-                    }
+                    InferenceOutput::from_f32s(vec![vec![value]])
                 );
             }
             drop(batches);
@@ -941,15 +946,11 @@ mod tests {
                 }
                 assert_eq!(
                     first_reply.await.unwrap().unwrap(),
-                    InferenceOutput {
-                        tensors: vec![vec![1001.0]]
-                    }
+                    InferenceOutput::from_f32s(vec![vec![1001.0]])
                 );
                 assert_eq!(
                     second_reply.await.unwrap().unwrap(),
-                    InferenceOutput {
-                        tensors: vec![vec![2002.0]]
-                    }
+                    InferenceOutput::from_f32s(vec![vec![2002.0]])
                 );
             })
             .await
@@ -1004,15 +1005,11 @@ mod tests {
             timeout(SKIP_LIMIT, async {
                 assert_eq!(
                     first_reply.await.unwrap().unwrap(),
-                    InferenceOutput {
-                        tensors: vec![vec![1001.0]]
-                    }
+                    InferenceOutput::from_f32s(vec![vec![1001.0]])
                 );
                 assert_eq!(
                     second_reply.await.unwrap().unwrap(),
-                    InferenceOutput {
-                        tensors: vec![vec![2002.0]]
-                    }
+                    InferenceOutput::from_f32s(vec![vec![2002.0]])
                 );
             })
             .await
@@ -1040,9 +1037,7 @@ mod tests {
             batches.send(vec![request]).await.unwrap();
             assert_eq!(
                 timeout(SKIP_LIMIT, reply).await.unwrap().unwrap().unwrap(),
-                InferenceOutput {
-                    tensors: vec![vec![42.0]]
-                }
+                InferenceOutput::from_f32s(vec![vec![42.0]])
             );
             drop(batches);
             join_worker(worker).await;
@@ -1074,9 +1069,7 @@ mod tests {
                     let out = timeout(LIMIT, reply).await.unwrap().unwrap().unwrap();
                     assert_eq!(
                         out,
-                        InferenceOutput {
-                            tensors: vec![vec![value as f32 + call as f32]]
-                        },
+                        InferenceOutput::from_f32s(vec![vec![value as f32 + call as f32]]),
                         "batch {call}, job {value}"
                     );
                 }
@@ -1101,10 +1094,10 @@ mod tests {
                         } else {
                             Ok(inputs
                                 .into_iter()
-                                .map(|tensor| InferenceOutput {
-                                    tensors: vec![
+                                .map(|tensor| {
+                                    InferenceOutput::from_f32s(vec![
                                         tensor.f32s().map(|value| value + 100.0).collect(),
-                                    ],
+                                    ])
                                 })
                                 .collect())
                         }
@@ -1133,9 +1126,7 @@ mod tests {
                     } else {
                         assert_eq!(
                             result,
-                            Ok(InferenceOutput {
-                                tensors: vec![vec![value as f32 + 100.0]]
-                            })
+                            Ok(InferenceOutput::from_f32s(vec![vec![value as f32 + 100.0]]))
                         );
                     }
                 }
@@ -1253,9 +1244,7 @@ mod tests {
             for (value, reply) in replies {
                 assert_eq!(
                     timeout(LIMIT, reply).await.unwrap().unwrap().unwrap(),
-                    InferenceOutput {
-                        tensors: vec![vec![value]]
-                    }
+                    InferenceOutput::from_f32s(vec![vec![value]])
                 );
             }
             timeout(LIMIT, task).await.unwrap().unwrap();
@@ -1331,9 +1320,7 @@ mod tests {
             for (value, reply) in live_replies {
                 assert_eq!(
                     reply.await.unwrap().unwrap(),
-                    InferenceOutput {
-                        tensors: vec![vec![value]]
-                    }
+                    InferenceOutput::from_f32s(vec![vec![value]])
                 );
             }
         }
@@ -1350,9 +1337,7 @@ mod tests {
                 let job = jobs.recv().await.unwrap();
                 let doubled = job.tensor.f32s().map(|v| v * 2.0).collect();
                 job.reply
-                    .send(Ok(InferenceOutput {
-                        tensors: vec![doubled],
-                    }))
+                    .send(Ok(InferenceOutput::from_f32s(vec![doubled])))
                     .unwrap();
             });
 
@@ -1365,9 +1350,7 @@ mod tests {
 
             assert_eq!(
                 result.unwrap(),
-                InferenceOutput {
-                    tensors: vec![vec![2.0, 4.0]]
-                }
+                InferenceOutput::from_f32s(vec![vec![2.0, 4.0]])
             );
         }
 
@@ -1400,7 +1383,7 @@ mod tests {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.deadline, None);
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                let _ = job.reply.send(Ok(InferenceOutput { tensors: vec![] }));
+                let _ = job.reply.send(Ok(InferenceOutput::from_f32s(vec![])));
             });
 
             let result = submit(&job_tx, Tensor::from_f32(&[1.0], vec![1, 1]), None).await;
