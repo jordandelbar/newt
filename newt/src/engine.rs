@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, oneshot::Sender};
+use tokio::sync::{
+    mpsc,
+    oneshot::{self, Sender},
+};
 
 use crate::{backend::ModelInstance, metrics::METRICS, tensor::Tensor};
 
@@ -87,7 +90,9 @@ impl Job {
     }
 }
 
-pub async fn batcher(
+const POLL: Duration = Duration::from_micros(50);
+
+pub fn batcher(
     mut job_rx: mpsc::Receiver<Job>,
     mut ready_rx: mpsc::Receiver<()>,
     batch_tx: mpsc::Sender<Batch>,
@@ -97,12 +102,12 @@ pub async fn batcher(
     let mut leftover: Option<Job> = None;
 
     loop {
-        if ready_rx.recv().await.is_none() {
+        if ready_rx.blocking_recv().is_none() {
             return;
         };
         let first = match leftover.take() {
             Some(job) => Some(job),
-            None => job_rx.recv().await,
+            None => job_rx.blocking_recv(),
         };
 
         let (mut batch, deadline) = match first {
@@ -117,8 +122,20 @@ pub async fn batcher(
         let mut seats_filled = batch[0].tensor.batch_size();
 
         while seats_filled < max_batch {
-            match tokio::time::timeout_at(deadline.into(), job_rx.recv()).await {
-                Ok(Some(mut job)) => {
+            let next: Option<Job> = match job_rx.try_recv() {
+                Ok(job) => Some(job),
+                Err(mpsc::error::TryRecvError::Disconnected) => None,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(POLL.min(deadline - now));
+                    continue;
+                }
+            };
+            match next {
+                Some(mut job) => {
                     job.start_batch();
                     let tensor_batch_size = job.tensor.batch_size();
                     if seats_filled + tensor_batch_size <= max_batch {
@@ -129,15 +146,14 @@ pub async fn batcher(
                         break;
                     }
                 }
-                Ok(None) => {
-                    let _ = batch_tx.send(batch).await;
+                None => {
+                    let _ = batch_tx.blocking_send(batch);
                     return;
                 }
-                Err(_) => break,
             };
         }
 
-        if batch_tx.send(batch).await.is_err() {
+        if batch_tx.blocking_send(batch).is_err() {
             return;
         };
     }
@@ -400,7 +416,11 @@ mod tests {
         ) {
             let (ready_tx, ready_rx) = mpsc::channel(1);
             let readiness = tokio::spawn(async move { while ready_tx.send(()).await.is_ok() {} });
-            server_batcher(input, ready_rx, output, delay, size).await;
+            tokio::task::spawn_blocking(move || {
+                server_batcher(input, ready_rx, output, delay, size)
+            })
+            .await
+            .unwrap();
             readiness.await.unwrap();
         }
 
@@ -417,7 +437,9 @@ mod tests {
                 let (jobs, input) = mpsc::channel(capacity);
                 let (ready, signals) = mpsc::channel(1);
                 let (output, batches) = mpsc::channel(1);
-                let task = tokio::spawn(server_batcher(input, signals, output, delay, size));
+                let task = tokio::task::spawn_blocking(move || {
+                    server_batcher(input, signals, output, delay, size)
+                });
                 Self {
                     jobs,
                     ready,
@@ -466,6 +488,35 @@ mod tests {
             assert_eq!(batch[0].tensor, Tensor::from_f32(&[7.0], vec![1, 1]));
             drop(tx);
             timeout(LIMIT, task).await.unwrap().unwrap();
+        }
+
+        async fn median_overshoot(delay: Duration) -> Duration {
+            let (tx, rx) = mpsc::channel(1);
+            let (out, mut batches) = mpsc::channel(1);
+            let task = tokio::spawn(batcher(rx, out, delay, 8));
+            let mut overshoots = Vec::new();
+            for _ in 0..51 {
+                let (job, _reply) = job(0.0);
+                let admitted = job.admission_timestamp;
+                tx.send(job).await.unwrap();
+                timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
+                overshoots.push(admitted.elapsed().saturating_sub(delay));
+            }
+            drop(tx);
+            timeout(LIMIT, task).await.unwrap().unwrap();
+            overshoots.sort();
+            overshoots[overshoots.len() / 2]
+        }
+
+        #[tokio::test]
+        async fn lone_job_is_not_held_past_its_delay() {
+            for delay in [Duration::ZERO, Duration::from_micros(2500)] {
+                let overshoot = median_overshoot(delay).await;
+                assert!(
+                    overshoot < Duration::from_micros(100),
+                    "delay {delay:?} overshot by {overshoot:?}"
+                );
+            }
         }
 
         #[tokio::test]
@@ -1137,11 +1188,19 @@ mod tests {
                 tracing_subscriber::registry().with(Recorder(events.clone())),
             );
             let _guard = tracing::dispatcher::set_default(&dispatch);
+            // Tracing remembers, per span, whether anyone listens. With one subscriber it asks
+            // only the first thread to create that span. If that is another test's thread, the
+            // answer is "no one" and our spans vanish. A second subscriber makes it ask all.
+            let _second = tracing::Dispatch::new(tracing_subscriber::registry());
 
             let (jobs, input) = mpsc::channel(1);
             let (output, batches) = mpsc::channel(1);
             let (ready, signals) = mpsc::channel(1);
-            let task = tokio::spawn(batcher(input, signals, output, Duration::ZERO, 1));
+            let batcher_dispatch = dispatch.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                let _guard = tracing::dispatcher::set_default(&batcher_dispatch);
+                batcher(input, signals, output, Duration::ZERO, 1)
+            });
             let worker = std::thread::spawn(move || {
                 let _guard = tracing::dispatcher::set_default(&dispatch);
                 fake_gpu_worker(batches, ready)
@@ -1187,13 +1246,9 @@ mod tests {
                 replies.push((value as f32, reply));
             }
             drop(jobs);
-            let task = tokio::spawn(batcher(
-                input,
-                signals,
-                output,
-                Duration::from_millis(10),
-                3,
-            ));
+            let task = tokio::task::spawn_blocking(move || {
+                batcher(input, signals, output, Duration::from_millis(10), 3)
+            });
             let worker = std::thread::spawn(move || fake_gpu_worker(batches, ready));
             for (value, reply) in replies {
                 assert_eq!(
@@ -1216,13 +1271,9 @@ mod tests {
             request.deadline = Some(std::time::Instant::now() + Duration::from_millis(50));
             jobs.try_send(request).unwrap();
             drop(jobs);
-            let task = tokio::spawn(batcher(
-                input,
-                signals,
-                output,
-                Duration::from_millis(10),
-                1,
-            ));
+            let task = tokio::task::spawn_blocking(move || {
+                batcher(input, signals, output, Duration::from_millis(10), 1)
+            });
             // No worker exists yet, so the job stays in the front queue past its deadline.
             sleep(Duration::from_millis(100)).await;
             let worker = std::thread::spawn(move || fake_gpu_worker(batches, ready));
@@ -1263,7 +1314,9 @@ mod tests {
             }
             drop(jobs);
             // A long collection delay ensures closure, not a timer, flushes the tail.
-            let task = tokio::spawn(batcher(input, signals, output, Duration::from_secs(30), 3));
+            let task = tokio::task::spawn_blocking(move || {
+                batcher(input, signals, output, Duration::from_secs(30), 3)
+            });
             let worker = std::thread::spawn(move || fake_gpu_worker(batches, ready));
 
             timeout(LIMIT, task)

@@ -5,16 +5,15 @@ use crate::grpc::proto::{ModelConfig, ModelQueuePolicy, model_config::Scheduling
 use crate::repository::ModelEntry;
 
 pub struct Pipeline {
-    batcher: tokio::task::JoinHandle<()>,
+    batcher: std::thread::JoinHandle<()>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Pipeline {
     pub async fn join(self) {
-        let _ = self.batcher.await;
-        let workers = self.workers;
+        let threads = std::iter::once(self.batcher).chain(self.workers);
         let _ = tokio::task::spawn_blocking(move || {
-            for worker in workers {
+            for worker in threads {
                 let _ = worker.join();
             }
         })
@@ -59,7 +58,8 @@ impl Model {
         let (job_tx, job_rx) = tokio::sync::mpsc::channel(queue_capacity(config));
         let (batch_tx, batch_rx) = tokio::sync::mpsc::channel(1);
         let (ready_tx, ready_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let batcher = tokio::spawn(batcher(job_rx, ready_rx, batch_tx, delay, max_batch));
+        let batcher =
+            std::thread::spawn(move || batcher(job_rx, ready_rx, batch_tx, delay, max_batch));
         let timeout = request_timeout(config);
 
         let model = Model {
@@ -174,10 +174,10 @@ fn exactly_one(tensors: Vec<TensorInfo>, kind: &str) -> Result<TensorInfo, Error
 
 #[cfg(test)]
 impl Pipeline {
-    /// Nothing to drain; needs a tokio runtime for the batcher handle.
+    /// Nothing to drain.
     pub(crate) fn stub() -> Pipeline {
         Pipeline {
-            batcher: tokio::spawn(async {}),
+            batcher: std::thread::spawn(|| {}),
             workers: Vec::new(),
         }
     }
