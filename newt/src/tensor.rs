@@ -2,12 +2,30 @@ use bytes::Bytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataType {
+    Bool,
+    Uint8,
+    Uint16,
+    Uint32,
+    Uint64,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
     Fp32,
 }
 
 impl DataType {
     pub(crate) fn parse(name: &str) -> Option<DataType> {
         match name {
+            "BOOL" => Some(DataType::Bool),
+            "UINT8" => Some(DataType::Uint8),
+            "INT8" => Some(DataType::Int8),
+            "UINT16" => Some(DataType::Uint16),
+            "INT16" => Some(DataType::Int16),
+            "UINT32" => Some(DataType::Uint32),
+            "INT32" => Some(DataType::Int32),
+            "UINT64" => Some(DataType::Uint64),
+            "INT64" => Some(DataType::Int64),
             "FP32" => Some(DataType::Fp32),
             _ => None,
         }
@@ -15,12 +33,30 @@ impl DataType {
 
     pub(crate) fn size(&self) -> usize {
         match self {
+            DataType::Bool => 1,
+            DataType::Uint8 => 1,
+            DataType::Int8 => 1,
+            DataType::Uint16 => 2,
+            DataType::Int16 => 2,
+            DataType::Uint32 => 4,
+            DataType::Int32 => 4,
+            DataType::Uint64 => 8,
+            DataType::Int64 => 8,
             DataType::Fp32 => 4,
         }
     }
 
     pub(crate) fn as_str(&self) -> &'static str {
         match self {
+            DataType::Bool => "BOOL",
+            DataType::Uint8 => "UINT8",
+            DataType::Int8 => "INT8",
+            DataType::Uint16 => "UINT16",
+            DataType::Int16 => "INT16",
+            DataType::Uint32 => "UINT32",
+            DataType::Int32 => "INT32",
+            DataType::Uint64 => "UINT64",
+            DataType::Int64 => "INT64",
             DataType::Fp32 => "FP32",
         }
     }
@@ -100,6 +136,41 @@ pub(crate) fn tensors(images: &[Vec<f32>]) -> Vec<Tensor> {
 mod tests {
     use super::{DataType, Tensor};
     use bytes::Bytes;
+
+    const ALL: [(DataType, &str, usize); 10] = [
+        (DataType::Bool, "BOOL", 1),
+        (DataType::Uint8, "UINT8", 1),
+        (DataType::Int8, "INT8", 1),
+        (DataType::Uint16, "UINT16", 2),
+        (DataType::Int16, "INT16", 2),
+        (DataType::Uint32, "UINT32", 4),
+        (DataType::Int32, "INT32", 4),
+        (DataType::Uint64, "UINT64", 8),
+        (DataType::Int64, "INT64", 8),
+        (DataType::Fp32, "FP32", 4),
+    ];
+
+    #[test]
+    fn every_datatype_parses_from_its_triton_name_and_back() {
+        for (datatype, name, _) in ALL {
+            assert_eq!(DataType::parse(name), Some(datatype), "{name}");
+            assert_eq!(datatype.as_str(), name);
+        }
+    }
+
+    #[test]
+    fn every_datatype_has_its_triton_byte_size() {
+        for (datatype, name, size) in ALL {
+            assert_eq!(datatype.size(), size, "{name}");
+        }
+    }
+
+    #[test]
+    fn names_outside_the_supported_set_do_not_parse() {
+        for name in ["FP16", "BF16", "FP64", "BYTES", "fp32", "INT128", ""] {
+            assert_eq!(DataType::parse(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn f32_values_survive_a_round_trip_bit_for_bit() {
