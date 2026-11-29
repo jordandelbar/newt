@@ -62,6 +62,16 @@ impl DataType {
     }
 }
 
+// FIXME: remove when per-type helper replaces it.
+pub(crate) fn f32_bytes(values: &[f32]) -> Bytes {
+    Bytes::from(
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Tensor {
     bytes: Bytes,
@@ -89,16 +99,7 @@ impl Tensor {
     }
 
     pub(crate) fn from_f32(values: &[f32], shape: Vec<usize>) -> Self {
-        Self::from_bytes(
-            Bytes::from(
-                values
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<u8>>(),
-            ),
-            shape,
-            DataType::Fp32,
-        )
+        Self::from_bytes(f32_bytes(values), shape, DataType::Fp32)
     }
 
     pub(crate) fn batch_size(&self) -> usize {

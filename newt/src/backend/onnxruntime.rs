@@ -1,7 +1,7 @@
 use super::{RunBatch, pack_inputs, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::ModelInfo;
-use crate::tensor::Tensor;
+use crate::tensor::{Tensor, f32_bytes};
 
 fn environment() -> ort::Result<ort::environment::Environment> {
     static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
@@ -64,7 +64,7 @@ impl RunBatch for OrtInstance {
                 .try_extract_tensor::<f32>()
                 .map_err(|e| e.to_string())?;
 
-            let slices = split_outputs(output_info, output_data, &batch_sizes)?;
+            let slices = split_outputs(output_info, f32_bytes(output_data), &batch_sizes)?;
 
             for (result, tensor) in results.iter_mut().zip(slices) {
                 result.tensors.push(tensor)

@@ -1,7 +1,7 @@
 use super::{RunBatch, pack_inputs, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::ModelInfo;
-use crate::tensor::Tensor;
+use crate::tensor::{Tensor, f32_bytes};
 use tract_onnx::prelude::tract_linalg::multithread::{Executor, set_default_executor};
 use tract_onnx::prelude::*;
 
@@ -54,7 +54,7 @@ impl RunBatch for TractInstance {
             let output_data = output_view
                 .as_slice()
                 .ok_or_else(|| format!("output {} is not contiguous", output_info.name))?;
-            let slices = split_outputs(output_info, output_data, &batch_sizes)?;
+            let slices = split_outputs(output_info, f32_bytes(output_data), &batch_sizes)?;
             for (result, tensor) in results.iter_mut().zip(slices) {
                 result.tensors.push(tensor);
             }

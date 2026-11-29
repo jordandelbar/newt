@@ -1,7 +1,7 @@
 use super::{ModelInstance, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
-use crate::tensor::{DataType, Tensor};
+use crate::tensor::{DataType, Tensor, f32_bytes};
 
 #[cfg(target_endian = "big")]
 compile_error!("the TensorRT backend assumes a little-endian host");
@@ -129,7 +129,7 @@ impl ModelInstance for TensorrtInstance {
             for (result, tensor) in
                 results
                     .iter_mut()
-                    .zip(split_outputs(output_info, data, &batch_sizes)?)
+                    .zip(split_outputs(output_info, f32_bytes(data), &batch_sizes)?)
             {
                 result.tensors.push(tensor);
             }
