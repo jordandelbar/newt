@@ -1,5 +1,7 @@
 use crate::engine::Error;
 use crate::model::{ModelInfo, TensorInfo};
+use crate::tensor::DataType;
+use pb::tensor_proto::DataType as Onnx;
 use prost::Message;
 
 mod pb {
@@ -29,6 +31,25 @@ pub fn read_model_info(path: &str) -> Result<ModelInfo, Error> {
     ModelInfo::from_lists(inputs, outputs)
 }
 
+fn datatype(elem_type: Option<i32>) -> Result<DataType, Error> {
+    let onnx = elem_type
+        .and_then(|n| Onnx::try_from(n).ok())
+        .ok_or("unknown datatype")?;
+    Ok(match onnx {
+        Onnx::Bool => DataType::Bool,
+        Onnx::Uint8 => DataType::Uint8,
+        Onnx::Uint16 => DataType::Uint16,
+        Onnx::Uint32 => DataType::Uint32,
+        Onnx::Uint64 => DataType::Uint64,
+        Onnx::Int8 => DataType::Int8,
+        Onnx::Int16 => DataType::Int16,
+        Onnx::Int32 => DataType::Int32,
+        Onnx::Int64 => DataType::Int64,
+        Onnx::Float => DataType::Fp32,
+        other => return Err(format!("unsupported datatype {}", other.as_str_name())),
+    })
+}
+
 fn tensor_info(value: &pb::ValueInfoProto) -> Result<TensorInfo, Error> {
     let name = value.name.clone().unwrap_or_default();
     let Some(pb::type_proto::Value::TensorType(tensor)) =
@@ -36,9 +57,7 @@ fn tensor_info(value: &pb::ValueInfoProto) -> Result<TensorInfo, Error> {
     else {
         return Err(format!("{name}: not a tensor"));
     };
-    if tensor.elem_type != Some(pb::tensor_proto::DataType::Float as i32) {
-        return Err(format!("{name}: only FP32 tensors are supported"));
-    }
+    let datatype = datatype(tensor.elem_type).map_err(|e| format!("{name}: {e}"))?;
     let dims = &tensor
         .shape
         .as_ref()
@@ -53,7 +72,7 @@ fn tensor_info(value: &pb::ValueInfoProto) -> Result<TensorInfo, Error> {
         .collect();
     Ok(TensorInfo {
         name,
-        datatype: crate::tensor::DataType::Fp32,
+        datatype,
         shape,
     })
 }
@@ -81,6 +100,39 @@ mod tests {
         assert_eq!(info.outputs[0], tensor("logits", &[-1, 1000]));
         assert_eq!(info.outputs[0].item_shape(), vec![1, 1000]);
         assert_eq!(info.input.item_len(), 3 * 224 * 224);
+    }
+
+    #[test]
+    fn maps_supported_onnx_types() {
+        let cases = [
+            (Onnx::Bool, DataType::Bool),
+            (Onnx::Uint8, DataType::Uint8),
+            (Onnx::Uint16, DataType::Uint16),
+            (Onnx::Uint32, DataType::Uint32),
+            (Onnx::Uint64, DataType::Uint64),
+            (Onnx::Int8, DataType::Int8),
+            (Onnx::Int16, DataType::Int16),
+            (Onnx::Int32, DataType::Int32),
+            (Onnx::Int64, DataType::Int64),
+            (Onnx::Float, DataType::Fp32),
+        ];
+        for (onnx, expected) in cases {
+            assert_eq!(datatype(Some(onnx as i32)), Ok(expected), "{onnx:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_unsupported_types_by_onnx_name() {
+        for onnx in [Onnx::Float16, Onnx::Double, Onnx::Bfloat16, Onnx::String] {
+            let expected = format!("unsupported datatype {}", onnx.as_str_name());
+            assert_eq!(datatype(Some(onnx as i32)), Err(expected));
+        }
+    }
+
+    #[test]
+    fn refuses_missing_or_undefined_types() {
+        assert_eq!(datatype(None), Err("unknown datatype".to_string()));
+        assert_eq!(datatype(Some(9999)), Err("unknown datatype".to_string()));
     }
 
     #[test]
