@@ -72,6 +72,48 @@ pub(crate) fn f32_bytes(values: &[f32]) -> Bytes {
     )
 }
 
+pub(crate) trait Element: Sized {
+    fn read(bytes: &[u8], out: &mut Vec<Self>);
+    fn write(values: &[Self]) -> Bytes;
+}
+
+macro_rules! element {
+    ($($t:ty),*) => {
+        $(impl Element for $t {
+            fn read(bytes: &[u8], out: &mut Vec<Self>) {
+                out.extend(
+                bytes
+                    .as_chunks::<{ size_of::<Self>() }>()
+                    .0
+                    .iter()
+                    .map(|c| Self::from_le_bytes(*c))
+                )
+            }
+
+            fn write(values: &[Self]) -> Bytes {
+                Bytes::from(
+                    values
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                )
+            }
+        })*
+    };
+}
+
+element!(u8, u16, u32, u64, i8, i16, i32, i64, f32);
+
+impl Element for bool {
+    fn read(bytes: &[u8], out: &mut Vec<Self>) {
+        out.extend(bytes.iter().map(|&b| b != 0))
+    }
+
+    fn write(values: &[Self]) -> Bytes {
+        Bytes::from(values.iter().map(|&v| u8::from(v)).collect::<Vec<u8>>())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Tensor {
     bytes: Bytes,
@@ -135,7 +177,7 @@ pub(crate) fn tensors(images: &[Vec<f32>]) -> Vec<Tensor> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataType, Tensor};
+    use super::{DataType, Element, Tensor, f32_bytes};
     use bytes::Bytes;
 
     const ALL: [(DataType, &str, usize); 10] = [
@@ -217,5 +259,60 @@ mod tests {
     fn batch_size_is_the_first_dimension() {
         let tensor = Tensor::from_f32(&[0.0; 6], vec![3, 2]);
         assert_eq!(tensor.batch_size(), 3);
+    }
+
+    fn round_trips<T: Element + PartialEq + std::fmt::Debug>(values: &[T]) {
+        let bytes = T::write(values);
+        assert_eq!(bytes.len(), size_of_val(values));
+        let mut out = Vec::new();
+        T::read(&bytes, &mut out);
+        assert_eq!(out, values);
+    }
+
+    #[test]
+    fn every_element_type_round_trips_its_extremes() {
+        round_trips(&[u8::MIN, 1, u8::MAX]);
+        round_trips(&[u16::MIN, 1, u16::MAX]);
+        round_trips(&[u32::MIN, 1, u32::MAX]);
+        round_trips(&[u64::MIN, 1, u64::MAX]);
+        round_trips(&[i8::MIN, -1, 0, i8::MAX]);
+        round_trips(&[i16::MIN, -1, 0, i16::MAX]);
+        round_trips(&[i32::MIN, -1, 0, i32::MAX]);
+        round_trips(&[i64::MIN, -1, 0, i64::MAX]);
+        round_trips(&[f32::MIN, -1.5, 0.0, f32::MAX]);
+        round_trips(&[true, false, true]);
+    }
+
+    #[test]
+    fn elements_are_little_endian() {
+        assert_eq!(&u16::write(&[0x0102])[..], [0x02, 0x01]);
+        assert_eq!(
+            &i64::write(&[-2])[..],
+            [0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        );
+        let mut out = Vec::new();
+        u32::read(&[0x04, 0x03, 0x02, 0x01], &mut out);
+        assert_eq!(out, [0x0102_0304]);
+    }
+
+    #[test]
+    fn f32_writes_the_same_bytes_as_before() {
+        let values = [0.0, -1.5, f32::MAX];
+        assert_eq!(f32::write(&values), f32_bytes(&values));
+    }
+
+    #[test]
+    fn read_appends_to_what_is_already_there() {
+        let mut out = vec![7u16];
+        u16::read(&[1, 0, 2, 0], &mut out);
+        assert_eq!(out, [7, 1, 2]);
+    }
+
+    #[test]
+    fn bool_is_one_byte_and_any_nonzero_byte_is_true() {
+        assert_eq!(&bool::write(&[true, false])[..], [1, 0]);
+        let mut out = Vec::new();
+        bool::read(&[0, 1, 2, 255], &mut out);
+        assert_eq!(out, [false, true, true, true]);
     }
 }
