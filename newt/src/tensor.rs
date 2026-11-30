@@ -72,7 +72,7 @@ pub(crate) fn f32_bytes(values: &[f32]) -> Bytes {
     )
 }
 
-pub(crate) trait Element: Sized {
+pub(crate) trait Element: Copy + Send + 'static {
     fn read(bytes: &[u8], out: &mut Vec<Self>);
     fn write(values: &[Self]) -> Bytes;
 }

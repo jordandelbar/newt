@@ -186,7 +186,7 @@ mod tests {
                 std::env::temp_dir().join(format!("inference-placement-{}", std::process::id()));
             let mut options = RunOptions::new().unwrap();
             options.enable_profiling(&prefix).unwrap();
-            let mut data = Vec::new();
+            let mut data: Vec<f32> = Vec::new();
             let shape = pack_inputs(
                 &crate::model::ModelInfo::resnet().input,
                 tensors(&[vec![0.0; 3 * 224 * 224]]),
