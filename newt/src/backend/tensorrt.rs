@@ -1,7 +1,8 @@
 use super::{ModelInstance, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
-use crate::tensor::{DataType, Tensor, f32_bytes};
+use crate::tensor::{DataType, Tensor};
+use bytes::Bytes;
 
 #[cfg(target_endian = "big")]
 compile_error!("the TensorRT backend assumes a little-endian host");
@@ -10,6 +11,7 @@ compile_error!("the TensorRT backend assumes a little-endian host");
 mod ffi {
     struct TensorDesc {
         name: String,
+        datatype: String,
         is_input: bool,
         shape: Vec<i64>,
     }
@@ -21,7 +23,7 @@ mod ffi {
 
         fn load_engine(bytes: &[u8]) -> Result<UniquePtr<TrtEngine>>;
         fn input_buffer(e: Pin<&mut TrtEngine>, slot: u32) -> &mut [u8];
-        fn output_buffer(e: &TrtEngine, slot: u32, index: usize) -> Result<&[f32]>;
+        fn output_buffer(e: &TrtEngine, slot: u32, index: usize) -> Result<&[u8]>;
         fn io_tensor_count(e: &TrtEngine) -> i32;
         fn enqueue(e: Pin<&mut TrtEngine>, slot: u32, batch: i32) -> Result<()>;
         fn is_done(e: &TrtEngine, slot: u32) -> bool;
@@ -49,9 +51,11 @@ impl TensorrtInstance {
         let mut outputs = Vec::new();
         for index in 0..ffi::io_tensor_count(&engine) {
             let desc = ffi::tensor_desc(&engine, index).map_err(|e| e.to_string())?;
+            let datatype = DataType::parse(&desc.datatype)
+                .ok_or_else(|| format!("{}: unsupported datatype {}", desc.name, desc.datatype))?;
             let tensor = TensorInfo {
                 name: desc.name,
-                datatype: DataType::Fp32,
+                datatype,
                 shape: desc.shape,
             };
             if desc.is_input {
@@ -64,7 +68,7 @@ impl TensorrtInstance {
         let max_batch = ffi::output_buffer(&engine, 0, 0)
             .map_err(|e| e.to_string())?
             .len()
-            / info.outputs[0].item_len();
+            / (info.outputs[0].datatype.size() * info.outputs[0].item_len());
         Ok(Self {
             engine,
             info,
@@ -123,14 +127,14 @@ impl ModelInstance for TensorrtInstance {
             })
             .collect();
         for (index, output_info) in self.info.outputs.iter().enumerate() {
-            let len = rows * output_info.item_len();
+            let len = rows * output_info.datatype.size() * output_info.item_len();
             let data =
                 &ffi::output_buffer(&self.engine, slot, index).map_err(|e| e.to_string())?[..len];
-            for (result, tensor) in
-                results
-                    .iter_mut()
-                    .zip(split_outputs(output_info, f32_bytes(data), &batch_sizes)?)
-            {
+            for (result, tensor) in results.iter_mut().zip(split_outputs(
+                output_info,
+                Bytes::copy_from_slice(data),
+                &batch_sizes,
+            )?) {
                 result.tensors.push(tensor);
             }
         }

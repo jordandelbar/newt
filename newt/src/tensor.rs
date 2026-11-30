@@ -62,16 +62,6 @@ impl DataType {
     }
 }
 
-// FIXME: remove when per-type helper replaces it.
-pub(crate) fn f32_bytes(values: &[f32]) -> Bytes {
-    Bytes::from(
-        values
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<u8>>(),
-    )
-}
-
 pub(crate) trait Element: Copy + Send + std::fmt::Debug + 'static {
     fn read(bytes: &[u8], out: &mut Vec<Self>);
     fn write(values: &[Self]) -> Bytes;
@@ -190,7 +180,7 @@ impl Tensor {
     }
 
     pub(crate) fn from_f32(values: &[f32], shape: Vec<usize>) -> Self {
-        Self::from_bytes(f32_bytes(values), shape, DataType::Fp32)
+        Self::from_bytes(f32::write(values), shape, DataType::Fp32)
     }
 
     pub(crate) fn batch_size(&self) -> usize {
@@ -226,7 +216,7 @@ pub(crate) fn tensors(images: &[Vec<f32>]) -> Vec<Tensor> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataType, Element, Tensor, f32_bytes};
+    use super::{DataType, Element, Tensor};
     use bytes::Bytes;
 
     const ALL: [(DataType, &str, usize); 10] = [
@@ -342,12 +332,6 @@ mod tests {
         let mut out = Vec::new();
         u32::read(&[0x04, 0x03, 0x02, 0x01], &mut out);
         assert_eq!(out, [0x0102_0304]);
-    }
-
-    #[test]
-    fn f32_writes_the_same_bytes_as_before() {
-        let values = [0.0, -1.5, f32::MAX];
-        assert_eq!(f32::write(&values), f32_bytes(&values));
     }
 
     #[test]

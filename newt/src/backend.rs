@@ -221,7 +221,7 @@ mod tests {
 
         use crate::backend::split_outputs;
         use crate::model::{ModelInfo, TensorInfo};
-        use crate::tensor::{Tensor, f32_bytes};
+        use crate::tensor::{Element, Tensor};
         use rstest::rstest;
 
         #[test]
@@ -229,7 +229,7 @@ mod tests {
             let scores: Vec<f32> = (0..1000).map(|value| value as f32).collect();
             let outputs = split_outputs(
                 &crate::model::ModelInfo::resnet().outputs.remove(0),
-                f32_bytes(&scores),
+                f32::write(&scores),
                 &[1],
             )
             .unwrap();
@@ -241,7 +241,7 @@ mod tests {
             let scores: Vec<f32> = (0..3000).map(|value| value as f32).collect();
             let outputs = split_outputs(
                 &crate::model::ModelInfo::resnet().outputs.remove(0),
-                f32_bytes(&scores),
+                f32::write(&scores),
                 &[1, 1, 1],
             )
             .unwrap();
@@ -261,7 +261,7 @@ mod tests {
             let probs = crate::model::ModelInfo::mnist().outputs.remove(0);
             let scores: Vec<f32> = (0..20).map(|value| value as f32).collect();
 
-            let outputs = split_outputs(&probs, f32_bytes(&scores), &[1, 1]).unwrap();
+            let outputs = split_outputs(&probs, f32::write(&scores), &[1, 1]).unwrap();
 
             assert_eq!(
                 outputs,
@@ -277,7 +277,7 @@ mod tests {
             let probs = crate::model::ModelInfo::mnist().outputs.remove(0);
             let scores: Vec<f32> = (0..30).map(|value| value as f32).collect();
 
-            let outputs = split_outputs(&probs, f32_bytes(&scores), &[2, 1]).unwrap();
+            let outputs = split_outputs(&probs, f32::write(&scores), &[2, 1]).unwrap();
 
             assert_eq!(
                 outputs,
@@ -314,7 +314,7 @@ mod tests {
             #[case] batch_sizes: Vec<usize>,
             #[case] expected_error: &str,
         ) {
-            let outputs = split_outputs(&output, f32_bytes(&scores), &batch_sizes);
+            let outputs = split_outputs(&output, f32::write(&scores), &batch_sizes);
 
             assert_eq!(outputs.unwrap_err(), expected_error);
         }
