@@ -104,6 +104,55 @@ macro_rules! element {
 
 element!(u8, u16, u32, u64, i8, i16, i32, i64, f32);
 
+macro_rules! with_element {
+    ($datatype:expr, $T:ident => $body:expr) => {
+        match $datatype {
+            DataType::Bool => {
+                type $T = bool;
+                $body
+            }
+            $crate::tensor::DataType::Uint8 => {
+                type $T = u8;
+                $body
+            }
+            $crate::tensor::DataType::Uint16 => {
+                type $T = u16;
+                $body
+            }
+            $crate::tensor::DataType::Uint32 => {
+                type $T = u32;
+                $body
+            }
+            $crate::tensor::DataType::Uint64 => {
+                type $T = u64;
+                $body
+            }
+            $crate::tensor::DataType::Int8 => {
+                type $T = i8;
+                $body
+            }
+            $crate::tensor::DataType::Int16 => {
+                type $T = i16;
+                $body
+            }
+            $crate::tensor::DataType::Int32 => {
+                type $T = i32;
+                $body
+            }
+            $crate::tensor::DataType::Int64 => {
+                type $T = i64;
+                $body
+            }
+            $crate::tensor::DataType::Fp32 => {
+                type $T = f32;
+                $body
+            }
+        }
+    };
+}
+
+pub(crate) use with_element;
+
 impl Element for bool {
     fn read(bytes: &[u8], out: &mut Vec<Self>) {
         out.extend(bytes.iter().map(|&b| b != 0))

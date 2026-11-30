@@ -1,7 +1,7 @@
 use super::{RunBatch, pack_inputs, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::ModelInfo;
-use crate::tensor::{DataType, Element, Tensor};
+use crate::tensor::{DataType, Element, Tensor, with_element};
 use tract_onnx::prelude::tract_linalg::multithread::{Executor, set_default_executor};
 use tract_onnx::prelude::*;
 
@@ -53,13 +53,8 @@ impl TractInstance {
             })
             .collect();
         for (output_tensor, output_info) in outputs.iter().zip(&self.info.outputs) {
-            let output_view = output_tensor
-                .to_plain_array_view::<T>()
-                .map_err(|e| e.to_string())?;
-            let output_data = output_view
-                .as_slice()
-                .ok_or_else(|| format!("output {} is not contiguous", output_info.name))?;
-            let slices = split_outputs(output_info, T::write(output_data), &batch_sizes)?;
+            let bytes = with_element!(output_info.datatype, U => output_bytes::<U>(output_tensor, &output_info.name))?;
+            let slices = split_outputs(output_info, bytes, &batch_sizes)?;
             for (result, tensor) in results.iter_mut().zip(slices) {
                 result.tensors.push(tensor);
             }
@@ -68,20 +63,22 @@ impl TractInstance {
     }
 }
 
+fn output_bytes<T: Element + Datum>(
+    tensor: &tract_onnx::prelude::Tensor,
+    name: &str,
+) -> Result<bytes::Bytes, Error> {
+    let view = tensor
+        .to_plain_array_view::<T>()
+        .map_err(|e| e.to_string())?;
+    let data = view
+        .as_slice()
+        .ok_or_else(|| format!("output {name} is not contiguous"))?;
+    Ok(T::write(data))
+}
+
 impl RunBatch for TractInstance {
     fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
-        match self.info.input.datatype {
-            DataType::Bool => self.run_typed::<bool>(inputs),
-            DataType::Uint8 => self.run_typed::<u8>(inputs),
-            DataType::Uint16 => self.run_typed::<u16>(inputs),
-            DataType::Uint32 => self.run_typed::<u32>(inputs),
-            DataType::Uint64 => self.run_typed::<u64>(inputs),
-            DataType::Int8 => self.run_typed::<i8>(inputs),
-            DataType::Int16 => self.run_typed::<i16>(inputs),
-            DataType::Int32 => self.run_typed::<i32>(inputs),
-            DataType::Int64 => self.run_typed::<i64>(inputs),
-            DataType::Fp32 => self.run_typed::<f32>(inputs),
-        }
+        with_element!(self.info.input.datatype, T => self.run_typed::<T>(inputs))
     }
 }
 
