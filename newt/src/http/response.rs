@@ -3,6 +3,7 @@ use axum::response::IntoResponse;
 use crate::{
     engine::{InferError, InferenceOutput},
     model::{Model, TensorInfo},
+    tensor::{DataType, Element, Tensor, with_element},
 };
 
 #[derive(serde::Serialize)]
@@ -58,9 +59,21 @@ pub(super) struct InferOutputTensor {
     pub(super) shape: Vec<i64>,
     pub(super) datatype: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) data: Option<Vec<f32>>,
+    pub(super) data: Option<JsonData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) parameters: Option<OutputTensorParameters>,
+}
+
+pub(super) struct JsonData(Tensor);
+
+impl serde::Serialize for JsonData {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        with_element!(self.0.datatype(), T => {
+            let mut values: Vec<T> = Vec::new();
+            T::read(self.0.as_bytes(), &mut values);
+            serde::Serialize::serialize(&values, serializer)
+        })
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -124,7 +137,7 @@ impl InferResponse {
             let tensor = &result.tensors[index];
             let output_info = &outputs[index];
             let (data, parameters) = match encoding {
-                Encoding::Json => (Some(tensor.f32s().collect()), None),
+                Encoding::Json => (Some(JsonData(tensor.clone())), None),
                 Encoding::Binary => {
                     has_binary = true;
                     let start = binary_data.len();

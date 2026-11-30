@@ -179,6 +179,7 @@ impl Tensor {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_f32(values: &[f32], shape: Vec<usize>) -> Self {
         Self::from_bytes(f32::write(values), shape, DataType::Fp32)
     }
@@ -187,7 +188,6 @@ impl Tensor {
         self.shape[0]
     }
 
-    #[allow(dead_code)]
     pub(crate) fn datatype(&self) -> DataType {
         self.datatype
     }
@@ -196,6 +196,7 @@ impl Tensor {
         &self.bytes
     }
 
+    #[cfg(test)]
     pub(crate) fn f32s(&self) -> impl Iterator<Item = f32> + '_ {
         self.bytes
             .as_chunks::<4>()

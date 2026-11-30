@@ -72,17 +72,19 @@ pub(crate) fn check_raw_input(
     Ok(Tensor::from_bytes(raw, shape, expected.datatype))
 }
 
+/// `data` holds `len` values already encoded as `expected.datatype`.
 pub(crate) fn check_json_input(
     expected: &TensorInfo,
-    data: &[f32],
+    data: Bytes,
+    len: usize,
     batch_size: usize,
 ) -> Result<Tensor, InferError> {
-    if data.len() != batch_size * expected.item_len() {
+    if len != batch_size * expected.item_len() {
         return Err(InferError::BadRequest(
             "data length does not match shape".to_string(),
         ));
     }
     let mut shape = vec![batch_size];
     shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
-    Ok(Tensor::from_f32(data, shape))
+    Ok(Tensor::from_bytes(data, shape, expected.datatype))
 }
