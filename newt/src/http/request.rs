@@ -7,6 +7,7 @@ use crate::model::ModelInfo;
 use crate::protocol::{
     check_input, check_json_input, check_raw_input, select_outputs, single_input,
 };
+use crate::tensor::{DataType, Element, with_element};
 
 #[derive(serde::Deserialize)]
 struct RequestParameters {
@@ -33,6 +34,15 @@ pub(super) struct WireInferRequest<T> {
 }
 
 impl<T> WireInferRequest<T> {
+    fn map_inputs<U>(self, f: impl FnMut(T) -> U) -> WireInferRequest<U> {
+        WireInferRequest {
+            id: self.id,
+            inputs: self.inputs.into_iter().map(f).collect(),
+            parameters: self.parameters,
+            outputs: self.outputs,
+        }
+    }
+
     fn outputs(
         &self,
         model_name: &str,
@@ -70,11 +80,20 @@ impl<T> WireInferRequest<T> {
 }
 
 #[derive(serde::Deserialize)]
+struct WireJsonInputTensor<T> {
+    name: String,
+    shape: Vec<i64>,
+    datatype: String,
+    data: Vec<T>,
+}
+
+/// A JSON input whose `data` was parsed as the model's datatype and encoded.
 pub(super) struct JsonInputTensor {
     name: String,
     shape: Vec<i64>,
     datatype: String,
-    data: Vec<f32>,
+    data: Bytes,
+    len: usize,
 }
 
 #[derive(serde::Deserialize)]
@@ -103,6 +122,7 @@ impl WireRequest {
     pub(super) fn parse(
         headers: &axum::http::HeaderMap,
         mut body: Bytes,
+        datatype: DataType,
     ) -> Result<Self, InferError> {
         let n: Option<usize> = match headers.get("Inference-Header-Content-Length") {
             None => None,
@@ -120,11 +140,7 @@ impl WireRequest {
         };
 
         match n {
-            None => {
-                let request: JsonRequest = serde_json::from_slice(&body)
-                    .map_err(|error| InferError::BadRequest(format!("invalid JSON: {error}")))?;
-                Ok(WireRequest::Json(request))
-            }
+            None => with_element!(datatype, T => parse_json::<T>(&body)),
             Some(n) if n <= body.len() => {
                 let head = body.split_to(n);
                 let request: BinaryRequest = serde_json::from_slice(&head)
@@ -136,6 +152,22 @@ impl WireRequest {
             )),
         }
     }
+}
+
+fn parse_json<T: Element + serde::de::DeserializeOwned>(
+    body: &[u8],
+) -> Result<WireRequest, InferError> {
+    let request: WireInferRequest<WireJsonInputTensor<T>> = serde_json::from_slice(body)
+        .map_err(|error| InferError::BadRequest(format!("invalid JSON: {error}")))?;
+    Ok(WireRequest::Json(request.map_inputs(|input| {
+        JsonInputTensor {
+            name: input.name,
+            shape: input.shape,
+            datatype: input.datatype,
+            len: input.data.len(),
+            data: T::write(&input.data),
+        }
+    })))
 }
 
 impl InferRequest {
@@ -159,7 +191,7 @@ impl InferRequest {
                 )?;
                 Ok(InferRequest {
                     id: request.id,
-                    input: check_json_input(expected, &input.data, batch_size)?,
+                    input: check_json_input(expected, input.data, input.len, batch_size)?,
                     selected,
                     encodings,
                 })

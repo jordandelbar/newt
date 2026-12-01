@@ -1,7 +1,7 @@
 use super::{RunBatch, pack_inputs, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::ModelInfo;
-use crate::tensor::Tensor;
+use crate::tensor::{DataType, Element, Tensor, with_element};
 use tract_onnx::prelude::tract_linalg::multithread::{Executor, set_default_executor};
 use tract_onnx::prelude::*;
 
@@ -11,7 +11,7 @@ const THREADS: usize = 4;
 pub struct TractInstance {
     model: Arc<TypedRunnableModel>,
     info: ModelInfo,
-    input: Vec<f32>,
+    input: Box<dyn std::any::Any + Send>,
 }
 
 impl TractInstance {
@@ -24,17 +24,22 @@ impl TractInstance {
         Ok(Self {
             model,
             info,
-            input: Vec::new(),
+            input: Box::new(()),
         })
     }
-}
 
-impl RunBatch for TractInstance {
-    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
+    fn run_typed<T: Element + Datum>(
+        &mut self,
+        inputs: Vec<Tensor>,
+    ) -> Result<Vec<InferenceOutput>, Error> {
         let batch_sizes: Vec<usize> = inputs.iter().map(|tensor| tensor.batch_size()).collect();
-        let shape = pack_inputs(&self.info.input, inputs, &mut self.input)?;
-        let input_tensor = tract_onnx::prelude::Tensor::from_shape(&shape, &self.input)
-            .map_err(|e| e.to_string())?;
+        if !self.input.is::<Vec<T>>() {
+            self.input = Box::new(Vec::<T>::new());
+        }
+        let input = self.input.downcast_mut::<Vec<T>>().expect("set just above");
+        let shape = pack_inputs(&self.info.input, inputs, input)?;
+        let input_tensor =
+            tract_onnx::prelude::Tensor::from_shape(&shape, input).map_err(|e| e.to_string())?;
         let outputs = self
             .model
             .run(tvec!(input_tensor.into()))
@@ -48,18 +53,32 @@ impl RunBatch for TractInstance {
             })
             .collect();
         for (output_tensor, output_info) in outputs.iter().zip(&self.info.outputs) {
-            let output_view = output_tensor
-                .to_plain_array_view::<f32>()
-                .map_err(|e| e.to_string())?;
-            let output_data = output_view
-                .as_slice()
-                .ok_or_else(|| format!("output {} is not contiguous", output_info.name))?;
-            let slices = split_outputs(output_info, output_data, &batch_sizes)?;
+            let bytes = with_element!(output_info.datatype, U => output_bytes::<U>(output_tensor, &output_info.name))?;
+            let slices = split_outputs(output_info, bytes, &batch_sizes)?;
             for (result, tensor) in results.iter_mut().zip(slices) {
                 result.tensors.push(tensor);
             }
         }
         Ok(results)
+    }
+}
+
+fn output_bytes<T: Element + Datum>(
+    tensor: &tract_onnx::prelude::Tensor,
+    name: &str,
+) -> Result<bytes::Bytes, Error> {
+    let view = tensor
+        .to_plain_array_view::<T>()
+        .map_err(|e| e.to_string())?;
+    let data = view
+        .as_slice()
+        .ok_or_else(|| format!("output {name} is not contiguous"))?;
+    Ok(T::write(data))
+}
+
+impl RunBatch for TractInstance {
+    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
+        with_element!(self.info.input.datatype, T => self.run_typed::<T>(inputs))
     }
 }
 

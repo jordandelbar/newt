@@ -1,6 +1,7 @@
 use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
-use crate::tensor::Tensor;
+use crate::tensor::{Element, Tensor};
+use bytes::Bytes;
 
 #[cfg(feature = "ort")]
 mod onnxruntime;
@@ -21,10 +22,10 @@ pub use tract::TractInstance;
 pub use tensorrt::TensorrtInstance;
 
 #[cfg(any(feature = "ort", feature = "tract"))]
-pub fn pack_inputs(
+pub fn pack_inputs<T: Element>(
     expected: &TensorInfo,
     inputs: Vec<Tensor>,
-    buffer: &mut Vec<f32>,
+    buffer: &mut Vec<T>,
 ) -> Result<Vec<usize>, Error> {
     if inputs.is_empty() {
         return Err("inputs is empty".to_string());
@@ -37,7 +38,7 @@ pub fn pack_inputs(
         {
             return Err("input size is incorrect".to_string());
         }
-        buffer.extend(input.f32s());
+        T::read(input.as_bytes(), buffer);
     }
     let mut shape = vec![batch_size];
     shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
@@ -46,24 +47,26 @@ pub fn pack_inputs(
 
 pub fn split_outputs(
     expected: &TensorInfo,
-    batched_outputs: &[f32],
+    batched_outputs: Bytes,
     batch_sizes: &[usize],
 ) -> Result<Vec<Tensor>, Error> {
     if batch_sizes.is_empty() {
         return Err("batch size is zero".to_string());
     }
-    if batched_outputs.len() != batch_sizes.iter().sum::<usize>() * expected.item_len() {
+    let item_bytes = expected.datatype.size() * expected.item_len();
+    if batched_outputs.len() != batch_sizes.iter().sum::<usize>() * item_bytes {
         return Err("buffer length is incorrect".to_string());
     }
     let mut outputs = Vec::with_capacity(batch_sizes.len());
     let mut offset = 0;
     for &batch_size in batch_sizes {
-        let length = batch_size * expected.item_len();
+        let length = batch_size * item_bytes;
         let mut shape = vec![batch_size];
         shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
-        outputs.push(Tensor::from_f32(
-            &batched_outputs[offset..offset + length],
+        outputs.push(Tensor::from_bytes(
+            batched_outputs.slice(offset..offset + length),
             shape,
+            expected.datatype,
         ));
         offset += length;
     }
@@ -218,7 +221,7 @@ mod tests {
 
         use crate::backend::split_outputs;
         use crate::model::{ModelInfo, TensorInfo};
-        use crate::tensor::Tensor;
+        use crate::tensor::{Element, Tensor};
         use rstest::rstest;
 
         #[test]
@@ -226,7 +229,7 @@ mod tests {
             let scores: Vec<f32> = (0..1000).map(|value| value as f32).collect();
             let outputs = split_outputs(
                 &crate::model::ModelInfo::resnet().outputs.remove(0),
-                &scores,
+                f32::write(&scores),
                 &[1],
             )
             .unwrap();
@@ -238,7 +241,7 @@ mod tests {
             let scores: Vec<f32> = (0..3000).map(|value| value as f32).collect();
             let outputs = split_outputs(
                 &crate::model::ModelInfo::resnet().outputs.remove(0),
-                &scores,
+                f32::write(&scores),
                 &[1, 1, 1],
             )
             .unwrap();
@@ -258,7 +261,7 @@ mod tests {
             let probs = crate::model::ModelInfo::mnist().outputs.remove(0);
             let scores: Vec<f32> = (0..20).map(|value| value as f32).collect();
 
-            let outputs = split_outputs(&probs, &scores, &[1, 1]).unwrap();
+            let outputs = split_outputs(&probs, f32::write(&scores), &[1, 1]).unwrap();
 
             assert_eq!(
                 outputs,
@@ -274,7 +277,7 @@ mod tests {
             let probs = crate::model::ModelInfo::mnist().outputs.remove(0);
             let scores: Vec<f32> = (0..30).map(|value| value as f32).collect();
 
-            let outputs = split_outputs(&probs, &scores, &[2, 1]).unwrap();
+            let outputs = split_outputs(&probs, f32::write(&scores), &[2, 1]).unwrap();
 
             assert_eq!(
                 outputs,
@@ -311,7 +314,7 @@ mod tests {
             #[case] batch_sizes: Vec<usize>,
             #[case] expected_error: &str,
         ) {
-            let outputs = split_outputs(&output, &scores, &batch_sizes);
+            let outputs = split_outputs(&output, f32::write(&scores), &batch_sizes);
 
             assert_eq!(outputs.unwrap_err(), expected_error);
         }
@@ -331,7 +334,7 @@ mod tests {
         fn single_image_has_batch_dimension_and_preserves_values() {
             let input: Vec<f32> = (0..IMAGE_SIZE).map(|n| n as f32).collect();
             let expected = input.clone();
-            let mut packed = Vec::new();
+            let mut packed: Vec<f32> = Vec::new();
             let shape = pack_inputs(
                 &crate::model::ModelInfo::resnet().input,
                 tensors(&[input]),
@@ -344,7 +347,7 @@ mod tests {
 
         #[test]
         fn multiple_images_are_concatenated_in_request_order() {
-            let mut packed = Vec::new();
+            let mut packed: Vec<f32> = Vec::new();
             let shape = pack_inputs(
                 &crate::model::ModelInfo::resnet().input,
                 tensors(&[
@@ -366,7 +369,7 @@ mod tests {
         fn follows_another_model_signature() {
             let pixels = crate::model::ModelInfo::mnist().input;
 
-            let mut packed = Vec::new();
+            let mut packed: Vec<f32> = Vec::new();
             let shape = pack_inputs(
                 &pixels,
                 tensors(&[vec![1.0; 784], vec![2.0; 784]]),
@@ -410,7 +413,7 @@ mod tests {
             #[case] images: Vec<Vec<f32>>,
             #[case] expected_error: &str,
         ) {
-            let packed = pack_inputs(&input, tensors(&images), &mut Vec::new());
+            let packed = pack_inputs(&input, tensors(&images), &mut Vec::<f32>::new());
 
             assert_eq!(packed.unwrap_err(), expected_error);
         }
@@ -418,7 +421,7 @@ mod tests {
         #[test]
         fn a_second_batch_replaces_the_first_and_reuses_the_allocation() {
             let pixels = crate::model::ModelInfo::mnist().input;
-            let mut buffer = Vec::new();
+            let mut buffer: Vec<f32> = Vec::new();
             pack_inputs(
                 &pixels,
                 tensors(&[vec![1.0; 784], vec![2.0; 784]]),

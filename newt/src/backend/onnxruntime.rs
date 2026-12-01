@@ -1,7 +1,7 @@
 use super::{RunBatch, pack_inputs, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::ModelInfo;
-use crate::tensor::Tensor;
+use crate::tensor::{DataType, Element, Tensor, with_element};
 
 fn environment() -> ort::Result<ort::environment::Environment> {
     static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
@@ -14,7 +14,7 @@ fn environment() -> ort::Result<ort::environment::Environment> {
 pub struct OrtInstance {
     session: ort::session::Session,
     info: ModelInfo,
-    input: Vec<f32>,
+    input: Box<dyn std::any::Any + Send>,
 }
 
 impl OrtInstance {
@@ -33,16 +33,21 @@ impl OrtInstance {
         Ok(Self {
             session,
             info,
-            input: Vec::new(),
+            input: Box::new(()),
         })
     }
-}
 
-impl RunBatch for OrtInstance {
-    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
+    fn run_typed<T: Element + ort::value::PrimitiveTensorElementType>(
+        &mut self,
+        inputs: Vec<Tensor>,
+    ) -> Result<Vec<InferenceOutput>, Error> {
         let batch_sizes: Vec<usize> = inputs.iter().map(|tensor| tensor.batch_size()).collect();
-        let shape = pack_inputs(&self.info.input, inputs, &mut self.input)?;
-        let input_tensor = ort::value::TensorRef::from_array_view((shape, self.input.as_slice()))
+        if !self.input.is::<Vec<T>>() {
+            self.input = Box::new(Vec::<T>::new());
+        }
+        let input = self.input.downcast_mut::<Vec<T>>().expect("set just above");
+        let shape = pack_inputs(&self.info.input, inputs, input)?;
+        let input_tensor = ort::value::TensorRef::from_array_view((shape, input.as_slice()))
             .map_err(|error| error.to_string())?;
         let outputs = self
             .session
@@ -60,11 +65,8 @@ impl RunBatch for OrtInstance {
                 .get(output_info.name.as_str())
                 .ok_or_else(|| format!("missing output {}", output_info.name))?;
 
-            let (_, output_data) = output_tensor
-                .try_extract_tensor::<f32>()
-                .map_err(|e| e.to_string())?;
-
-            let slices = split_outputs(output_info, output_data, &batch_sizes)?;
+            let bytes = with_element!(output_info.datatype, U => output_bytes::<U>(output_tensor))?;
+            let slices = split_outputs(output_info, bytes, &batch_sizes)?;
 
             for (result, tensor) in results.iter_mut().zip(slices) {
                 result.tensors.push(tensor)
@@ -72,6 +74,19 @@ impl RunBatch for OrtInstance {
         }
 
         Ok(results)
+    }
+}
+
+fn output_bytes<T: Element + ort::value::PrimitiveTensorElementType>(
+    value: &ort::value::DynValue,
+) -> Result<bytes::Bytes, Error> {
+    let (_, data) = value.try_extract_tensor::<T>().map_err(|e| e.to_string())?;
+    Ok(T::write(data))
+}
+
+impl RunBatch for OrtInstance {
+    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
+        with_element!(self.info.input.datatype, T => self.run_typed::<T>(inputs))
     }
 }
 
@@ -186,7 +201,7 @@ mod tests {
                 std::env::temp_dir().join(format!("inference-placement-{}", std::process::id()));
             let mut options = RunOptions::new().unwrap();
             options.enable_profiling(&prefix).unwrap();
-            let mut data = Vec::new();
+            let mut data: Vec<f32> = Vec::new();
             let shape = pack_inputs(
                 &crate::model::ModelInfo::resnet().input,
                 tensors(&[vec![0.0; 3 * 224 * 224]]),

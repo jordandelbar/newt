@@ -10,7 +10,7 @@
 struct OutputBuffer {
     std::string name;
     void* device = nullptr;
-    size_t capacity = 0;
+    size_t bytes = 0;
 };
 
 struct Slot {
@@ -33,12 +33,12 @@ class TrtEngine {
     std::vector<OutputBuffer> outputs;
     Slot slots[2];
     int32_t max_batch = 0;
-    size_t in_len = 0;
+    size_t in_bytes = 0;
 };
 
 std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes);
 rust::Slice<uint8_t> input_buffer(TrtEngine& e, uint32_t slot);
-rust::Slice<const float> output_buffer(const TrtEngine& e, uint32_t slot, size_t index);
+rust::Slice<const uint8_t> output_buffer(const TrtEngine& e, uint32_t slot, size_t index);
 int32_t io_tensor_count(const TrtEngine& e);
 void enqueue(TrtEngine& e, uint32_t slot, int32_t batch);
 bool is_done(const TrtEngine& e, uint32_t slot);

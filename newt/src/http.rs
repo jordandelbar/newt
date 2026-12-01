@@ -149,7 +149,7 @@ async fn infer(
     let model = app_state.models.find(&path.name, &path.version)?;
     let info = model.ready_info()?;
     let request = InferRequest::from_wire(
-        WireRequest::parse(&headers, body)?,
+        WireRequest::parse(&headers, body, info.input.datatype)?,
         &model.name,
         info,
         model.max_batch,
@@ -1089,6 +1089,152 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             let body = bytes(response).await;
             assert_eq!(from_le_bytes(&body[body.len() - 40..]), probs);
+        }
+    }
+
+    mod datatypes {
+        use super::{json, post};
+        use crate::AppState;
+        use crate::engine::InferenceOutput;
+        use crate::model::{Load, Model, ModelInfo, TensorInfo};
+        use crate::tensor::{DataType, Tensor};
+        use axum::http::StatusCode;
+        use rstest::rstest;
+        use serde_json::{Value, json};
+
+        fn model(input: DataType, output: DataType) -> ModelInfo {
+            let tensor = |name: &str, datatype| TensorInfo {
+                name: name.to_string(),
+                datatype,
+                shape: vec![-1, 3],
+            };
+            ModelInfo::from_lists(vec![tensor("x", input)], vec![tensor("y", output)]).unwrap()
+        }
+
+        /// Sends `data` as JSON, checks the bytes the backend receives, and replies
+        /// with `reply`; returns the response's output tensor.
+        async fn round_trip(
+            info: ModelInfo,
+            data: Value,
+            expected_bytes: Vec<u8>,
+            reply: Tensor,
+        ) -> Value {
+            let datatype = info.input.datatype.as_str();
+            let (model, mut jobs) = Model::stub("m", Load::Loaded(info));
+            let state = AppState::with(vec![model]);
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                assert_eq!(job.tensor.as_bytes(), expected_bytes);
+                job.reply
+                    .send(Ok(InferenceOutput {
+                        tensors: vec![reply],
+                    }))
+                    .unwrap();
+            });
+            let request = json!({
+                "inputs": [{"name": "x", "shape": [1, 3], "datatype": datatype, "data": data}],
+            });
+
+            let response = post(state, "/v2/models/m/infer", request.to_string()).await;
+
+            worker.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            json(response).await["outputs"][0].clone()
+        }
+
+        fn le(values: &[i64]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+
+        #[tokio::test]
+        async fn int64_stays_exact_above_two_to_the_53() {
+            let values = [9_007_199_254_740_993, -1, i64::MIN];
+            let bytes = le(&values);
+            let reply = Tensor::from_bytes(bytes.clone().into(), vec![1, 3], DataType::Int64);
+
+            let output = round_trip(
+                model(DataType::Int64, DataType::Int64),
+                json!(values),
+                bytes,
+                reply,
+            )
+            .await;
+
+            assert_eq!(output["datatype"], "INT64");
+            assert_eq!(output["data"], json!(values));
+        }
+
+        #[tokio::test]
+        async fn bool_is_true_and_false_in_json_and_one_byte_per_value() {
+            let reply = Tensor::from_bytes(vec![0, 1, 1].into(), vec![1, 3], DataType::Bool);
+
+            let output = round_trip(
+                model(DataType::Bool, DataType::Bool),
+                json!([true, false, true]),
+                vec![1, 0, 1],
+                reply,
+            )
+            .await;
+
+            assert_eq!(output["datatype"], "BOOL");
+            assert_eq!(output["data"], json!([false, true, true]));
+        }
+
+        #[tokio::test]
+        async fn each_output_is_written_with_its_own_datatype() {
+            let reply = Tensor::from_f32(&[0.5, -1.5, 2.0], vec![1, 3]);
+
+            let output = round_trip(
+                model(DataType::Int64, DataType::Fp32),
+                json!([1, 2, 3]),
+                le(&[1, 2, 3]),
+                reply,
+            )
+            .await;
+
+            assert_eq!(output["datatype"], "FP32");
+            assert_eq!(output["data"], json!([0.5, -1.5, 2.0]));
+        }
+
+        #[rstest]
+        #[case::above_uint8(DataType::Uint8, json!([1, 300, 2]))]
+        #[case::negative_unsigned(DataType::Uint32, json!([1, -1, 2]))]
+        #[case::fraction_for_an_integer(DataType::Int32, json!([1, 1.5, 2]))]
+        #[case::number_for_a_bool(DataType::Bool, json!([1, 0, 1]))]
+        #[case::bool_for_a_number(DataType::Int64, json!([true, false, true]))]
+        #[tokio::test]
+        async fn data_that_does_not_fit_the_datatype_is_400_and_never_queued(
+            #[case] datatype: DataType,
+            #[case] data: Value,
+        ) {
+            let (model, mut jobs) = Model::stub("m", Load::Loaded(model(datatype, datatype)));
+            let state = AppState::with(vec![model]);
+            let request = json!({
+                "inputs": [{"name": "x", "shape": [1, 3], "datatype": datatype.as_str(), "data": data}],
+            });
+
+            let response = post(state, "/v2/models/m/infer", request.to_string()).await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(jobs.try_recv().is_err(), "the request was queued");
+        }
+
+        #[tokio::test]
+        async fn another_datatype_with_numbers_still_names_both_datatypes() {
+            let (model, _jobs) =
+                Model::stub("m", Load::Loaded(model(DataType::Int64, DataType::Int64)));
+            let state = AppState::with(vec![model]);
+            let request = json!({
+                "inputs": [{"name": "x", "shape": [1, 3], "datatype": "FP32", "data": [1, 2, 3]}],
+            });
+
+            let response = post(state, "/v2/models/m/infer", request.to_string()).await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                json(response).await["error"],
+                "expected datatype INT64, got FP32"
+            );
         }
     }
 
