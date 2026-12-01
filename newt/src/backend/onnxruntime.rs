@@ -127,9 +127,9 @@ mod tests {
                 .zip([&first_alone[0].tensors[0], &second_alone[0].tensors[0]])
             {
                 assert_eq!(row.tensors.len(), 1);
-                let row = &row.tensors[0];
+                let row: Vec<f32> = row.tensors[0].f32s().collect();
                 assert_eq!(row.len(), 1000);
-                for (class, (&a, &b)) in row.iter().zip(alone).enumerate() {
+                for (class, (a, b)) in row.into_iter().zip(alone.f32s()).enumerate() {
                     assert!(
                         a.is_finite() && close(a, b),
                         "class {class}: batched {a}, alone {b}"
@@ -143,9 +143,9 @@ mod tests {
             let again = instance.run(tensors(&[second])).unwrap();
             assert!(
                 again[0].tensors[0]
-                    .iter()
-                    .zip(&second_alone[0].tensors[0])
-                    .all(|(&a, &b)| close(a, b)),
+                    .f32s()
+                    .zip(second_alone[0].tensors[0].f32s())
+                    .all(|(a, b)| close(a, b)),
                 "session poisoned"
             );
 
@@ -154,7 +154,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let out = dir.join(format!("logits-{}.txt", backend_name()));
             let text: Vec<String> = second_alone[0].tensors[0]
-                .iter()
+                .f32s()
                 .map(|v| v.to_string())
                 .collect();
             std::fs::write(&out, text.join("\n")).unwrap();

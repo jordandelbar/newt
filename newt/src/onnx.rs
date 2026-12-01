@@ -53,7 +53,7 @@ fn tensor_info(value: &pb::ValueInfoProto) -> Result<TensorInfo, Error> {
         .collect();
     Ok(TensorInfo {
         name,
-        datatype: "FP32".to_string(),
+        datatype: crate::tensor::DataType::Fp32,
         shape,
     })
 }
@@ -74,7 +74,7 @@ mod tests {
         let info = read_model_info(MODEL_PATH).expect("model setup failed");
         let tensor = |name: &str, shape: &[i64]| TensorInfo {
             name: name.to_string(),
-            datatype: "FP32".to_string(),
+            datatype: crate::tensor::DataType::Fp32,
             shape: shape.to_vec(),
         };
         assert_eq!(info.input, tensor("image", &[-1, 3, 224, 224]));

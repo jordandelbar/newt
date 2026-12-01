@@ -1,7 +1,7 @@
 use super::{ModelInstance, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
-use crate::tensor::Tensor;
+use crate::tensor::{DataType, Tensor};
 
 #[cfg(target_endian = "big")]
 compile_error!("the TensorRT backend assumes a little-endian host");
@@ -51,7 +51,7 @@ impl TensorrtInstance {
             let desc = ffi::tensor_desc(&engine, index).map_err(|e| e.to_string())?;
             let tensor = TensorInfo {
                 name: desc.name,
-                datatype: "FP32".to_string(),
+                datatype: DataType::Fp32,
                 shape: desc.shape,
             };
             if desc.is_input {
@@ -89,7 +89,7 @@ impl ModelInstance for TensorrtInstance {
         if rows == 0 || rows > self.max_batch {
             return Err(format!("batch of {rows} does not fit the engine"));
         }
-        let item_bytes = 4 * self.info.input.item_len();
+        let item_bytes = self.info.input.datatype.size() * self.info.input.item_len();
         let slot = self.next_slot;
         let buffer = ffi::input_buffer(self.engine.pin_mut(), slot);
         let mut offset = 0;
@@ -176,10 +176,10 @@ mod tests {
         (a - b).abs() <= 0.001 + 0.001 * b.abs()
     }
 
-    fn argmax(row: &[f32]) -> usize {
-        row.iter()
+    fn argmax(row: &Tensor) -> usize {
+        row.f32s()
             .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap()
             .0
     }
@@ -226,8 +226,12 @@ mod tests {
         assert_eq!(got.len(), expected.len());
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(row.tensors.len(), 1);
-            assert_eq!(row.tensors[0].len(), 1000);
-            for (class, (&a, &b)) in row.tensors[0].iter().zip(&want.tensors[0]).enumerate() {
+            assert_eq!(row.tensors[0].f32s().count(), 1000);
+            for (class, (a, b)) in row.tensors[0]
+                .f32s()
+                .zip(want.tensors[0].f32s())
+                .enumerate()
+            {
                 assert!(
                     close(a, b),
                     "image {img} class {class}: tensorrt {a}, ort {b}"
@@ -285,9 +289,9 @@ mod tests {
                         for (row, want) in got.iter().zip(&expected) {
                             assert!(
                                 row.tensors[0]
-                                    .iter()
-                                    .zip(&want.tensors[0])
-                                    .all(|(&a, &b)| close(a, b)),
+                                    .f32s()
+                                    .zip(want.tensors[0].f32s())
+                                    .all(|(a, b)| close(a, b)),
                                 "instances mixed up results"
                             );
                         }
@@ -341,9 +345,9 @@ mod tests {
         for (back, alone) in [(first_back, first_alone), (second_back, second_alone)] {
             assert!(
                 back[0].tensors[0]
-                    .iter()
-                    .zip(&alone[0].tensors[0])
-                    .all(|(&a, &b)| close(a, b)),
+                    .f32s()
+                    .zip(alone[0].tensors[0].f32s())
+                    .all(|(a, b)| close(a, b)),
                 "a batch came back with another batch's outputs"
             );
         }

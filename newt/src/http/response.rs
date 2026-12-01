@@ -37,7 +37,7 @@ impl From<&TensorInfo> for TensorMetadata {
     fn from(spec: &TensorInfo) -> Self {
         TensorMetadata {
             name: spec.name.to_string(),
-            datatype: spec.datatype.to_string(),
+            datatype: spec.datatype.as_str().to_string(),
             shape: spec.shape.to_vec(),
         }
     }
@@ -105,7 +105,7 @@ impl InferResponse {
     pub(super) fn from_inference(
         model: &Model,
         id: Option<String>,
-        mut result: InferenceOutput,
+        result: InferenceOutput,
         outputs: &[TensorInfo],
         selected: &[usize],
         encodings: &[Encoding],
@@ -121,14 +121,14 @@ impl InferResponse {
         let mut has_binary = false;
 
         for (&index, encoding) in selected.iter().zip(encodings) {
-            let tensor = std::mem::take(&mut result.tensors[index]);
+            let tensor = &result.tensors[index];
             let output_info = &outputs[index];
             let (data, parameters) = match encoding {
-                Encoding::Json => (Some(tensor), None),
+                Encoding::Json => (Some(tensor.f32s().collect()), None),
                 Encoding::Binary => {
                     has_binary = true;
                     let start = binary_data.len();
-                    binary_data.extend(tensor.iter().flat_map(|value| value.to_le_bytes()));
+                    binary_data.extend_from_slice(tensor.as_bytes());
                     (
                         None,
                         Some(OutputTensorParameters {
@@ -144,7 +144,7 @@ impl InferResponse {
                     shape[0] = batch_size as i64;
                     shape
                 },
-                datatype: output_info.datatype.clone(),
+                datatype: output_info.datatype.as_str().to_string(),
                 data,
                 parameters,
             })

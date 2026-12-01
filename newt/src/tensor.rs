@@ -1,23 +1,55 @@
 use bytes::Bytes;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataType {
+    Fp32,
+}
+
+impl DataType {
+    pub(crate) fn parse(name: &str) -> Option<DataType> {
+        match name {
+            "FP32" => Some(DataType::Fp32),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        match self {
+            DataType::Fp32 => 4,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            DataType::Fp32 => "FP32",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Tensor {
     bytes: Bytes,
     shape: Vec<usize>,
+    datatype: DataType,
 }
 
 impl Tensor {
-    pub(crate) fn from_bytes(bytes: Bytes, shape: Vec<usize>) -> Self {
+    pub(crate) fn from_bytes(bytes: Bytes, shape: Vec<usize>, datatype: DataType) -> Self {
         debug_assert!(
             !shape.is_empty(),
             "tensor shape must have a batch dimension"
         );
         debug_assert_eq!(
             bytes.len(),
-            4 * shape.iter().product::<usize>(),
-            "tensor bytes must hold exactly {shape:?} f32 values"
+            datatype.size() * shape.iter().product::<usize>(),
+            "tensor bytes must hold exactly {shape:?} {} values",
+            datatype.as_str()
         );
-        Self { bytes, shape }
+        Self {
+            bytes,
+            shape,
+            datatype,
+        }
     }
 
     pub(crate) fn from_f32(values: &[f32], shape: Vec<usize>) -> Self {
@@ -29,6 +61,7 @@ impl Tensor {
                     .collect::<Vec<u8>>(),
             ),
             shape,
+            DataType::Fp32,
         )
     }
 
@@ -36,11 +69,15 @@ impl Tensor {
         self.shape[0]
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn datatype(&self) -> DataType {
+        self.datatype
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    #[cfg(any(feature = "ort", feature = "tract", test))]
     pub(crate) fn f32s(&self) -> impl Iterator<Item = f32> + '_ {
         self.bytes
             .as_chunks::<4>()
@@ -61,7 +98,7 @@ pub(crate) fn tensors(images: &[Vec<f32>]) -> Vec<Tensor> {
 
 #[cfg(test)]
 mod tests {
-    use super::Tensor;
+    use super::{DataType, Tensor};
     use bytes::Bytes;
 
     #[test]
@@ -79,6 +116,7 @@ mod tests {
         let tensor = Tensor::from_bytes(
             Bytes::from_static(&[0, 0, 128, 63, 0, 0, 0, 192]),
             vec![1, 2],
+            DataType::Fp32,
         );
         assert_eq!(tensor.f32s().collect::<Vec<_>>(), [1.0, -2.0]);
     }
@@ -87,16 +125,20 @@ mod tests {
     fn as_bytes_returns_the_wrapped_bytes_untouched() {
         let raw = Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(
-            Tensor::from_bytes(raw.clone(), vec![1, 2]).as_bytes(),
+            Tensor::from_bytes(raw.clone(), vec![1, 2], DataType::Fp32).as_bytes(),
             &raw[..]
         );
     }
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "tensor bytes must hold exactly [1, 2] f32 values")]
+    #[should_panic(expected = "tensor bytes must hold exactly [1, 2] FP32 values")]
     fn bytes_that_do_not_match_the_shape_are_a_bug() {
-        Tensor::from_bytes(Bytes::from_static(&[0, 0, 128, 63]), vec![1, 2]);
+        Tensor::from_bytes(
+            Bytes::from_static(&[0, 0, 128, 63]),
+            vec![1, 2],
+            DataType::Fp32,
+        );
     }
 
     #[test]
