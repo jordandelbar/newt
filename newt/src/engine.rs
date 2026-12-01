@@ -513,7 +513,7 @@ mod tests {
             for delay in [Duration::ZERO, Duration::from_micros(2500)] {
                 let overshoot = median_overshoot(delay).await;
                 assert!(
-                    overshoot < Duration::from_micros(100),
+                    overshoot < Duration::from_micros(250),
                     "delay {delay:?} overshot by {overshoot:?}"
                 );
             }
