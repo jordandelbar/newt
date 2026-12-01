@@ -18,6 +18,21 @@ trait JsonElement: Element {
     type Json: DeserializeOwned + Serialize;
     fn from_json(value: Self::Json) -> Self;
     fn to_json(self) -> Self::Json;
+    fn non_finite(self) -> Option<u128> {
+        None
+    }
+}
+
+fn non_finite_marker(value: f64) -> Option<u128> {
+    if value.is_nan() {
+        Some(response::NAN)
+    } else if value == f64::INFINITY {
+        Some(response::INFINITY)
+    } else if value == f64::NEG_INFINITY {
+        Some(response::NEG_INFINITY)
+    } else {
+        None
+    }
 }
 
 macro_rules! json_element {
@@ -30,7 +45,20 @@ macro_rules! json_element {
     };
 }
 
-json_element!(bool, u8, u16, u32, u64, i8, i16, i32, i64, f32, f64);
+json_element!(bool, u8, u16, u32, u64, i8, i16, i32, i64);
+
+macro_rules! json_float {
+    ($($t:ty),*) => {
+        $(impl JsonElement for $t {
+            type Json = $t;
+            fn from_json(value: $t) -> $t { value }
+            fn to_json(self) -> $t { self }
+            fn non_finite(self) -> Option<u128> { non_finite_marker(self as f64) }
+        })*
+    };
+}
+
+json_float!(f32, f64);
 
 impl JsonElement for f16 {
     type Json = f64;
@@ -42,7 +70,12 @@ impl JsonElement for f16 {
     fn to_json(self) -> f64 {
         self.to_f64()
     }
+
+    fn non_finite(self) -> Option<u128> {
+        non_finite_marker(self.to_f64())
+    }
 }
+
 impl JsonElement for bf16 {
     type Json = f64;
 
@@ -52,6 +85,10 @@ impl JsonElement for bf16 {
 
     fn to_json(self) -> f64 {
         self.to_f64()
+    }
+
+    fn non_finite(self) -> Option<u128> {
+        non_finite_marker(self.to_f64())
     }
 }
 
@@ -1291,6 +1328,56 @@ mod tests {
                 .await;
 
                 assert_eq!(output["data"].to_string(), "[-0.0,0.0,0.0]", "{datatype:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn non_finite_outputs_are_written_like_triton() {
+            for datatype in [
+                DataType::Fp16,
+                DataType::Fp32,
+                DataType::Fp64,
+                DataType::Bf16,
+            ] {
+                let (model, mut jobs) =
+                    Model::stub("m", Load::Loaded(model(DataType::Fp32, datatype)));
+                let state = AppState::with(vec![model]);
+                let worker = tokio::spawn(async move {
+                    let job = jobs.recv().await.unwrap();
+                    let bytes = match datatype {
+                        DataType::Fp16 => bits(&[0x7C00, 0xFC00, 0x7E00]),
+                        DataType::Bf16 => bits(&[0x7F80, 0xFF80, 0x7FC0]),
+                        DataType::Fp64 => [f64::INFINITY, f64::NEG_INFINITY, f64::NAN]
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect(),
+                        _ => [f32::INFINITY, f32::NEG_INFINITY, f32::NAN]
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect(),
+                    };
+                    let reply = Tensor::from_bytes(bytes.into(), vec![1, 3], datatype);
+                    job.reply
+                        .send(Ok(InferenceOutput {
+                            tensors: vec![reply],
+                        }))
+                        .unwrap();
+                });
+                let request = json!({
+                    "id": "\u{1}NaN",
+                    "inputs": [{"name": "x", "shape": [1, 3], "datatype": "FP32", "data": [1, 2, 3]}],
+                });
+
+                let response = post(state, "/v2/models/m/infer", request.to_string()).await;
+
+                worker.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let text = String::from_utf8(super::bytes(response).await).unwrap();
+                assert!(
+                    text.contains(r#""data":[Infinity,-Infinity,NaN]"#),
+                    "{datatype:?}: {text}"
+                );
+                assert!(text.contains(r#""id":"\u0001NaN""#), "{text}");
             }
         }
 
