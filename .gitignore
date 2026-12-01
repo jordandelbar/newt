@@ -40,3 +40,6 @@ lefthook-local.yml
 /model_repository
 
 .zed
+
+# Core dumps
+core.[0-9]*
