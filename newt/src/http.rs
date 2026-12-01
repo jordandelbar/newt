@@ -1,16 +1,59 @@
 use axum::http::StatusCode;
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     AppState,
     engine::{InferError, submit},
-    tensor::Tensor,
+    tensor::{Element, Tensor},
 };
+use half::{bf16, f16};
 
 mod request;
 mod response;
 
 use request::WireRequest;
 use response::{Encoding, ErrorBody, ModelMetadata, ServerMetadata, TensorMetadata};
+
+trait JsonElement: Element {
+    type Json: DeserializeOwned + Serialize;
+    fn from_json(value: Self::Json) -> Self;
+    fn to_json(self) -> Self::Json;
+}
+
+macro_rules! json_element {
+    ($($t:ty),*) => {
+        $(impl JsonElement for $t {
+            type Json = $t;
+            fn from_json(value: $t) -> $t { value }
+            fn to_json(self) -> $t { self }
+        })*
+    };
+}
+
+json_element!(bool, u8, u16, u32, u64, i8, i16, i32, i64, f32, f64);
+
+impl JsonElement for f16 {
+    type Json = f64;
+
+    fn from_json(value: f64) -> f16 {
+        f16::from_f64(value)
+    }
+
+    fn to_json(self) -> f64 {
+        self.to_f64()
+    }
+}
+impl JsonElement for bf16 {
+    type Json = f64;
+
+    fn from_json(value: f64) -> bf16 {
+        bf16::from_f64(value)
+    }
+
+    fn to_json(self) -> f64 {
+        self.to_f64()
+    }
+}
 
 pub(crate) fn app(state: AppState, max_request_bytes: usize) -> axum::Router {
     use axum::routing::{get, post};

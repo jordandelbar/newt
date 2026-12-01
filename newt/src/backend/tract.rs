@@ -1,7 +1,8 @@
 use super::{RunBatch, pack_inputs, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::ModelInfo;
-use crate::tensor::{DataType, Element, Tensor, with_element};
+use crate::tensor::{Element, Tensor, with_element};
+use half::bf16;
 use tract_onnx::prelude::tract_linalg::multithread::{Executor, set_default_executor};
 use tract_onnx::prelude::*;
 
@@ -28,7 +29,7 @@ impl TractInstance {
         })
     }
 
-    fn run_typed<T: Element + Datum>(
+    fn run_typed<T: TractElement>(
         &mut self,
         inputs: Vec<Tensor>,
     ) -> Result<Vec<InferenceOutput>, Error> {
@@ -38,8 +39,7 @@ impl TractInstance {
         }
         let input = self.input.downcast_mut::<Vec<T>>().expect("set just above");
         let shape = pack_inputs(&self.info.input, inputs, input)?;
-        let input_tensor =
-            tract_onnx::prelude::Tensor::from_shape(&shape, input).map_err(|e| e.to_string())?;
+        let input_tensor = T::to_tract(&shape, input)?;
         let outputs = self
             .model
             .run(tvec!(input_tensor.into()))
@@ -53,7 +53,7 @@ impl TractInstance {
             })
             .collect();
         for (output_tensor, output_info) in outputs.iter().zip(&self.info.outputs) {
-            let bytes = with_element!(output_info.datatype, U => output_bytes::<U>(output_tensor, &output_info.name))?;
+            let bytes = with_element!(output_info.datatype, U => U::tract_bytes(output_tensor, &output_info.name))?;
             let slices = split_outputs(output_info, bytes, &batch_sizes)?;
             for (result, tensor) in results.iter_mut().zip(slices) {
                 result.tensors.push(tensor);
@@ -74,6 +74,41 @@ fn output_bytes<T: Element + Datum>(
         .as_slice()
         .ok_or_else(|| format!("output {name} is not contiguous"))?;
     Ok(T::write(data))
+}
+
+trait TractElement: Element {
+    fn to_tract(shape: &[usize], data: &[Self]) -> Result<tract_onnx::prelude::Tensor, Error>;
+    fn tract_bytes(tensor: &tract_onnx::prelude::Tensor, name: &str)
+    -> Result<bytes::Bytes, Error>;
+}
+
+macro_rules! tract_element {
+    ($($t:ty),*) => {
+        $(impl TractElement for $t {
+            fn to_tract(shape: &[usize], data: &[Self]) -> Result<tract_onnx::prelude::Tensor, Error> {
+                tract_onnx::prelude::Tensor::from_shape(shape, data).map_err(|e| e.to_string())
+            }
+
+            fn tract_bytes(tensor: &tract_onnx::prelude::Tensor, name: &str) -> Result<bytes::Bytes, Error> {
+                output_bytes::<$t>(tensor, name)
+            }
+        })*
+    };
+}
+
+tract_element!(bool, u8, u16, u32, u64, i8, i16, i32, i64, f16, f32, f64);
+
+impl TractElement for bf16 {
+    fn to_tract(_shape: &[usize], _data: &[Self]) -> Result<tract_onnx::prelude::Tensor, Error> {
+        Err("unsupported datatype BF16".to_string())
+    }
+
+    fn tract_bytes(
+        _tensor: &tract_onnx::prelude::Tensor,
+        _name: &str,
+    ) -> Result<bytes::Bytes, Error> {
+        Err("unsupported datatype BF16".to_string())
+    }
 }
 
 impl RunBatch for TractInstance {

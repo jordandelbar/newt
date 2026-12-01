@@ -3,8 +3,10 @@ use axum::response::IntoResponse;
 use crate::{
     engine::{InferError, InferenceOutput},
     model::{Model, TensorInfo},
-    tensor::{DataType, Element, Tensor, with_element},
+    tensor::{Element, Tensor, with_element},
 };
+
+use super::JsonElement;
 
 #[derive(serde::Serialize)]
 pub(crate) struct ServerMetadata {
@@ -71,7 +73,8 @@ impl serde::Serialize for JsonData {
         with_element!(self.0.datatype(), T => {
             let mut values: Vec<T> = Vec::new();
             T::read(self.0.as_bytes(), &mut values);
-            serde::Serialize::serialize(&values, serializer)
+            let json: Vec<_> = values.into_iter().map(T::to_json).collect();
+            serde::Serialize::serialize(&json, serializer)
         })
     }
 }

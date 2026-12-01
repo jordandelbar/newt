@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use half::{bf16, f16};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataType {
@@ -11,7 +12,10 @@ pub enum DataType {
     Int16,
     Int32,
     Int64,
+    Fp16,
     Fp32,
+    Fp64,
+    Bf16,
 }
 
 impl DataType {
@@ -26,7 +30,10 @@ impl DataType {
             "INT32" => Some(DataType::Int32),
             "UINT64" => Some(DataType::Uint64),
             "INT64" => Some(DataType::Int64),
+            "FP16" => Some(DataType::Fp16),
             "FP32" => Some(DataType::Fp32),
+            "FP64" => Some(DataType::Fp64),
+            "BF16" => Some(DataType::Bf16),
             _ => None,
         }
     }
@@ -42,7 +49,10 @@ impl DataType {
             DataType::Int32 => 4,
             DataType::Uint64 => 8,
             DataType::Int64 => 8,
+            DataType::Fp16 => 2,
             DataType::Fp32 => 4,
+            DataType::Fp64 => 8,
+            DataType::Bf16 => 2,
         }
     }
 
@@ -57,7 +67,10 @@ impl DataType {
             DataType::Int32 => "INT32",
             DataType::Uint64 => "UINT64",
             DataType::Int64 => "INT64",
+            DataType::Fp16 => "FP16",
             DataType::Fp32 => "FP32",
+            DataType::Fp64 => "FP64",
+            DataType::Bf16 => "BF16",
         }
     }
 }
@@ -92,12 +105,12 @@ macro_rules! element {
     };
 }
 
-element!(u8, u16, u32, u64, i8, i16, i32, i64, f32);
+element!(u8, u16, u32, u64, i8, i16, i32, i64, f16, f32, f64, bf16);
 
 macro_rules! with_element {
     ($datatype:expr, $T:ident => $body:expr) => {
         match $datatype {
-            DataType::Bool => {
+            $crate::tensor::DataType::Bool => {
                 type $T = bool;
                 $body
             }
@@ -135,6 +148,18 @@ macro_rules! with_element {
             }
             $crate::tensor::DataType::Fp32 => {
                 type $T = f32;
+                $body
+            }
+            $crate::tensor::DataType::Fp16 => {
+                type $T = ::half::f16;
+                $body
+            }
+            $crate::tensor::DataType::Fp64 => {
+                type $T = f64;
+                $body
+            }
+            $crate::tensor::DataType::Bf16 => {
+                type $T = ::half::bf16;
                 $body
             }
         }
@@ -220,7 +245,7 @@ mod tests {
     use super::{DataType, Element, Tensor};
     use bytes::Bytes;
 
-    const ALL: [(DataType, &str, usize); 10] = [
+    const ALL: [(DataType, &str, usize); 13] = [
         (DataType::Bool, "BOOL", 1),
         (DataType::Uint8, "UINT8", 1),
         (DataType::Int8, "INT8", 1),
@@ -230,7 +255,10 @@ mod tests {
         (DataType::Int32, "INT32", 4),
         (DataType::Uint64, "UINT64", 8),
         (DataType::Int64, "INT64", 8),
+        (DataType::Fp16, "FP16", 2),
         (DataType::Fp32, "FP32", 4),
+        (DataType::Fp64, "FP64", 8),
+        (DataType::Bf16, "BF16", 2),
     ];
 
     #[test]
@@ -250,7 +278,7 @@ mod tests {
 
     #[test]
     fn names_outside_the_supported_set_do_not_parse() {
-        for name in ["FP16", "BF16", "FP64", "BYTES", "fp32", "INT128", ""] {
+        for name in ["BYTES", "fp16", "fp32", "INT128", ""] {
             assert_eq!(DataType::parse(name), None, "{name}");
         }
     }
@@ -320,6 +348,19 @@ mod tests {
         round_trips(&[i32::MIN, -1, 0, i32::MAX]);
         round_trips(&[i64::MIN, -1, 0, i64::MAX]);
         round_trips(&[f32::MIN, -1.5, 0.0, f32::MAX]);
+        round_trips(&[f64::MIN, -1.5, 0.0, f64::MAX]);
+        round_trips(&[
+            half::f16::MIN,
+            half::f16::NEG_ONE,
+            half::f16::ZERO,
+            half::f16::MAX,
+        ]);
+        round_trips(&[
+            half::bf16::MIN,
+            half::bf16::NEG_ONE,
+            half::bf16::ZERO,
+            half::bf16::MAX,
+        ]);
         round_trips(&[true, false, true]);
     }
 
