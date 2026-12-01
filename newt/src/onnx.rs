@@ -45,7 +45,10 @@ fn datatype(elem_type: Option<i32>) -> Result<DataType, Error> {
         Onnx::Int16 => DataType::Int16,
         Onnx::Int32 => DataType::Int32,
         Onnx::Int64 => DataType::Int64,
+        Onnx::Float16 => DataType::Fp16,
         Onnx::Float => DataType::Fp32,
+        Onnx::Double => DataType::Fp64,
+        Onnx::Bfloat16 => DataType::Bf16,
         other => return Err(format!("unsupported datatype {}", other.as_str_name())),
     })
 }
@@ -114,7 +117,10 @@ mod tests {
             (Onnx::Int16, DataType::Int16),
             (Onnx::Int32, DataType::Int32),
             (Onnx::Int64, DataType::Int64),
+            (Onnx::Float16, DataType::Fp16),
             (Onnx::Float, DataType::Fp32),
+            (Onnx::Double, DataType::Fp64),
+            (Onnx::Bfloat16, DataType::Bf16),
         ];
         for (onnx, expected) in cases {
             assert_eq!(datatype(Some(onnx as i32)), Ok(expected), "{onnx:?}");
@@ -123,7 +129,7 @@ mod tests {
 
     #[test]
     fn refuses_unsupported_types_by_onnx_name() {
-        for onnx in [Onnx::Float16, Onnx::Double, Onnx::Bfloat16, Onnx::String] {
+        for onnx in [Onnx::String, Onnx::Complex64, Onnx::Float8e4m3fn] {
             let expected = format!("unsupported datatype {}", onnx.as_str_name());
             assert_eq!(datatype(Some(onnx as i32)), Err(expected));
         }

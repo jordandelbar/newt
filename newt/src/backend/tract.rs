@@ -1,7 +1,9 @@
 use super::{RunBatch, pack_inputs, split_outputs};
-use crate::engine::{Error, InferenceOutput};
-use crate::model::ModelInfo;
-use crate::tensor::{Element, Tensor, with_element};
+use crate::{
+    engine::{Error, InferenceOutput},
+    model::ModelInfo,
+    tensor::{DataType, Element, Tensor, with_element},
+};
 use half::bf16;
 use tract_onnx::prelude::tract_linalg::multithread::{Executor, set_default_executor};
 use tract_onnx::prelude::*;
@@ -17,6 +19,13 @@ pub struct TractInstance {
 
 impl TractInstance {
     pub fn load(model_path: &str, info: ModelInfo) -> TractResult<Self> {
+        let mut tensors = std::iter::once(&info.input).chain(&info.outputs);
+        if let Some(t) = tensors.find(|t| t.datatype == DataType::Bf16) {
+            return Err(TractError::msg(format!(
+                "{}: unsupported datatype BF16",
+                t.name
+            )));
+        }
         set_default_executor(Executor::multithread(THREADS)); // process-wide
         let model = tract_onnx::onnx()
             .model_for_path(model_path)?
@@ -128,6 +137,23 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../model_repository/image_classifier/1/model.onnx"
     );
+
+    #[test]
+    fn bf16_tensors_are_refused_at_load() {
+        let mut input = ModelInfo::resnet();
+        input.input.datatype = DataType::Bf16;
+        let mut output = ModelInfo::resnet();
+        output.outputs[0].datatype = DataType::Bf16;
+        for (info, name) in [(input, "image"), (output, "logits")] {
+            let error = TractInstance::load("no/such/model.onnx", info)
+                .err()
+                .expect("BF16 must be refused");
+            assert_eq!(
+                error.to_string(),
+                format!("{name}: unsupported datatype BF16")
+            );
+        }
+    }
 
     fn fixed_image() -> Vec<f32> {
         (0..IMAGE).map(|i| (i % 257) as f32 / 128.0 - 1.0).collect()
