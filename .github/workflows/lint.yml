@@ -23,7 +23,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       - name: Run local checks
         run: nix develop --no-update-lock-file -c lefthook run pre-push
       - name: Check commit messages
