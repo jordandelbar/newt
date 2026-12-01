@@ -1239,6 +1239,93 @@ mod tests {
             assert_eq!(output["data"], json!([0.5, -1.5, 2.0]));
         }
 
+        fn bits(values: &[u16]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+
+        #[tokio::test]
+        async fn fp16_rounds_once_accepts_integers_and_overflows_to_inf() {
+            let output = round_trip(
+                model(DataType::Fp16, DataType::Fp16),
+                json!([0.1, 1, 70000]),
+                bits(&[0x2E66, 0x3C00, 0x7C00]),
+                Tensor::from_bytes(
+                    bits(&[0x2E66, 0x3C00, 0xC000]).into(),
+                    vec![1, 3],
+                    DataType::Fp16,
+                ),
+            )
+            .await;
+
+            assert_eq!(output["datatype"], "FP16");
+            assert_eq!(output["data"], json!([0.0999755859375, 1.0, -2.0]));
+        }
+
+        #[tokio::test]
+        async fn bf16_keeps_the_fp32_range_with_less_precision() {
+            let output = round_trip(
+                model(DataType::Bf16, DataType::Bf16),
+                json!([0.1, 70000, 1e38]),
+                bits(&[0x3DCD, 0x4789, 0x7E96]),
+                Tensor::from_bytes(
+                    bits(&[0x3DCD, 0x4789, 0x3F80]).into(),
+                    vec![1, 3],
+                    DataType::Bf16,
+                ),
+            )
+            .await;
+
+            assert_eq!(output["datatype"], "BF16");
+            assert_eq!(output["data"], json!([0.10009765625, 70144.0, 1.0]));
+        }
+
+        #[tokio::test]
+        async fn half_precision_keeps_the_sign_of_zero() {
+            for datatype in [DataType::Fp16, DataType::Bf16] {
+                let output = round_trip(
+                    model(datatype, datatype),
+                    json!([-0.0, 0.0, -0.0]),
+                    bits(&[0x8000, 0x0000, 0x8000]),
+                    Tensor::from_bytes(bits(&[0x8000, 0, 0]).into(), vec![1, 3], datatype),
+                )
+                .await;
+
+                assert_eq!(output["data"].to_string(), "[-0.0,0.0,0.0]", "{datatype:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn fp64_stays_exact() {
+            let values = [0.1, 1e308, f64::MIN_POSITIVE];
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let reply = Tensor::from_bytes(bytes.clone().into(), vec![1, 3], DataType::Fp64);
+
+            let output = round_trip(
+                model(DataType::Fp64, DataType::Fp64),
+                json!(values),
+                bytes,
+                reply,
+            )
+            .await;
+
+            assert_eq!(output["datatype"], "FP64");
+            assert_eq!(output["data"], json!(values));
+        }
+
+        #[tokio::test]
+        async fn fp16_input_with_an_fp32_output() {
+            let output = round_trip(
+                model(DataType::Fp16, DataType::Fp32),
+                json!([0.5, -1.5, 2]),
+                bits(&[0x3800, 0xBE00, 0x4000]),
+                Tensor::from_f32(&[0.5, -1.5, 2.0], vec![1, 3]),
+            )
+            .await;
+
+            assert_eq!(output["datatype"], "FP32");
+            assert_eq!(output["data"], json!([0.5, -1.5, 2.0]));
+        }
+
         #[rstest]
         #[case::above_uint8(DataType::Uint8, json!([1, 300, 2]))]
         #[case::negative_unsigned(DataType::Uint32, json!([1, -1, 2]))]
