@@ -1,13 +1,13 @@
 use axum::body::Bytes;
 
-use super::InferRequest;
-use super::response::Encoding;
-use crate::engine::InferError;
-use crate::model::ModelInfo;
-use crate::protocol::{
-    check_input, check_json_input, check_raw_input, select_outputs, single_input,
+use super::{InferRequest, JsonElement, response::Encoding};
+
+use crate::{
+    engine::InferError,
+    model::ModelInfo,
+    protocol::{check_input, check_json_input, check_raw_input, select_outputs, single_input},
+    tensor::{DataType, with_element},
 };
-use crate::tensor::{DataType, Element, with_element};
 
 #[derive(serde::Deserialize)]
 struct RequestParameters {
@@ -87,7 +87,6 @@ struct WireJsonInputTensor<T> {
     data: Vec<T>,
 }
 
-/// A JSON input whose `data` was parsed as the model's datatype and encoded.
 pub(super) struct JsonInputTensor {
     name: String,
     shape: Vec<i64>,
@@ -154,18 +153,17 @@ impl WireRequest {
     }
 }
 
-fn parse_json<T: Element + serde::de::DeserializeOwned>(
-    body: &[u8],
-) -> Result<WireRequest, InferError> {
-    let request: WireInferRequest<WireJsonInputTensor<T>> = serde_json::from_slice(body)
+fn parse_json<T: JsonElement>(body: &[u8]) -> Result<WireRequest, InferError> {
+    let request: WireInferRequest<WireJsonInputTensor<T::Json>> = serde_json::from_slice(body)
         .map_err(|error| InferError::BadRequest(format!("invalid JSON: {error}")))?;
     Ok(WireRequest::Json(request.map_inputs(|input| {
+        let values: Vec<T> = input.data.into_iter().map(T::from_json).collect();
         JsonInputTensor {
             name: input.name,
             shape: input.shape,
             datatype: input.datatype,
-            len: input.data.len(),
-            data: T::write(&input.data),
+            len: values.len(),
+            data: T::write(&values),
         }
     })))
 }
