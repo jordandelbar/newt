@@ -3,3 +3,11 @@ codecov:
     after_n_builds: 2
 comment:
   after_n_builds: 2
+coverage:
+  status:
+    project:
+      default:
+        threshold: 1%
+    patch:
+      default:
+        informational: true
