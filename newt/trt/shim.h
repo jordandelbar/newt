@@ -7,6 +7,11 @@
 #include <string>
 #include <vector>
 
+struct InputBuffer {
+    std::string name;
+    size_t bytes = 0;
+};
+
 struct OutputBuffer {
     std::string name;
     void* device = nullptr;
@@ -14,8 +19,8 @@ struct OutputBuffer {
 };
 
 struct Slot {
-    void* d_in = nullptr;
-    void* h_in = nullptr;
+    std::vector<void*> d_in;
+    std::vector<void*> h_in;
     std::vector<void*> h_out;
     cudaEvent_t uploaded = nullptr;
     cudaEvent_t done = nullptr;
@@ -29,15 +34,14 @@ class TrtEngine {
     std::unique_ptr<nvinfer1::IExecutionContext> context;
     cudaStream_t stream = nullptr;
     cudaStream_t compute = nullptr;
-    std::string input_name;
+    std::vector<InputBuffer> inputs;
     std::vector<OutputBuffer> outputs;
     Slot slots[2];
     int32_t max_batch = 0;
-    size_t in_bytes = 0;
 };
 
 std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes);
-rust::Slice<uint8_t> input_buffer(TrtEngine& e, uint32_t slot);
+rust::Slice<uint8_t> input_buffer(TrtEngine& e, uint32_t slot, size_t index);
 rust::Slice<const uint8_t> output_buffer(const TrtEngine& e, uint32_t slot, size_t index);
 int32_t io_tensor_count(const TrtEngine& e);
 void enqueue(TrtEngine& e, uint32_t slot, int32_t batch);

@@ -22,7 +22,7 @@ mod ffi {
         type TrtEngine;
 
         fn load_engine(bytes: &[u8]) -> Result<UniquePtr<TrtEngine>>;
-        fn input_buffer(e: Pin<&mut TrtEngine>, slot: u32) -> &mut [u8];
+        fn input_buffer(e: Pin<&mut TrtEngine>, slot: u32, index: usize) -> &mut [u8];
         fn output_buffer(e: &TrtEngine, slot: u32, index: usize) -> Result<&[u8]>;
         fn io_tensor_count(e: &TrtEngine) -> i32;
         fn enqueue(e: Pin<&mut TrtEngine>, slot: u32, batch: i32) -> Result<()>;
@@ -88,25 +88,36 @@ impl ModelInstance for TensorrtInstance {
         if self.in_flight.len() == SLOTS as usize {
             return Err("both slots are in use".to_string());
         }
-        // TODO(#25): bind every input, not only the first.
-        let [inputs] = <[Vec<Tensor>; 1]>::try_from(inputs)
-            .map_err(|_| "this backend binds exactly one input".to_string())?;
-        let batch_sizes: Vec<usize> = inputs.iter().map(|tensor| tensor.batch_size()).collect();
+        if inputs.len() != self.info.inputs.len() {
+            return Err(format!(
+                "expected {} inputs, got {}",
+                self.info.inputs.len(),
+                inputs.len()
+            ));
+        }
+        let batch_sizes: Vec<usize> = inputs
+            .first()
+            .ok_or("batch has no inputs")?
+            .iter()
+            .map(|tensor| tensor.batch_size())
+            .collect();
         let rows: usize = batch_sizes.iter().sum();
         if rows == 0 || rows > self.max_batch {
             return Err(format!("batch of {rows} does not fit the engine"));
         }
-        let item_bytes = self.info.inputs[0].datatype.size() * self.info.inputs[0].item_len();
         let slot = self.next_slot;
-        let buffer = ffi::input_buffer(self.engine.pin_mut(), slot);
-        let mut offset = 0;
-        for input in &inputs {
-            let bytes = input.as_bytes();
-            if bytes.len() != input.batch_size() * item_bytes {
-                return Err("input size is incorrect".to_string());
+        for (index, (expected, tensors)) in self.info.inputs.iter().zip(inputs).enumerate() {
+            let item_bytes = expected.datatype.size() * expected.item_len();
+            let buffer = ffi::input_buffer(self.engine.pin_mut(), slot, index);
+            let mut offset = 0;
+            for tensor in &tensors {
+                let bytes = tensor.as_bytes();
+                if bytes.len() != tensor.batch_size() * item_bytes {
+                    return Err("input size is incorrect".to_string());
+                }
+                buffer[offset..offset + bytes.len()].copy_from_slice(bytes);
+                offset += bytes.len();
             }
-            buffer[offset..offset + bytes.len()].copy_from_slice(bytes);
-            offset += bytes.len();
         }
         ffi::enqueue(self.engine.pin_mut(), slot, rows as i32).map_err(|e| e.to_string())?;
         self.in_flight.push_back((slot, batch_sizes));
