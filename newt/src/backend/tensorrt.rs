@@ -84,16 +84,19 @@ impl TensorrtInstance {
 }
 
 impl ModelInstance for TensorrtInstance {
-    fn submit(&mut self, inputs: Vec<Tensor>) -> Result<(), Error> {
+    fn submit(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<(), Error> {
         if self.in_flight.len() == SLOTS as usize {
             return Err("both slots are in use".to_string());
         }
+        // TODO(#25): bind every input, not only the first.
+        let [inputs] = <[Vec<Tensor>; 1]>::try_from(inputs)
+            .map_err(|_| "this backend binds exactly one input".to_string())?;
         let batch_sizes: Vec<usize> = inputs.iter().map(|tensor| tensor.batch_size()).collect();
         let rows: usize = batch_sizes.iter().sum();
         if rows == 0 || rows > self.max_batch {
             return Err(format!("batch of {rows} does not fit the engine"));
         }
-        let item_bytes = self.info.input.datatype.size() * self.info.input.item_len();
+        let item_bytes = self.info.inputs[0].datatype.size() * self.info.inputs[0].item_len();
         let slot = self.next_slot;
         let buffer = ffi::input_buffer(self.engine.pin_mut(), slot);
         let mut offset = 0;
@@ -197,7 +200,7 @@ mod tests {
         instance: &mut TensorrtInstance,
         inputs: Vec<Tensor>,
     ) -> Result<Vec<InferenceOutput>, Error> {
-        instance.submit(inputs)?;
+        instance.submit(vec![inputs])?;
         instance.collect()
     }
 
@@ -218,7 +221,7 @@ mod tests {
         let info = crate::onnx::read_model_info(MODEL_PATH).unwrap();
         OrtInstance::load(MODEL_PATH, info)
             .unwrap()
-            .run(tensors(&images()))
+            .run(vec![tensors(&images())])
             .unwrap()
     }
 
@@ -314,7 +317,7 @@ mod tests {
         let mut instance = trt("fp32");
         let too_many = instance.max_batch().unwrap() + 1;
 
-        let refused = instance.submit(tensors(&vec![vec![0.0; IMAGE]; too_many]));
+        let refused = instance.submit(vec![tensors(&vec![vec![0.0; IMAGE]; too_many])]);
 
         assert_eq!(
             refused.unwrap_err(),
@@ -336,9 +339,9 @@ mod tests {
         let first_alone = infer(&mut instance, tensors(std::slice::from_ref(&first))).unwrap();
         let second_alone = infer(&mut instance, tensors(std::slice::from_ref(&second))).unwrap();
 
-        instance.submit(tensors(&[first])).unwrap();
-        instance.submit(tensors(&[second])).unwrap();
-        let third_while_both_slots_are_busy = instance.submit(tensors(&[third]));
+        instance.submit(vec![tensors(&[first])]).unwrap();
+        instance.submit(vec![tensors(&[second])]).unwrap();
+        let third_while_both_slots_are_busy = instance.submit(vec![tensors(&[third])]);
         let first_back = instance.collect().unwrap();
         let second_back = instance.collect().unwrap();
 

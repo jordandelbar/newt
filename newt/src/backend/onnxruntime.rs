@@ -39,19 +39,22 @@ impl OrtInstance {
 
     fn run_typed<T: Element + ort::value::PrimitiveTensorElementType>(
         &mut self,
-        inputs: Vec<Tensor>,
+        inputs: Vec<Vec<Tensor>>,
     ) -> Result<Vec<InferenceOutput>, Error> {
+        // TODO(#25): bind every input, not only the first.
+        let [inputs] = <[Vec<Tensor>; 1]>::try_from(inputs)
+            .map_err(|_| "this backend binds exactly one input".to_string())?;
         let batch_sizes: Vec<usize> = inputs.iter().map(|tensor| tensor.batch_size()).collect();
         if !self.input.is::<Vec<T>>() {
             self.input = Box::new(Vec::<T>::new());
         }
         let input = self.input.downcast_mut::<Vec<T>>().expect("set just above");
-        let shape = pack_inputs(&self.info.input, inputs, input)?;
+        let shape = pack_inputs(&self.info.inputs[0], inputs, input)?;
         let input_tensor = ort::value::TensorRef::from_array_view((shape, input.as_slice()))
             .map_err(|error| error.to_string())?;
         let outputs = self
             .session
-            .run(ort::inputs![self.info.input.name.as_str() => input_tensor])
+            .run(ort::inputs![self.info.inputs[0].name.as_str() => input_tensor])
             .map_err(|error| error.to_string())?;
 
         let mut results: Vec<InferenceOutput> = (0..batch_sizes.len())
@@ -85,8 +88,8 @@ fn output_bytes<T: Element + ort::value::PrimitiveTensorElementType>(
 }
 
 impl RunBatch for OrtInstance {
-    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
-        with_element!(self.info.input.datatype, T => self.run_typed::<T>(inputs))
+    fn run(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, Error> {
+        with_element!(self.info.inputs[0].datatype, T => self.run_typed::<T>(inputs))
     }
 }
 
@@ -131,11 +134,15 @@ mod tests {
             .expect("model setup failed");
             let first = vec![0.0; IMAGE];
             let second = fixed_image();
-            let first_alone = instance.run(tensors(std::slice::from_ref(&first))).unwrap();
-            let second_alone = instance
-                .run(tensors(std::slice::from_ref(&second)))
+            let first_alone = instance
+                .run(vec![tensors(std::slice::from_ref(&first))])
                 .unwrap();
-            let together = instance.run(tensors(&[first, second.clone()])).unwrap();
+            let second_alone = instance
+                .run(vec![tensors(std::slice::from_ref(&second))])
+                .unwrap();
+            let together = instance
+                .run(vec![tensors(&[first, second.clone()])])
+                .unwrap();
             assert_eq!(together.len(), 2);
             for (row, alone) in together
                 .iter()
@@ -152,10 +159,12 @@ mod tests {
                 }
             }
             assert!(
-                instance.run(tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
+                instance
+                    .run(vec![tensors(&[vec![0.0; IMAGE - 1]])])
+                    .is_err(),
                 "short image accepted"
             );
-            let again = instance.run(tensors(&[second])).unwrap();
+            let again = instance.run(vec![tensors(&[second])]).unwrap();
             assert!(
                 again[0].tensors[0]
                     .f32s()
@@ -203,7 +212,7 @@ mod tests {
             options.enable_profiling(&prefix).unwrap();
             let mut data: Vec<f32> = Vec::new();
             let shape = pack_inputs(
-                &crate::model::ModelInfo::resnet().input,
+                &crate::model::ModelInfo::resnet().inputs[0],
                 tensors(&[vec![0.0; 3 * 224 * 224]]),
                 &mut data,
             )

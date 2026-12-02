@@ -147,7 +147,7 @@ impl TensorInfo {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelInfo {
-    pub input: TensorInfo,
+    pub inputs: Vec<TensorInfo>,
     pub outputs: Vec<TensorInfo>,
 }
 
@@ -161,7 +161,11 @@ impl ModelInfo {
         for output in &outputs {
             output.check_batched()?;
         }
-        Ok(Self { input, outputs })
+        // TODO(#25): accept several inputs.
+        Ok(Self {
+            inputs: vec![input],
+            outputs,
+        })
     }
 }
 
@@ -264,7 +268,8 @@ fn parked_job() -> Job {
     let now = std::time::Instant::now();
     Job {
         reply,
-        tensor: crate::tensor::Tensor::from_f32(&[], vec![1, 0]),
+        tensors: vec![crate::tensor::Tensor::from_f32(&[], vec![1, 0])],
+        batch_size: 1,
         deadline: Some(now + std::time::Duration::from_secs(30)),
         admission_timestamp: now,
         request: tracing::Span::none(),
@@ -281,7 +286,7 @@ impl ModelInfo {
             shape: shape.to_vec(),
         };
         ModelInfo {
-            input: tensor("image", &[-1, 3, 224, 224]),
+            inputs: vec![tensor("image", &[-1, 3, 224, 224])],
             outputs: vec![tensor("logits", &[-1, 1000])],
         }
     }
@@ -294,7 +299,7 @@ impl ModelInfo {
             shape: shape.to_vec(),
         };
         ModelInfo {
-            input: tensor("image", &[-1, 3, 224, 224]),
+            inputs: vec![tensor("image", &[-1, 3, 224, 224])],
             outputs: vec![
                 tensor("logits", &[-1, 1000]),
                 tensor("probs", &[-1, 1000]),
@@ -310,7 +315,7 @@ impl ModelInfo {
             shape: shape.to_vec(),
         };
         ModelInfo {
-            input: tensor("pixels", &[-1, 784]),
+            inputs: vec![tensor("pixels", &[-1, 784])],
             outputs: vec![tensor("probs", &[-1, 10])],
         }
     }
@@ -340,7 +345,7 @@ mod tests {
             assert_eq!(
                 info.unwrap(),
                 ModelInfo {
-                    input,
+                    inputs: vec![input],
                     outputs: vec![output]
                 }
             );
@@ -356,7 +361,13 @@ mod tests {
 
             let info = ModelInfo::from_lists(vec![input.clone()], outputs.clone()).unwrap();
 
-            assert_eq!(info, ModelInfo { input, outputs });
+            assert_eq!(
+                info,
+                ModelInfo {
+                    inputs: vec![input],
+                    outputs
+                }
+            );
         }
 
         #[test]

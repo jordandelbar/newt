@@ -6,7 +6,8 @@ use bytes::Bytes;
 #[cfg(feature = "ort")]
 mod onnxruntime;
 
-#[cfg(all(feature = "tract", not(feature = "ort")))]
+#[cfg(feature = "tract")]
+#[cfg_attr(feature = "ort", allow(dead_code))]
 mod tract;
 
 #[cfg(feature = "tensorrt")]
@@ -75,7 +76,7 @@ pub fn split_outputs(
 
 #[cfg(any(feature = "ort", feature = "tract", test))]
 pub trait RunBatch {
-    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error>;
+    fn run(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, Error>;
 
     fn max_batch(&self) -> Option<usize> {
         None
@@ -85,15 +86,16 @@ pub trait RunBatch {
 #[cfg(any(feature = "ort", feature = "tract", test))]
 impl<F> RunBatch for F
 where
-    F: FnMut(Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error>,
+    F: FnMut(Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, Error>,
 {
-    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
+    fn run(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, Error> {
         self(inputs)
     }
 }
 
 pub trait ModelInstance {
-    fn submit(&mut self, inputs: Vec<Tensor>) -> Result<(), Error>;
+    /// `inputs[i]` holds input i of every job in the batch, in job order.
+    fn submit(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<(), Error>;
 
     fn ready(&self) -> bool;
 
@@ -126,7 +128,7 @@ impl<R> Immediate<R> {
 
 #[cfg(any(feature = "ort", feature = "tract", test))]
 impl<R: RunBatch> ModelInstance for Immediate<R> {
-    fn submit(&mut self, inputs: Vec<Tensor>) -> Result<(), Error> {
+    fn submit(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<(), Error> {
         let result = self.runner.run(inputs);
         self.results.push_back(result);
         Ok(())
@@ -148,7 +150,7 @@ impl<R: RunBatch> ModelInstance for Immediate<R> {
 }
 
 impl ModelInstance for Box<dyn ModelInstance> {
-    fn submit(&mut self, inputs: Vec<Tensor>) -> Result<(), Error> {
+    fn submit(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<(), Error> {
         (**self).submit(inputs)
     }
 
@@ -336,7 +338,7 @@ mod tests {
             let expected = input.clone();
             let mut packed: Vec<f32> = Vec::new();
             let shape = pack_inputs(
-                &crate::model::ModelInfo::resnet().input,
+                &crate::model::ModelInfo::resnet().inputs.remove(0),
                 tensors(&[input]),
                 &mut packed,
             )
@@ -349,7 +351,7 @@ mod tests {
         fn multiple_images_are_concatenated_in_request_order() {
             let mut packed: Vec<f32> = Vec::new();
             let shape = pack_inputs(
-                &crate::model::ModelInfo::resnet().input,
+                &crate::model::ModelInfo::resnet().inputs.remove(0),
                 tensors(&[
                     vec![1.0; IMAGE_SIZE],
                     vec![2.0; IMAGE_SIZE],
@@ -367,7 +369,7 @@ mod tests {
 
         #[test]
         fn follows_another_model_signature() {
-            let pixels = crate::model::ModelInfo::mnist().input;
+            let pixels = crate::model::ModelInfo::mnist().inputs.remove(0);
 
             let mut packed: Vec<f32> = Vec::new();
             let shape = pack_inputs(
@@ -386,25 +388,25 @@ mod tests {
         }
 
         #[rstest]
-        #[case::empty_batch(ModelInfo::resnet().input, vec![], "inputs is empty")]
+        #[case::empty_batch(ModelInfo::resnet().inputs.remove(0), vec![], "inputs is empty")]
         #[case::short_image(
-            ModelInfo::resnet().input,
+            ModelInfo::resnet().inputs.remove(0),
             vec![vec![0.0; IMAGE_SIZE - 1]],
             "input size is incorrect"
         )]
         #[case::oversized_image(
-            ModelInfo::resnet().input,
+            ModelInfo::resnet().inputs.remove(0),
             vec![vec![0.0; IMAGE_SIZE + 1]],
             "input size is incorrect"
         )]
         // The total fits two images, but neither individual image has the right size.
         #[case::valid_total_with_invalid_images(
-            ModelInfo::resnet().input,
+            ModelInfo::resnet().inputs.remove(0),
             vec![vec![0.0; IMAGE_SIZE - 1], vec![0.0; IMAGE_SIZE + 1]],
             "input size is incorrect"
         )]
         #[case::image_sized_for_another_model(
-            ModelInfo::mnist().input,
+            ModelInfo::mnist().inputs.remove(0),
             vec![vec![0.0; IMAGE_SIZE]],
             "input size is incorrect"
         )]
@@ -420,7 +422,7 @@ mod tests {
 
         #[test]
         fn a_second_batch_replaces_the_first_and_reuses_the_allocation() {
-            let pixels = crate::model::ModelInfo::mnist().input;
+            let pixels = crate::model::ModelInfo::mnist().inputs.remove(0);
             let mut buffer: Vec<f32> = Vec::new();
             pack_inputs(
                 &pixels,

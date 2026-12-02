@@ -99,10 +99,10 @@ mod tests {
             datatype: crate::tensor::DataType::Fp32,
             shape: shape.to_vec(),
         };
-        assert_eq!(info.input, tensor("image", &[-1, 3, 224, 224]));
+        assert_eq!(info.inputs[0], tensor("image", &[-1, 3, 224, 224]));
         assert_eq!(info.outputs[0], tensor("logits", &[-1, 1000]));
         assert_eq!(info.outputs[0].item_shape(), vec![1, 1000]);
-        assert_eq!(info.input.item_len(), 3 * 224 * 224);
+        assert_eq!(info.inputs[0].item_len(), 3 * 224 * 224);
     }
 
     #[test]

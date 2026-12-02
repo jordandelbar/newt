@@ -1,6 +1,6 @@
 use crate::engine::{InferError, submit};
 use crate::model::TensorInfo;
-use crate::protocol::{check_input, check_raw_input, select_outputs, single_input};
+use crate::protocol::{check_input, check_raw_input, order_input, select_outputs};
 use crate::tensor::Tensor;
 use crate::{AppState, EXTENSIONS, SERVER_NAME, SERVER_VERSION};
 
@@ -69,7 +69,7 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
             name: model.name.clone(),
             versions: vec![model.version.to_string()],
             platform: model.platform.clone(),
-            inputs: vec![(&info.input).into()],
+            inputs: info.inputs.iter().map(Into::into).collect(),
             outputs: info.outputs.iter().map(Into::into).collect(),
             properties: Default::default(),
         }))
@@ -110,9 +110,8 @@ impl Service {
             .map(|output| output.name.as_str())
             .collect();
         let selected = select_outputs(&model.name, info, &names)?;
-        let (id, input) = decode(&info.input, request, model.max_batch)?;
-        let batch_size = input.batch_size();
-        let result = submit(&model.job_tx, input, model.timeout).await?;
+        let (id, inputs, batch_size) = decode(&info.inputs, request, model.max_batch)?;
+        let result = submit(&model.job_tx, inputs, batch_size, model.timeout).await?;
         if result.tensors.len() != info.outputs.len() {
             return Err(InferError::Worker(
                 "inference output count does not match model metadata".to_string(),
@@ -180,25 +179,38 @@ impl From<&TensorInfo> for proto::model_metadata_response::TensorMetadata {
 }
 
 fn decode(
-    expected: &TensorInfo,
+    declared: &[TensorInfo],
     request: proto::ModelInferRequest,
     max_batch: usize,
-) -> Result<(String, Tensor), InferError> {
-    let input = single_input(request.inputs)?;
-    let batch_size = check_input(
-        expected,
-        &input.name,
-        &input.datatype,
-        &input.shape,
-        max_batch,
-    )?;
-    let raw = request.raw_input_contents.first().ok_or_else(|| {
-        InferError::BadRequest("send the input in raw_input_contents".to_string())
-    })?;
-    Ok((
-        request.id,
-        check_raw_input(expected, raw.clone(), batch_size)?,
-    ))
+) -> Result<(String, Vec<Tensor>, usize), InferError> {
+    if request.inputs.len() != request.raw_input_contents.len() {
+        return Err(InferError::BadRequest(format!(
+            "expected {} raw_input_contents, one per input, got {}",
+            request.inputs.len(),
+            request.raw_input_contents.len()
+        )));
+    }
+    let pairs: Vec<_> = request
+        .inputs
+        .into_iter()
+        .zip(request.raw_input_contents)
+        .collect();
+    let ordered = order_input(declared, pairs, |(item, _)| item.name.as_str())?;
+    let mut tensors = Vec::with_capacity(ordered.len());
+    let mut batch_sizes = Vec::with_capacity(ordered.len());
+    for (expected, (input, raw)) in declared.iter().zip(ordered) {
+        let batch_size = check_input(
+            expected,
+            &input.name,
+            &input.datatype,
+            &input.shape,
+            max_batch,
+        )?;
+        tensors.push(check_raw_input(expected, raw, batch_size)?);
+        batch_sizes.push(batch_size);
+    }
+    // TODO(#25): reject inputs whose batch sizes differ.
+    Ok((request.id, tensors, batch_sizes[0]))
 }
 
 #[cfg(test)]
@@ -385,7 +397,7 @@ mod tests {
         #[tokio::test]
         async fn describes_the_signature_the_model_loaded_with() {
             let mut info = ModelInfo::resnet();
-            info.input.name = "pixels".to_string();
+            info.inputs[0].name = "pixels".to_string();
             info.outputs[0].shape = vec![-1, 10];
             let (model, _jobs) = Model::stub("resnet", Load::Loaded(info));
             let service = service(vec![model]);
@@ -476,7 +488,7 @@ mod tests {
             let (expected, reply) = (image.clone(), logits.clone());
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
+                assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
@@ -518,8 +530,8 @@ mod tests {
             let (expected, reply) = (pixels.clone(), probs.clone());
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor.batch_size(), 2);
-                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
+                assert_eq!(job.tensors[0].batch_size(), 2);
+                assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
@@ -670,7 +682,7 @@ mod tests {
         #[rstest]
         #[case::no_raw_input_contents(
             ModelInferRequest { raw_input_contents: vec![], ..valid_request() },
-            "send the input in raw_input_contents"
+            "expected 1 raw_input_contents, one per input, got 0"
         )]
         #[case::short_raw_bytes(
             ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE - 4].into()], ..valid_request() },
@@ -682,7 +694,7 @@ mod tests {
         )]
         #[case::wrong_input_name(
             ModelInferRequest { inputs: vec![tensor("pixels", "FP32", &[1, 3, 224, 224])], ..valid_request() },
-            "wrong name. expected image"
+            "unexpected inference input"
         )]
         #[case::wrong_datatype(
             ModelInferRequest { inputs: vec![tensor("image", "INT8", &[1, 3, 224, 224])], ..valid_request() },
@@ -696,15 +708,37 @@ mod tests {
             ModelInferRequest {
                 inputs: vec![
                     tensor("image", "FP32", &[1, 3, 224, 224]),
+                    tensor("extra", "FP32", &[1, 3, 224, 224]),
+                ],
+                raw_input_contents: vec![vec![0; 4 * IMAGE].into(), vec![0; 4 * IMAGE].into()],
+                ..valid_request()
+            },
+            "expected 1 inputs but got 2 inputs"
+        )]
+        #[case::duplicate_input(
+            ModelInferRequest {
+                inputs: vec![
                     tensor("image", "FP32", &[1, 3, 224, 224]),
+                    tensor("image", "FP32", &[1, 3, 224, 224]),
+                ],
+                raw_input_contents: vec![vec![0; 4 * IMAGE].into(), vec![0; 4 * IMAGE].into()],
+                ..valid_request()
+            },
+            "input 'image' already exists in request"
+        )]
+        #[case::fewer_raw_contents_than_inputs(
+            ModelInferRequest {
+                inputs: vec![
+                    tensor("image", "FP32", &[1, 3, 224, 224]),
+                    tensor("extra", "FP32", &[1, 3, 224, 224]),
                 ],
                 ..valid_request()
             },
-            "expected exactly one input"
+            "expected 2 raw_input_contents, one per input, got 1"
         )]
         #[case::no_inputs(
-            ModelInferRequest { inputs: vec![], ..valid_request() },
-            "expected exactly one input"
+            ModelInferRequest { inputs: vec![], raw_input_contents: vec![], ..valid_request() },
+            "expected 1 inputs but got 0 inputs"
         )]
         #[tokio::test]
         async fn a_malformed_request_is_invalid_argument_and_never_queued(
@@ -773,7 +807,7 @@ mod tests {
             let reply = probs.clone();
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor.f32s().count(), 784);
+                assert_eq!(job.tensors[0].f32s().count(), 784);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();

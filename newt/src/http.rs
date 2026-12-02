@@ -162,7 +162,7 @@ pub(crate) async fn model_metadata(
         name: model.name.clone(),
         versions: vec![model.version.to_string()],
         platform: model.platform.to_string(),
-        inputs: vec![TensorMetadata::from(&info.input)],
+        inputs: info.inputs.iter().map(TensorMetadata::from).collect(),
         outputs: info.outputs.iter().map(TensorMetadata::from).collect(),
     }))
 }
@@ -181,7 +181,9 @@ pub(crate) async fn model_ready(
 
 struct InferRequest {
     id: Option<String>,
-    input: Tensor,
+    /// One tensor per model input, in declared order.
+    inputs: Vec<Tensor>,
+    batch_size: usize,
     selected: Vec<usize>,
     encodings: Vec<Encoding>,
 }
@@ -229,13 +231,14 @@ async fn infer(
     let model = app_state.models.find(&path.name, &path.version)?;
     let info = model.ready_info()?;
     let request = InferRequest::from_wire(
-        WireRequest::parse(&headers, body, info.input.datatype)?,
+        // TODO(#25): JSON data is decoded with the first input's datatype.
+        WireRequest::parse(&headers, body, info.inputs[0].datatype)?,
         &model.name,
         info,
         model.max_batch,
     )?;
-    let batch_size = request.input.batch_size();
-    let result = submit(&model.job_tx, request.input, model.timeout).await?;
+    let batch_size = request.batch_size;
+    let result = submit(&model.job_tx, request.inputs, batch_size, model.timeout).await?;
     response::InferResponse::from_inference(
         &model,
         request.id,
@@ -379,7 +382,7 @@ mod tests {
         #[tokio::test]
         async fn describes_the_signature_the_model_loaded_with() {
             let mut info = ModelInfo::resnet();
-            info.input.name = "pixels".to_string();
+            info.inputs[0].name = "pixels".to_string();
             info.outputs[0].shape = vec![-1, 10];
             let (model, _jobs) = Model::stub("resnet", Load::Loaded(info));
             let state = AppState::with(vec![model]);
@@ -485,7 +488,7 @@ mod tests {
             let reply = logits.clone();
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), vec![0.0; IMAGE]);
+                assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), vec![0.0; IMAGE]);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
@@ -519,8 +522,8 @@ mod tests {
             let (expected, reply) = (pixels.clone(), probs.clone());
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor.batch_size(), 2);
-                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
+                assert_eq!(job.tensors[0].batch_size(), 2);
+                assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
@@ -567,7 +570,7 @@ mod tests {
                 let second = jobs.recv().await.unwrap();
                 // Answer in reverse order: routing must follow the job, not arrival.
                 for job in [second, first] {
-                    let tag = job.tensor.f32s().next().unwrap();
+                    let tag = job.tensors[0].f32s().next().unwrap();
                     job.reply
                         .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![
                             vec![tag; 1000],
@@ -631,7 +634,7 @@ mod tests {
         #[rstest]
         #[case::wrong_input_name(
             json!({"inputs": [{"name": "picture", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}]}).to_string(),
-            "wrong name. expected image"
+            "unexpected inference input"
         )]
         #[case::wrong_datatype(
             json!({"inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP16", "data": vec![0.0; IMAGE]}]}).to_string(),
@@ -658,9 +661,16 @@ mod tests {
                 {"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]},
                 {"name": "extra", "shape": [1], "datatype": "FP32", "data": [0.0]},
             ]}).to_string(),
-            "expected exactly one input"
+            "expected 1 inputs but got 2 inputs"
         )]
-        #[case::no_inputs(json!({"inputs": []}).to_string(), "expected exactly one input")]
+        #[case::duplicate_input(
+            json!({"inputs": [
+                {"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]},
+                {"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]},
+            ]}).to_string(),
+            "input 'image' already exists in request"
+        )]
+        #[case::no_inputs(json!({"inputs": []}).to_string(), "expected 1 inputs but got 0 inputs")]
         #[case::truncated_json("{".to_string(), "invalid JSON")]
         #[case::inputs_not_a_list(json!({"inputs": "wrong type"}).to_string(), "invalid JSON")]
         #[tokio::test]
@@ -759,7 +769,7 @@ mod tests {
             let expected = image.clone();
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
+                assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![
                         vec![0.0; 1000],
@@ -788,8 +798,8 @@ mod tests {
             let (expected, reply) = (pixels.clone(), probs.clone());
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor.batch_size(), 2);
-                assert_eq!(job.tensor.f32s().collect::<Vec<_>>(), expected);
+                assert_eq!(job.tensors[0].batch_size(), 2);
+                assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
@@ -1006,7 +1016,7 @@ mod tests {
 
         fn mobilenet_info() -> ModelInfo {
             let mut info = ModelInfo::resnet();
-            info.input.name = "input".to_string();
+            info.inputs[0].name = "input".to_string();
             info
         }
 
@@ -1098,7 +1108,7 @@ mod tests {
             let reply = probs.clone();
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor.f32s().count(), 784);
+                assert_eq!(job.tensors[0].f32s().count(), 784);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
                     .unwrap();
@@ -1199,12 +1209,12 @@ mod tests {
             expected_bytes: Vec<u8>,
             reply: Tensor,
         ) -> Value {
-            let datatype = info.input.datatype.as_str();
+            let datatype = info.inputs[0].datatype.as_str();
             let (model, mut jobs) = Model::stub("m", Load::Loaded(info));
             let state = AppState::with(vec![model]);
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensor.as_bytes(), expected_bytes);
+                assert_eq!(job.tensors[0].as_bytes(), expected_bytes);
                 job.reply
                     .send(Ok(InferenceOutput {
                         tensors: vec![reply],

@@ -1,15 +1,50 @@
+use std::collections::HashMap;
+
 use crate::engine::InferError;
 use crate::model::TensorInfo;
 use crate::tensor::{DataType, Tensor};
 use bytes::Bytes;
 
-pub(crate) fn single_input<T>(inputs: Vec<T>) -> Result<T, InferError> {
-    if inputs.len() != 1 {
-        return Err(InferError::BadRequest(
-            "expected exactly one input".to_string(),
-        ));
+pub(crate) fn order_input<T>(
+    declared: &[TensorInfo],
+    inputs: Vec<T>,
+    name: impl Fn(&T) -> &str,
+) -> Result<Vec<T>, InferError> {
+    let mut map: HashMap<String, T> = HashMap::new();
+    for item in inputs {
+        let key = name(&item).to_string();
+        if map.insert(key.clone(), item).is_some() {
+            return Err(InferError::BadRequest(format!(
+                "input '{key}' already exists in request"
+            )));
+        }
     }
-    Ok(inputs.into_iter().next().unwrap())
+    if map.len() != declared.len() {
+        let got: Vec<&str> = map.keys().map(String::as_str).collect();
+        let missing: Vec<&str> = declared
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .filter(|n| !map.contains_key(*n))
+            .collect();
+        return Err(InferError::BadRequest(format!(
+            "expected {} inputs but got {} inputs. Got input(s) {got:?}, but missing required input(s) {missing:?}. Please provide all required input(s).",
+            declared.len(),
+            map.len(),
+        )));
+    }
+    let mut ordered = Vec::with_capacity(declared.len());
+    for spec in declared {
+        match map.remove(spec.name.as_str()) {
+            Some(item) => ordered.push(item),
+            None => {
+                return Err(InferError::BadRequest(format!(
+                    "unexpected inference input {:?}",
+                    map.keys().collect::<Vec<_>>()
+                )));
+            }
+        }
+    }
+    Ok(ordered)
 }
 
 pub(crate) fn check_input(
@@ -72,7 +107,6 @@ pub(crate) fn check_raw_input(
     Ok(Tensor::from_bytes(raw, shape, expected.datatype))
 }
 
-/// `data` holds `len` values already encoded as `expected.datatype`.
 pub(crate) fn check_json_input(
     expected: &TensorInfo,
     data: Bytes,
@@ -87,4 +121,80 @@ pub(crate) fn check_json_input(
     let mut shape = vec![batch_size];
     shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
     Ok(Tensor::from_bytes(data, shape, expected.datatype))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_input;
+    use crate::engine::InferError;
+    use crate::model::TensorInfo;
+    use crate::tensor::DataType;
+    use rstest::rstest;
+
+    fn declared(names: &[&str]) -> Vec<TensorInfo> {
+        names
+            .iter()
+            .map(|&name| TensorInfo {
+                name: name.to_string(),
+                datatype: DataType::Fp32,
+                shape: vec![-1, 4],
+            })
+            .collect()
+    }
+
+    /// Each request input is (name, payload) so the test can see which item came back where.
+    fn order(model: &[&str], request: &[(&'static str, u8)]) -> Result<Vec<u8>, InferError> {
+        order_input(&declared(model), request.to_vec(), |(name, _)| name)
+            .map(|items| items.into_iter().map(|(_, payload)| payload).collect())
+    }
+
+    fn bad_request(result: Result<Vec<u8>, InferError>) -> String {
+        match result {
+            Err(InferError::BadRequest(message)) => message,
+            other => panic!("expected a bad request, got {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::single(&["image"], &[("image", 1)], vec![1])]
+    #[case::declared_order(&["ids", "mask"], &[("ids", 1), ("mask", 2)], vec![1, 2])]
+    #[case::reordered(&["ids", "mask"], &[("mask", 2), ("ids", 1)], vec![1, 2])]
+    fn returns_inputs_in_declared_order(
+        #[case] model: &[&str],
+        #[case] request: &[(&'static str, u8)],
+        #[case] expected: Vec<u8>,
+    ) {
+        assert_eq!(order(model, request).unwrap(), expected);
+    }
+
+    #[test]
+    fn rejects_a_duplicate_name() {
+        let message = bad_request(order(&["ids", "mask"], &[("ids", 1), ("ids", 2)]));
+        assert_eq!(message, "input 'ids' already exists in request");
+    }
+
+    #[rstest]
+    #[case::missing_one(&["ids", "mask"], &[("ids", 1)], "expected 2 inputs but got 1 inputs", r#"missing required input(s) ["mask"]"#)]
+    #[case::one_too_many(&["ids"], &[("ids", 1), ("mask", 2)], "expected 1 inputs but got 2 inputs", "missing required input(s) []")]
+    #[case::empty(&["ids"], &[], "expected 1 inputs but got 0 inputs", r#"missing required input(s) ["ids"]"#)]
+    fn rejects_the_wrong_number_of_inputs(
+        #[case] model: &[&str],
+        #[case] request: &[(&'static str, u8)],
+        #[case] count: &str,
+        #[case] missing: &str,
+    ) {
+        let message = bad_request(order(model, request));
+        assert!(message.starts_with(count), "{message}");
+        assert!(message.contains(missing), "{message}");
+    }
+
+    #[test]
+    fn rejects_an_unknown_name_when_the_count_matches() {
+        let message = bad_request(order(&["ids", "mask"], &[("ids", 1), ("typo", 2)]));
+        assert!(
+            message.starts_with("unexpected inference input"),
+            "{message}"
+        );
+        assert!(message.contains("typo"), "{message}");
+    }
 }
