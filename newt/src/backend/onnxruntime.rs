@@ -1,6 +1,6 @@
 use super::{RunBatch, pack_inputs, split_outputs};
 use crate::engine::{Error, InferenceOutput};
-use crate::model::ModelInfo;
+use crate::model::{ModelInfo, TensorInfo};
 use crate::tensor::{Element, Tensor, with_element};
 
 fn environment() -> ort::Result<ort::environment::Environment> {
@@ -14,7 +14,7 @@ fn environment() -> ort::Result<ort::environment::Environment> {
 pub struct OrtInstance {
     session: ort::session::Session,
     info: ModelInfo,
-    input: Box<dyn std::any::Any + Send>,
+    buffers: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 impl OrtInstance {
@@ -30,31 +30,68 @@ impl OrtInstance {
                 .error_on_failure()])?;
         }
         let session = builder.commit_from_file(model_path)?;
+        let buffers = info
+            .inputs
+            .iter()
+            .map(|_| Box::new(()) as Box<dyn std::any::Any + Send>)
+            .collect();
         Ok(Self {
             session,
             info,
-            input: Box::new(()),
+            buffers,
         })
     }
+}
 
-    fn run_typed<T: Element + ort::value::PrimitiveTensorElementType>(
-        &mut self,
-        inputs: Vec<Vec<Tensor>>,
-    ) -> Result<Vec<InferenceOutput>, Error> {
-        // TODO(#25): bind every input, not only the first.
-        let [inputs] = <[Vec<Tensor>; 1]>::try_from(inputs)
-            .map_err(|_| "this backend binds exactly one input".to_string())?;
-        let batch_sizes: Vec<usize> = inputs.iter().map(|tensor| tensor.batch_size()).collect();
-        if !self.input.is::<Vec<T>>() {
-            self.input = Box::new(Vec::<T>::new());
+fn output_bytes<T: Element + ort::value::PrimitiveTensorElementType>(
+    value: &ort::value::DynValue,
+) -> Result<bytes::Bytes, Error> {
+    let (_, data) = value.try_extract_tensor::<T>().map_err(|e| e.to_string())?;
+    Ok(T::write(data))
+}
+
+fn pack_one<'a, T: Element + ort::value::PrimitiveTensorElementType>(
+    expected: &TensorInfo,
+    tensors: Vec<Tensor>,
+    buffer: &'a mut Box<dyn std::any::Any + Send>,
+) -> Result<ort::session::SessionInputValue<'a>, Error> {
+    if !buffer.is::<Vec<T>>() {
+        *buffer = Box::new(Vec::<T>::new());
+    }
+    let buffer = buffer.downcast_mut::<Vec<T>>().expect("set just above");
+    let shape = pack_inputs(expected, tensors, buffer)?;
+    let tensor = ort::value::TensorRef::from_array_view((shape, buffer.as_slice()))
+        .map_err(|error| error.to_string())?;
+    Ok(tensor.into())
+}
+
+impl RunBatch for OrtInstance {
+    fn run(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, Error> {
+        let batch_sizes: Vec<usize> = inputs
+            .first()
+            .ok_or("batch has no inputs")?
+            .iter()
+            .map(|tensor| tensor.batch_size())
+            .collect();
+        if inputs.len() != self.info.inputs.len() {
+            return Err(format!(
+                "expected {} inputs, got {}",
+                self.info.inputs.len(),
+                inputs.len()
+            ));
         }
-        let input = self.input.downcast_mut::<Vec<T>>().expect("set just above");
-        let shape = pack_inputs(&self.info.inputs[0], inputs, input)?;
-        let input_tensor = ort::value::TensorRef::from_array_view((shape, input.as_slice()))
-            .map_err(|error| error.to_string())?;
+
+        let mut values = Vec::with_capacity(inputs.len());
+        for ((expected, tensors), buffer) in
+            self.info.inputs.iter().zip(inputs).zip(&mut self.buffers)
+        {
+            let packed =
+                with_element!(expected.datatype, T => pack_one::<T>(expected, tensors, buffer))?;
+            values.push((expected.name.as_str(), packed));
+        }
         let outputs = self
             .session
-            .run(ort::inputs![self.info.inputs[0].name.as_str() => input_tensor])
+            .run(values)
             .map_err(|error| error.to_string())?;
 
         let mut results: Vec<InferenceOutput> = (0..batch_sizes.len())
@@ -77,19 +114,6 @@ impl OrtInstance {
         }
 
         Ok(results)
-    }
-}
-
-fn output_bytes<T: Element + ort::value::PrimitiveTensorElementType>(
-    value: &ort::value::DynValue,
-) -> Result<bytes::Bytes, Error> {
-    let (_, data) = value.try_extract_tensor::<T>().map_err(|e| e.to_string())?;
-    Ok(T::write(data))
-}
-
-impl RunBatch for OrtInstance {
-    fn run(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, Error> {
-        with_element!(self.info.inputs[0].datatype, T => self.run_typed::<T>(inputs))
     }
 }
 
