@@ -5,7 +5,7 @@ use super::{InferRequest, JsonElement, response::Encoding};
 use crate::{
     engine::InferError,
     model::ModelInfo,
-    protocol::{check_input, check_json_input, check_raw_input, select_outputs, single_input},
+    protocol::{check_input, check_json_input, check_raw_input, order_input, select_outputs},
     tensor::{DataType, with_element},
 };
 
@@ -175,28 +175,42 @@ impl InferRequest {
         info: &ModelInfo,
         max_batch: usize,
     ) -> Result<Self, InferError> {
-        let expected = &info.input;
         match wire {
             WireRequest::Json(request) => {
                 let (selected, encodings) = request.outputs(model_name, info)?;
-                let input = single_input(request.inputs)?;
-                let batch_size = check_input(
-                    expected,
-                    &input.name,
-                    &input.datatype,
-                    &input.shape,
-                    max_batch,
-                )?;
+                let ordered = order_input(&info.inputs, request.inputs, |input| &input.name)?;
+                let mut inputs = Vec::with_capacity(ordered.len());
+                let mut batch_sizes = Vec::with_capacity(ordered.len());
+                for (expected, input) in info.inputs.iter().zip(ordered) {
+                    let batch_size = check_input(
+                        expected,
+                        &input.name,
+                        &input.datatype,
+                        &input.shape,
+                        max_batch,
+                    )?;
+                    inputs.push(check_json_input(
+                        expected, input.data, input.len, batch_size,
+                    )?);
+                    batch_sizes.push(batch_size);
+                }
                 Ok(InferRequest {
                     id: request.id,
-                    input: check_json_input(expected, input.data, input.len, batch_size)?,
+                    inputs,
+                    // TODO(#25): reject inputs whose batch sizes differ.
+                    batch_size: batch_sizes[0],
                     selected,
                     encodings,
                 })
             }
             WireRequest::Binary(request, raw) => {
                 let (selected, encodings) = request.outputs(model_name, info)?;
-                let input = single_input(request.inputs)?;
+                // TODO(#25): split `raw` per input, in request order, before reordering.
+                let ordered = order_input(&info.inputs, request.inputs, |input| &input.name)?;
+                let [input] = <[BinaryInputTensor; 1]>::try_from(ordered).map_err(|_| {
+                    InferError::BadRequest("expected exactly one input".to_string())
+                })?;
+                let expected = &info.inputs[0];
                 let batch_size = check_input(
                     expected,
                     &input.name,
@@ -213,7 +227,8 @@ impl InferRequest {
                 }
                 Ok(InferRequest {
                     id: request.id,
-                    input: check_raw_input(expected, raw, batch_size)?,
+                    inputs: vec![check_raw_input(expected, raw, batch_size)?],
+                    batch_size,
                     selected,
                     encodings,
                 })

@@ -1,7 +1,7 @@
 use super::{RunBatch, pack_inputs, split_outputs};
 use crate::{
     engine::{Error, InferenceOutput},
-    model::ModelInfo,
+    model::{ModelInfo, TensorInfo},
     tensor::{DataType, Element, Tensor, with_element},
 };
 use half::bf16;
@@ -14,12 +14,12 @@ const THREADS: usize = 4;
 pub struct TractInstance {
     model: Arc<TypedRunnableModel>,
     info: ModelInfo,
-    input: Box<dyn std::any::Any + Send>,
+    buffers: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 impl TractInstance {
     pub fn load(model_path: &str, info: ModelInfo) -> TractResult<Self> {
-        let mut tensors = std::iter::once(&info.input).chain(&info.outputs);
+        let mut tensors = info.inputs.iter().chain(&info.outputs);
         if let Some(t) = tensors.find(|t| t.datatype == DataType::Bf16) {
             return Err(TractError::msg(format!(
                 "{}: unsupported datatype BF16",
@@ -31,44 +31,16 @@ impl TractInstance {
             .model_for_path(model_path)?
             .into_optimized()?
             .into_runnable()?;
+        let buffers = info
+            .inputs
+            .iter()
+            .map(|_| Box::new(()) as Box<dyn std::any::Any + Send>)
+            .collect();
         Ok(Self {
             model,
             info,
-            input: Box::new(()),
+            buffers,
         })
-    }
-
-    fn run_typed<T: TractElement>(
-        &mut self,
-        inputs: Vec<Tensor>,
-    ) -> Result<Vec<InferenceOutput>, Error> {
-        let batch_sizes: Vec<usize> = inputs.iter().map(|tensor| tensor.batch_size()).collect();
-        if !self.input.is::<Vec<T>>() {
-            self.input = Box::new(Vec::<T>::new());
-        }
-        let input = self.input.downcast_mut::<Vec<T>>().expect("set just above");
-        let shape = pack_inputs(&self.info.input, inputs, input)?;
-        let input_tensor = T::to_tract(&shape, input)?;
-        let outputs = self
-            .model
-            .run(tvec!(input_tensor.into()))
-            .map_err(|e| e.to_string())?;
-        if outputs.len() != self.info.outputs.len() {
-            return Err("inference output count does not match model metadata".to_string());
-        }
-        let mut results: Vec<InferenceOutput> = (0..batch_sizes.len())
-            .map(|_| InferenceOutput {
-                tensors: Vec::new(),
-            })
-            .collect();
-        for (output_tensor, output_info) in outputs.iter().zip(&self.info.outputs) {
-            let bytes = with_element!(output_info.datatype, U => U::tract_bytes(output_tensor, &output_info.name))?;
-            let slices = split_outputs(output_info, bytes, &batch_sizes)?;
-            for (result, tensor) in results.iter_mut().zip(slices) {
-                result.tensors.push(tensor);
-            }
-        }
-        Ok(results)
     }
 }
 
@@ -83,6 +55,19 @@ fn output_bytes<T: Element + Datum>(
         .as_slice()
         .ok_or_else(|| format!("output {name} is not contiguous"))?;
     Ok(T::write(data))
+}
+
+fn pack_one<T: TractElement>(
+    expected: &TensorInfo,
+    tensors: Vec<Tensor>,
+    buffer: &mut Box<dyn std::any::Any + Send>,
+) -> Result<tract_onnx::prelude::Tensor, Error> {
+    if !buffer.is::<Vec<T>>() {
+        *buffer = Box::new(Vec::<T>::new());
+    }
+    let buffer = buffer.downcast_mut::<Vec<T>>().expect("set just above");
+    let shape = pack_inputs(expected, tensors, buffer)?;
+    T::to_tract(&shape, buffer)
 }
 
 trait TractElement: Element {
@@ -121,8 +106,47 @@ impl TractElement for bf16 {
 }
 
 impl RunBatch for TractInstance {
-    fn run(&mut self, inputs: Vec<Tensor>) -> Result<Vec<InferenceOutput>, Error> {
-        with_element!(self.info.input.datatype, T => self.run_typed::<T>(inputs))
+    fn run(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, Error> {
+        let batch_sizes: Vec<usize> = inputs
+            .first()
+            .ok_or("batch has no inputs")?
+            .iter()
+            .map(|tensor| tensor.batch_size())
+            .collect();
+
+        if inputs.len() != self.info.inputs.len() {
+            return Err(format!(
+                "expected {} inputs, got {}",
+                self.info.inputs.len(),
+                inputs.len()
+            ));
+        }
+
+        let mut values = tvec!();
+        for ((expected, tensors), buffer) in
+            self.info.inputs.iter().zip(inputs).zip(&mut self.buffers)
+        {
+            let packed =
+                with_element!(expected.datatype, T => pack_one::<T>(expected, tensors, buffer))?;
+            values.push(packed.into());
+        }
+        let outputs = self.model.run(values).map_err(|e| e.to_string())?;
+        if outputs.len() != self.info.outputs.len() {
+            return Err("inference output count does not match model metadata".to_string());
+        }
+        let mut results: Vec<InferenceOutput> = (0..batch_sizes.len())
+            .map(|_| InferenceOutput {
+                tensors: Vec::new(),
+            })
+            .collect();
+        for (output_tensor, output_info) in outputs.iter().zip(&self.info.outputs) {
+            let bytes = with_element!(output_info.datatype, U => U::tract_bytes(output_tensor, &output_info.name))?;
+            let slices = split_outputs(output_info, bytes, &batch_sizes)?;
+            for (result, tensor) in results.iter_mut().zip(slices) {
+                result.tensors.push(tensor);
+            }
+        }
+        Ok(results)
     }
 }
 
@@ -141,7 +165,7 @@ mod tests {
     #[test]
     fn bf16_tensors_are_refused_at_load() {
         let mut input = ModelInfo::resnet();
-        input.input.datatype = DataType::Bf16;
+        input.inputs[0].datatype = DataType::Bf16;
         let mut output = ModelInfo::resnet();
         output.outputs[0].datatype = DataType::Bf16;
         for (info, name) in [(input, "image"), (output, "logits")] {
@@ -173,11 +197,15 @@ mod tests {
         .expect("model setup failed");
         let first = vec![0.0; IMAGE];
         let second = fixed_image();
-        let first_alone = instance.run(tensors(std::slice::from_ref(&first))).unwrap();
-        let second_alone = instance
-            .run(tensors(std::slice::from_ref(&second)))
+        let first_alone = instance
+            .run(vec![tensors(std::slice::from_ref(&first))])
             .unwrap();
-        let together = instance.run(tensors(&[first, second.clone()])).unwrap();
+        let second_alone = instance
+            .run(vec![tensors(std::slice::from_ref(&second))])
+            .unwrap();
+        let together = instance
+            .run(vec![tensors(&[first, second.clone()])])
+            .unwrap();
         assert_eq!(together.len(), 2);
         for (row, alone) in together
             .iter()
@@ -194,10 +222,12 @@ mod tests {
             }
         }
         assert!(
-            instance.run(tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
+            instance
+                .run(vec![tensors(&[vec![0.0; IMAGE - 1]])])
+                .is_err(),
             "short image accepted"
         );
-        let again = instance.run(tensors(&[second])).unwrap();
+        let again = instance.run(vec![tensors(&[second])]).unwrap();
         assert!(
             again[0].tensors[0]
                 .f32s()
