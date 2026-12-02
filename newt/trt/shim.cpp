@@ -63,8 +63,10 @@ TrtEngine::~TrtEngine() {
         if (slot.done)
             cudaEventSynchronize(slot.done);
     for (auto& slot : slots) {
-        cudaFree(slot.d_in);
-        cudaFreeHost(slot.h_in);
+        for (void* device : slot.d_in)
+            cudaFree(device);
+        for (void* host : slot.h_in)
+            cudaFreeHost(host);
         for (void* host : slot.h_out)
             cudaFreeHost(host);
         if (slot.uploaded)
@@ -95,21 +97,21 @@ std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes) {
     int32_t count = e->engine->getNbIOTensors();
     for (int32_t i = 0; i < count; i++) {
         const char* name = e->engine->getIOTensorName(i);
-        if (e->engine->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT) {
-            if (!e->input_name.empty())
-                throw std::runtime_error("engine must have exactly one input");
-            e->input_name = name;
-        }
+        if (e->engine->getTensorIOMode(name) != nvinfer1::TensorIOMode::kINPUT)
+            continue;
+        auto max = e->engine->getProfileShape(name, 0, nvinfer1::OptProfileSelector::kMAX);
+        if (e->inputs.empty())
+            e->max_batch = max.d[0];
+        else if (max.d[0] != e->max_batch)
+            throw std::runtime_error("inputs disagree on the maximum batch");
+        e->inputs.push_back(
+            InputBuffer{name, volume(max) * element_size(e->engine->getTensorDataType(name))});
     }
-    if (e->input_name.empty())
+    if (e->inputs.empty())
         throw std::runtime_error("engine has no input");
-    const char* in = e->input_name.c_str();
 
-    auto max_in = e->engine->getProfileShape(in, 0, nvinfer1::OptProfileSelector::kMAX);
-    e->max_batch = max_in.d[0];
     check(cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking));
     check(cudaStreamCreateWithFlags(&e->compute, cudaStreamNonBlocking));
-    e->in_bytes = volume(max_in) * element_size(e->engine->getTensorDataType(in));
 
     for (int32_t i = 0; i < count; i++) {
         const char* name = e->engine->getIOTensorName(i);
@@ -127,8 +129,14 @@ std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes) {
         throw std::runtime_error("engine has no output");
 
     for (auto& slot : e->slots) {
-        check(cudaMalloc(&slot.d_in, e->in_bytes));
-        check(cudaMallocHost(&slot.h_in, e->in_bytes));
+        for (const auto& input : e->inputs) {
+            void* device = nullptr;
+            check(cudaMalloc(&device, input.bytes));
+            slot.d_in.push_back(device);
+            void* host = nullptr;
+            check(cudaMallocHost(&host, input.bytes));
+            slot.h_in.push_back(host);
+        }
         for (const auto& output : e->outputs) {
             void* host = nullptr;
             check(cudaMallocHost(&host, output.bytes));
@@ -140,8 +148,8 @@ std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes) {
     return e;
 }
 
-rust::Slice<uint8_t> input_buffer(TrtEngine& e, uint32_t slot) {
-    return {static_cast<uint8_t*>(e.slots[slot].h_in), e.in_bytes};
+rust::Slice<uint8_t> input_buffer(TrtEngine& e, uint32_t slot, size_t index) {
+    return {static_cast<uint8_t*>(e.slots[slot].h_in.at(index)), e.inputs.at(index).bytes};
 }
 
 rust::Slice<const uint8_t> output_buffer(const TrtEngine& e, uint32_t slot, size_t index) {
@@ -152,19 +160,20 @@ void enqueue(TrtEngine& e, uint32_t slot, int32_t batch) {
     if (batch < 1 || batch > e.max_batch)
         throw std::runtime_error("batch out of range");
     Slot& s = e.slots[slot];
-    const char* in = e.input_name.c_str();
-    auto dims = e.engine->getTensorShape(in);
-    dims.d[0] = batch;
-
-    if (!e.context->setInputShape(in, dims))
-        throw std::runtime_error("bad input shape");
-    if (!e.context->setTensorAddress(in, s.d_in))
-        throw std::runtime_error("bad input address");
-
-    size_t in_bytes = e.in_bytes / e.max_batch * batch;
+    for (size_t i = 0; i < e.inputs.size(); i++) {
+        const char* in = e.inputs[i].name.c_str();
+        auto dims = e.engine->getTensorShape(in);
+        dims.d[0] = batch;
+        if (!e.context->setInputShape(in, dims))
+            throw std::runtime_error("bad input shape");
+        if (!e.context->setTensorAddress(in, s.d_in[i]))
+            throw std::runtime_error("bad input address");
+        size_t in_bytes = e.inputs[i].bytes / e.max_batch * batch;
+        check(cudaMemcpyAsync(s.d_in[i], s.h_in[i], in_bytes, cudaMemcpyHostToDevice, e.stream));
+    }
     cudaStream_t compute = e.compute;
 
-    check(cudaMemcpyAsync(s.d_in, s.h_in, in_bytes, cudaMemcpyHostToDevice, e.stream));
+    // One event for all inputs: compute starts once every upload has landed.
     check(cudaEventRecord(s.uploaded, e.stream));
     check(cudaStreamWaitEvent(compute, s.uploaded, 0));
 
