@@ -18,13 +18,30 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Detect changes outside documentation
+        id: changes
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@v4
+        with:
+          base: ${{ github.ref_name }}
+          predicate-quantifier: every
+          filters: |
+            code:
+              - '!**/*.md'
+              - '!docs/**'
+              - '!LICENSE-*'
       - uses: cachix/install-nix-action@v32
       - name: Run local checks
+        env:
+          LEFTHOOK_EXCLUDE: ${{ steps.changes.outputs.code == 'false' && 'fmt,clippy' || '' }}
         run: nix develop --no-update-lock-file -c lefthook run pre-push
       - name: Check commit messages
         if: github.event_name != 'workflow_dispatch'
