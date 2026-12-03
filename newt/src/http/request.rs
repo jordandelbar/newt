@@ -6,8 +6,7 @@ use crate::{
     engine::InferError,
     model::{ModelInfo, TensorInfo},
     protocol::{
-        check_input, check_json_input, check_raw_input, check_same_batch, order_input,
-        select_outputs,
+        check_batch, check_input, check_json_input, check_raw_input, order_input, select_outputs,
     },
     tensor::with_element,
 };
@@ -130,9 +129,10 @@ impl WireRequest {
                     .map_err(|error| InferError::BadRequest(format!("invalid JSON: {error}")))?;
                 Ok(WireRequest::Binary(request, body))
             }
-            Some(_) => Err(InferError::BadRequest(
-                "header length exceeds body".to_string(),
-            )),
+            Some(n) => Err(InferError::BadRequest(format!(
+                "inference header size should be in range (0, {}), got: {n}",
+                body.len()
+            ))),
         }
     }
 }
@@ -163,22 +163,19 @@ fn json_request<'a, D: serde::Deserialize<'a>>(
     let request: WireInferRequest<JsonInputTensor<D>> =
         serde_json::from_slice(body).map_err(invalid_json)?;
     let (selected, encodings) = request.outputs(model_name, info)?;
-    let ordered = order_input(&info.inputs, request.inputs, |input| &input.name)?;
-    check_same_batch(
+    let ordered = order_input(model_name, &info.inputs, request.inputs, |input| {
+        &input.name
+    })?;
+    let batch_size = check_batch(
+        model_name,
         ordered
             .iter()
             .map(|input| (input.name.as_str(), input.shape.as_slice())),
+        max_batch,
     )?;
     let mut inputs = Vec::with_capacity(ordered.len());
-    let mut batch_size = 0;
     for (expected, input) in info.inputs.iter().zip(ordered) {
-        batch_size = check_input(
-            expected,
-            &input.name,
-            &input.datatype,
-            &input.shape,
-            max_batch,
-        )?;
+        check_input(model_name, expected, &input.datatype, &input.shape)?;
         let (data, len) = decode(expected, input.data)?;
         inputs.push(check_json_input(expected, data, len, batch_size)?);
     }
@@ -215,45 +212,38 @@ impl InferRequest {
             }
             WireRequest::Binary(request, raw) => {
                 let (selected, encodings) = request.outputs(model_name, info)?;
-                let announced: usize = request
-                    .inputs
-                    .iter()
-                    .map(|input| input.parameters.binary_data_size)
-                    .sum();
-                if announced != raw.len() {
+                let mut rest = raw;
+                let mut pairs = Vec::with_capacity(request.inputs.len());
+                for input in request.inputs {
+                    let size = input.parameters.binary_data_size;
+                    if size > rest.len() {
+                        return Err(InferError::BadRequest(format!(
+                            "unexpected size for input '{}', expecting {} additional bytes for model '{model_name}'",
+                            input.name,
+                            size - rest.len()
+                        )));
+                    }
+                    let bytes = rest.split_to(size);
+                    pairs.push((input, bytes));
+                }
+                if !rest.is_empty() {
                     return Err(InferError::BadRequest(format!(
-                        "binary_data_size adds up to {announced}, but {} bytes were sent",
-                        raw.len()
+                        "unexpected additional input data for model '{model_name}'"
                     )));
                 }
-                let mut offset = 0;
-                let pairs: Vec<(BinaryInputTensor, Bytes)> = request
-                    .inputs
-                    .into_iter()
-                    .map(|input| {
-                        let end = offset + input.parameters.binary_data_size;
-                        let bytes = raw.slice(offset..end);
-                        offset = end;
-                        (input, bytes)
-                    })
-                    .collect();
-                let ordered = order_input(&info.inputs, pairs, |(input, _)| &input.name)?;
-                check_same_batch(
+                let ordered =
+                    order_input(model_name, &info.inputs, pairs, |(input, _)| &input.name)?;
+                let batch_size = check_batch(
+                    model_name,
                     ordered
                         .iter()
                         .map(|(input, _)| (input.name.as_str(), input.shape.as_slice())),
+                    max_batch,
                 )?;
                 let mut inputs = Vec::with_capacity(ordered.len());
-                let mut batch_size = 0;
                 for (expected, (input, bytes)) in info.inputs.iter().zip(ordered) {
-                    batch_size = check_input(
-                        expected,
-                        &input.name,
-                        &input.datatype,
-                        &input.shape,
-                        max_batch,
-                    )?;
-                    inputs.push(check_raw_input(expected, bytes, batch_size)?);
+                    check_input(model_name, expected, &input.datatype, &input.shape)?;
+                    inputs.push(check_raw_input(model_name, expected, bytes, batch_size)?);
                 }
                 Ok(InferRequest {
                     id: request.id,

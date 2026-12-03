@@ -33,9 +33,9 @@ impl InferenceOutput {
 pub(crate) enum InferError {
     #[error("{0}")]
     BadRequest(String),
-    #[error("unknown model: {0}")]
+    #[error("Request for unknown model: '{0}' is not found")]
     UnknownModel(String),
-    #[error("model {name} has no version {version}")]
+    #[error("Request for unknown model: '{name}' version {version} is not found")]
     UnknownModelVersion { name: String, version: String },
     #[error("queue is full")]
     QueueFull,

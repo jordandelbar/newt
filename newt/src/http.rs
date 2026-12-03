@@ -367,7 +367,10 @@ mod tests {
             let response = get(state, "/v2/models/mobilenet/ready").await;
 
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
-            assert_eq!(json(response).await["error"], "unknown model: mobilenet");
+            assert_eq!(
+                json(response).await["error"],
+                "Request for unknown model: 'mobilenet' is not found"
+            );
         }
     }
 
@@ -418,7 +421,7 @@ mod tests {
             Load::Loaded(ModelInfo::resnet()),
             "/v2/models/mobilenet",
             StatusCode::NOT_FOUND,
-            "unknown model: mobilenet"
+            "Request for unknown model: 'mobilenet' is not found"
         )]
         #[tokio::test]
         async fn errors_carry_a_status_and_a_reason(
@@ -600,7 +603,7 @@ mod tests {
             Load::Loaded(ModelInfo::resnet()),
             "/v2/models/mobilenet/infer",
             StatusCode::NOT_FOUND,
-            "unknown model: mobilenet"
+            "Request for unknown model: 'mobilenet' is not found"
         )]
         #[case::model_loading(
             Load::Loading,
@@ -680,7 +683,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(
                 json(response).await["error"],
-                "input 'scale' batch size does not match other inputs"
+                "input 'scale' batch size does not match other inputs for 'pair'"
             );
             assert!(jobs.try_recv().is_err(), "the request was queued");
         }
@@ -692,7 +695,7 @@ mod tests {
         )]
         #[case::wrong_datatype(
             json!({"inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP16", "data": vec![0.0; IMAGE]}]}).to_string(),
-            "expected datatype FP32, got FP16"
+            "inference input 'image' data-type is 'FP16', but model 'resnet' expects 'FP32'"
         )]
         #[case::wrong_shape(
             json!({"inputs": [{"name": "image", "shape": [1, 224, 224, 3], "datatype": "FP32", "data": vec![0.0; IMAGE]}]}).to_string(),
@@ -700,15 +703,15 @@ mod tests {
         )]
         #[case::batch_over_max(
             json!({"inputs": [{"name": "image", "shape": [9, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; 9 * IMAGE]}]}).to_string(),
-            "batch-size must be between 1 and 8, got 9"
+            "inference request batch-size must be <= 8 for 'resnet'"
         )]
         #[case::negative_batch(
             json!({"inputs": [{"name": "image", "shape": [-1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}]}).to_string(),
-            "batch-size must be between 1 and 8, got -1"
+            "inference request batch-size must be >= 1 for 'resnet'"
         )]
         #[case::data_shorter_than_shape(
             json!({"inputs": [{"name": "image", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE - 1]}]}).to_string(),
-            "data length does not match shape"
+            "Unable to parse 'data': Shape does not match true shape of 'data' field"
         )]
         #[case::two_inputs(
             json!({"inputs": [
@@ -925,7 +928,7 @@ mod tests {
             head(4 * IMAGE),
             vec![0; 4 * IMAGE],
             Some("100000000"),
-            "header length exceeds body"
+            "inference header size should be in range (0, "
         )]
         #[case::header_not_a_number(
             head(4 * IMAGE),
@@ -937,13 +940,19 @@ mod tests {
             head(4 * IMAGE),
             vec![0; 4 * IMAGE - 4],
             None,
-            "binary_data_size adds up to 602112, but 602108 bytes were sent"
+            "unexpected size for input 'image', expecting 4 additional bytes for model 'resnet'"
+        )]
+        #[case::more_bytes_than_announced(
+            head(4 * IMAGE),
+            vec![0; 4 * IMAGE + 4],
+            None,
+            "unexpected additional input data for model 'resnet'"
         )]
         #[case::announced_size_is_not_one_image(
             head(4 * IMAGE - 4),
             vec![0; 4 * IMAGE - 4],
             None,
-            "input byte size mismatch for input 'image', expected 602112, got 602108"
+            "input byte size mismatch for input 'image' for model 'resnet'. Expected 602112, got 602108"
         )]
         #[case::data_and_binary_together(
             json!({"inputs": [{
@@ -1556,7 +1565,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(
                 json(response).await["error"],
-                "expected datatype INT64, got FP32"
+                "inference input 'x' data-type is 'FP32', but model 'm' expects 'INT64'"
             );
         }
     }
@@ -1605,7 +1614,9 @@ mod tests {
 
             assert_eq!(response.status(), expected);
             let wanted = match expected {
-                StatusCode::NOT_FOUND => "model resnet has no version 2",
+                StatusCode::NOT_FOUND => {
+                    "Request for unknown model: 'resnet' version 2 is not found"
+                }
                 _ => "model version \"abc\" is not a number",
             };
             assert_eq!(json(response).await["error"], wanted);
