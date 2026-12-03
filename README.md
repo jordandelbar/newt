@@ -1,6 +1,12 @@
-# Newt
+<p align="center">
+  <img src="docs/assets/newt.png" alt="Smooth black and orange newt logo" width="250">
+</p>
 
-[![codecov](https://codecov.io/gh/jordandelbar/newt/graph/badge.svg?token=S8KKBGDDJH)](https://codecov.io/gh/jordandelbar/newt)
+<h1 align="center">Newt</h1>
+
+<p align="center">
+  <a href="https://codecov.io/gh/jordandelbar/newt"><img src="https://codecov.io/gh/jordandelbar/newt/graph/badge.svg?token=S8KKBGDDJH" alt="codecov"></a>
+</p>
 
 ## What it is
 
