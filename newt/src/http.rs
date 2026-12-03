@@ -231,8 +231,7 @@ async fn infer(
     let model = app_state.models.find(&path.name, &path.version)?;
     let info = model.ready_info()?;
     let request = InferRequest::from_wire(
-        // TODO(#25): JSON data is decoded with the first input's datatype.
-        WireRequest::parse(&headers, body, info.inputs[0].datatype)?,
+        WireRequest::parse(&headers, body)?,
         &model.name,
         info,
         model.max_batch,
@@ -442,6 +441,7 @@ mod tests {
         use super::{get, json, post};
         use crate::AppState;
         use crate::model::{Load, Model, ModelInfo, Worker};
+        use crate::tensor::{DataType, Tensor};
         use axum::http::StatusCode;
         use rstest::rstest;
         use serde_json::json;
@@ -629,6 +629,41 @@ mod tests {
             assert_eq!(response.status(), expected_status);
             assert_eq!(json(response).await["error"], expected_error);
             assert!(jobs.try_recv().is_err(), "the request was queued");
+        }
+
+        #[tokio::test]
+        async fn each_input_is_decoded_with_its_own_datatype() {
+            let (model, mut jobs) = Model::stub("pair", Load::Loaded(ModelInfo::two_inputs()));
+            let state = AppState::with(vec![model]);
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                let ids: Vec<u8> = [i64::MAX, -1, 0, 7]
+                    .iter()
+                    .flat_map(|id| id.to_le_bytes())
+                    .collect();
+                assert_eq!(
+                    job.tensors,
+                    vec![
+                        Tensor::from_bytes(ids.into(), vec![1, 4], DataType::Int64),
+                        Tensor::from_f32(&[0.5], vec![1, 1]),
+                    ]
+                );
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![vec![
+                        0.0;
+                        4
+                    ]])))
+                    .unwrap();
+            });
+            let request = json!({"inputs": [
+                {"name": "scale", "shape": [1, 1], "datatype": "FP32", "data": [0.5]},
+                {"name": "ids", "shape": [1, 4], "datatype": "INT64", "data": [i64::MAX, -1, 0, 7]},
+            ]});
+
+            let response = post(state, "/v2/models/pair/infer", request.to_string()).await;
+
+            assert_eq!(response.status(), StatusCode::OK);
+            worker.await.unwrap();
         }
 
         #[tokio::test]
