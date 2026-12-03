@@ -5,7 +5,10 @@ use super::{InferRequest, JsonElement, response::Encoding};
 use crate::{
     engine::InferError,
     model::ModelInfo,
-    protocol::{check_input, check_json_input, check_raw_input, order_input, select_outputs},
+    protocol::{
+        check_input, check_json_input, check_raw_input, check_same_batch, order_input,
+        select_outputs,
+    },
     tensor::{DataType, with_element},
 };
 
@@ -179,10 +182,15 @@ impl InferRequest {
             WireRequest::Json(request) => {
                 let (selected, encodings) = request.outputs(model_name, info)?;
                 let ordered = order_input(&info.inputs, request.inputs, |input| &input.name)?;
+                check_same_batch(
+                    ordered
+                        .iter()
+                        .map(|input| (input.name.as_str(), input.shape.as_slice())),
+                )?;
                 let mut inputs = Vec::with_capacity(ordered.len());
-                let mut batch_sizes = Vec::with_capacity(ordered.len());
+                let mut batch_size = 0;
                 for (expected, input) in info.inputs.iter().zip(ordered) {
-                    let batch_size = check_input(
+                    batch_size = check_input(
                         expected,
                         &input.name,
                         &input.datatype,
@@ -192,13 +200,11 @@ impl InferRequest {
                     inputs.push(check_json_input(
                         expected, input.data, input.len, batch_size,
                     )?);
-                    batch_sizes.push(batch_size);
                 }
                 Ok(InferRequest {
                     id: request.id,
                     inputs,
-                    // TODO(#25): reject inputs whose batch sizes differ.
-                    batch_size: batch_sizes[0],
+                    batch_size,
                     selected,
                     encodings,
                 })

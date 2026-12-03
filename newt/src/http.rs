@@ -631,6 +631,25 @@ mod tests {
             assert!(jobs.try_recv().is_err(), "the request was queued");
         }
 
+        #[tokio::test]
+        async fn inputs_with_different_batches_are_refused_before_the_batch_limit() {
+            let (model, mut jobs) = Model::stub("pair", Load::Loaded(ModelInfo::two_inputs()));
+            let state = AppState::with(vec![model]);
+            let request = json!({"inputs": [
+                {"name": "ids", "shape": [2, 4], "datatype": "INT64", "data": vec![1; 8]},
+                {"name": "scale", "shape": [9, 1], "datatype": "FP32", "data": vec![1; 9]},
+            ]});
+
+            let response = post(state, "/v2/models/pair/infer", request.to_string()).await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                json(response).await["error"],
+                "input 'scale' batch size does not match other inputs"
+            );
+            assert!(jobs.try_recv().is_err(), "the request was queued");
+        }
+
         #[rstest]
         #[case::wrong_input_name(
             json!({"inputs": [{"name": "picture", "shape": [1, 3, 224, 224], "datatype": "FP32", "data": vec![0.0; IMAGE]}]}).to_string(),

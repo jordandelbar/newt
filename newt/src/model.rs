@@ -308,6 +308,21 @@ impl ModelInfo {
         }
     }
 
+    pub(crate) fn two_inputs() -> Self {
+        let tensor = |name: &str, datatype: DataType, shape: &[i64]| TensorInfo {
+            name: name.to_string(),
+            datatype,
+            shape: shape.to_vec(),
+        };
+        ModelInfo {
+            inputs: vec![
+                tensor("ids", DataType::Int64, &[-1, 4]),
+                tensor("scale", DataType::Fp32, &[-1, 1]),
+            ],
+            outputs: vec![tensor("y", DataType::Fp32, &[-1, 4])],
+        }
+    }
+
     pub(crate) fn mnist() -> Self {
         let tensor = |name: &str, shape: &[i64]| TensorInfo {
             name: name.to_string(),

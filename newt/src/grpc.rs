@@ -1,6 +1,8 @@
 use crate::engine::{InferError, submit};
 use crate::model::TensorInfo;
-use crate::protocol::{check_input, check_raw_input, order_input, select_outputs};
+use crate::protocol::{
+    check_input, check_raw_input, check_same_batch, order_input, select_outputs,
+};
 use crate::tensor::Tensor;
 use crate::{AppState, EXTENSIONS, SERVER_NAME, SERVER_VERSION};
 
@@ -196,10 +198,15 @@ fn decode(
         .zip(request.raw_input_contents)
         .collect();
     let ordered = order_input(declared, pairs, |(item, _)| item.name.as_str())?;
+    check_same_batch(
+        ordered
+            .iter()
+            .map(|(input, _)| (input.name.as_str(), input.shape.as_slice())),
+    )?;
     let mut tensors = Vec::with_capacity(ordered.len());
-    let mut batch_sizes = Vec::with_capacity(ordered.len());
+    let mut batch_size = 0;
     for (expected, (input, raw)) in declared.iter().zip(ordered) {
-        let batch_size = check_input(
+        batch_size = check_input(
             expected,
             &input.name,
             &input.datatype,
@@ -207,10 +214,8 @@ fn decode(
             max_batch,
         )?;
         tensors.push(check_raw_input(expected, raw, batch_size)?);
-        batch_sizes.push(batch_size);
     }
-    // TODO(#25): reject inputs whose batch sizes differ.
-    Ok((request.id, tensors, batch_sizes[0]))
+    Ok((request.id, tensors, batch_size))
 }
 
 #[cfg(test)]
@@ -676,6 +681,33 @@ mod tests {
 
             assert_eq!(status.code(), expected_code);
             assert_eq!(status.message(), expected_message);
+            assert!(jobs.try_recv().is_err(), "the request was queued");
+        }
+
+        #[tokio::test]
+        async fn inputs_with_different_batches_are_refused_before_the_batch_limit() {
+            let (model, mut jobs) = Model::stub("pair", Load::Loaded(ModelInfo::two_inputs()));
+            let service = service(vec![model]);
+            let request = ModelInferRequest {
+                model_name: "pair".to_string(),
+                inputs: vec![
+                    tensor("ids", "INT64", &[2, 4]),
+                    tensor("scale", "FP32", &[9, 1]),
+                ],
+                raw_input_contents: vec![vec![0; 8 * 2 * 4].into(), vec![0; 4 * 9].into()],
+                ..Default::default()
+            };
+
+            let status = service
+                .model_infer(Request::new(request))
+                .await
+                .unwrap_err();
+
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(
+                status.message(),
+                "input 'scale' batch size does not match other inputs"
+            );
             assert!(jobs.try_recv().is_err(), "the request was queued");
         }
 

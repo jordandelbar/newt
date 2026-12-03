@@ -47,6 +47,27 @@ pub(crate) fn order_input<T>(
     Ok(ordered)
 }
 
+pub(crate) fn check_same_batch<'a>(
+    inputs: impl IntoIterator<Item = (&'a str, &'a [i64])>,
+) -> Result<(), InferError> {
+    let mut first = None;
+    for (name, shape) in inputs {
+        let Some(&batch) = shape.first() else {
+            continue;
+        };
+        match first {
+            None => first = Some(batch),
+            Some(expected) if batch != expected => {
+                return Err(InferError::BadRequest(format!(
+                    "input '{name}' batch size does not match other inputs"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_input(
     expected: &TensorInfo,
     name: &str,
@@ -125,7 +146,7 @@ pub(crate) fn check_json_input(
 
 #[cfg(test)]
 mod tests {
-    use super::order_input;
+    use super::{check_same_batch, order_input};
     use crate::engine::InferError;
     use crate::model::TensorInfo;
     use crate::tensor::DataType;
@@ -186,6 +207,31 @@ mod tests {
         let message = bad_request(order(model, request));
         assert!(message.starts_with(count), "{message}");
         assert!(message.contains(missing), "{message}");
+    }
+
+    #[rstest]
+    #[case::one_input(&[("ids", &[3, 4][..])])]
+    #[case::same_batch(&[("ids", &[2, 4][..]), ("mask", &[2, 4][..])])]
+    #[case::no_dims_left_to_check_input(&[("ids", &[2, 4][..]), ("mask", &[][..])])]
+    fn accepts_inputs_that_agree_on_the_batch(#[case] inputs: &[(&str, &[i64])]) {
+        assert!(check_same_batch(inputs.iter().copied()).is_ok());
+    }
+
+    #[test]
+    fn rejects_the_first_input_whose_batch_differs() {
+        let inputs = [
+            ("ids", &[2, 4][..]),
+            ("mask", &[2, 4][..]),
+            ("scale", &[9, 1][..]),
+        ];
+        let message = match check_same_batch(inputs) {
+            Err(InferError::BadRequest(message)) => message,
+            other => panic!("expected a bad request, got {other:?}"),
+        };
+        assert_eq!(
+            message,
+            "input 'scale' batch size does not match other inputs"
+        );
     }
 
     #[test]
