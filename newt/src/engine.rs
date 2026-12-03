@@ -107,6 +107,8 @@ impl Job {
 }
 
 const POLL: Duration = Duration::from_micros(50);
+const GPU_SPIN_WINDOW: Duration = Duration::from_micros(100);
+const GPU_POLL_INTERVAL: Duration = Duration::from_micros(20);
 
 pub fn batcher(
     mut job_rx: mpsc::Receiver<Job>,
@@ -187,6 +189,7 @@ pub fn gpu_worker(
     mut instance: impl ModelInstance,
 ) {
     let mut in_flight = std::collections::VecDeque::<InFlight>::new();
+    let mut last_event = std::time::Instant::now();
     let mut requested = false;
     loop {
         if !requested && in_flight.len() < instance.depth() {
@@ -218,11 +221,14 @@ pub fn gpu_worker(
             Some(batch) => {
                 requested = false;
                 start(&mut instance, batch, &mut in_flight);
+                last_event = std::time::Instant::now();
             }
             None if in_flight.len() == instance.depth() || instance.ready() => {
                 finish_oldest(&mut instance, &mut in_flight);
+                last_event = std::time::Instant::now();
             }
-            None => std::thread::sleep(std::time::Duration::from_micros(200)),
+            None if last_event.elapsed() < GPU_SPIN_WINDOW => std::thread::yield_now(),
+            None => std::thread::sleep(GPU_POLL_INTERVAL),
         }
     }
     while !in_flight.is_empty() {
