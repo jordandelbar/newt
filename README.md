@@ -11,7 +11,8 @@
 ## What it is
 
 Open Inference Protocol compliant inference server over HTTP and gRPC for
-models with one input and one or more outputs, batched on their first dimension.
+models with one or more named inputs and outputs of any numeric datatype, batched on
+their first dimension.
 It reads a Triton-style model repository (config.pbtxt plus numbered version folders),
 with dynamic batching and hot reload through the repository API.
 
