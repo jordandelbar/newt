@@ -153,28 +153,17 @@ pub struct ModelInfo {
 
 impl ModelInfo {
     pub fn from_lists(inputs: Vec<TensorInfo>, outputs: Vec<TensorInfo>) -> Result<Self, Error> {
-        let input = exactly_one(inputs, "input")?;
+        if inputs.is_empty() {
+            return Err("this server requires at least one input".to_string());
+        }
         if outputs.is_empty() {
             return Err("this server requires at least one output".to_string());
         }
-        input.check_batched()?;
-        for output in &outputs {
-            output.check_batched()?;
+        for tensor in inputs.iter().chain(&outputs) {
+            tensor.check_batched()?;
         }
-        // TODO(#25): accept several inputs.
-        Ok(Self {
-            inputs: vec![input],
-            outputs,
-        })
+        Ok(Self { inputs, outputs })
     }
-}
-
-fn exactly_one(tensors: Vec<TensorInfo>, kind: &str) -> Result<TensorInfo, Error> {
-    let count = tensors.len();
-    let [tensor]: [TensorInfo; 1] = tensors
-        .try_into()
-        .map_err(|_| format!("this server serves models with one {kind}, this one has {count}"))?;
-    Ok(tensor)
 }
 
 #[cfg(test)]
@@ -308,6 +297,21 @@ impl ModelInfo {
         }
     }
 
+    pub(crate) fn two_inputs() -> Self {
+        let tensor = |name: &str, datatype: DataType, shape: &[i64]| TensorInfo {
+            name: name.to_string(),
+            datatype,
+            shape: shape.to_vec(),
+        };
+        ModelInfo {
+            inputs: vec![
+                tensor("ids", DataType::Int64, &[-1, 4]),
+                tensor("scale", DataType::Fp32, &[-1, 1]),
+            ],
+            outputs: vec![tensor("y", DataType::Fp32, &[-1, 4])],
+        }
+    }
+
     pub(crate) fn mnist() -> Self {
         let tensor = |name: &str, shape: &[i64]| TensorInfo {
             name: name.to_string(),
@@ -371,6 +375,16 @@ mod tests {
         }
 
         #[test]
+        fn keeps_multiple_inputs_in_order() {
+            let inputs = vec![tensor("ids", &[-1, 128]), tensor("mask", &[-1, 128])];
+            let outputs = vec![tensor("logits", &[-1, 2])];
+
+            let info = ModelInfo::from_lists(inputs.clone(), outputs.clone()).unwrap();
+
+            assert_eq!(info, ModelInfo { inputs, outputs });
+        }
+
+        #[test]
         fn rejects_no_outputs() {
             let info = ModelInfo::from_lists(vec![tensor("image", &[-1, 4])], vec![]);
 
@@ -400,12 +414,12 @@ mod tests {
         #[case::no_input(
             vec![],
             vec![tensor("logits", &[-1, 2])],
-            "this server serves models with one input, this one has 0"
+            "this server requires at least one input"
         )]
-        #[case::two_inputs(
-            vec![tensor("image", &[-1, 4]), tensor("mask", &[-1, 4])],
+        #[case::later_input_with_a_fixed_batch(
+            vec![tensor("image", &[-1, 4]), tensor("mask", &[1, 4])],
             vec![tensor("logits", &[-1, 2])],
-            "this server serves models with one input, this one has 2"
+            "mask: expected a dynamic batch then fixed dimensions [-1, ...], got [1, 4]"
         )]
         #[case::fixed_batch(
             vec![tensor("image", &[1, 4])],

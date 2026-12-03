@@ -1,6 +1,6 @@
 use crate::engine::{InferError, submit};
 use crate::model::TensorInfo;
-use crate::protocol::{check_input, check_raw_input, order_input, select_outputs};
+use crate::protocol::{check_batch, check_input, check_raw_input, order_input, select_outputs};
 use crate::tensor::Tensor;
 use crate::{AppState, EXTENSIONS, SERVER_NAME, SERVER_VERSION};
 
@@ -110,7 +110,7 @@ impl Service {
             .map(|output| output.name.as_str())
             .collect();
         let selected = select_outputs(&model.name, info, &names)?;
-        let (id, inputs, batch_size) = decode(&info.inputs, request, model.max_batch)?;
+        let (id, inputs, batch_size) = decode(&model.name, &info.inputs, request, model.max_batch)?;
         let result = submit(&model.job_tx, inputs, batch_size, model.timeout).await?;
         if result.tensors.len() != info.outputs.len() {
             return Err(InferError::Worker(
@@ -179,10 +179,17 @@ impl From<&TensorInfo> for proto::model_metadata_response::TensorMetadata {
 }
 
 fn decode(
+    model: &str,
     declared: &[TensorInfo],
     request: proto::ModelInferRequest,
     max_batch: usize,
 ) -> Result<(String, Vec<Tensor>, usize), InferError> {
+    if let Some(input) = request.inputs.get(request.raw_input_contents.len()) {
+        return Err(InferError::BadRequest(format!(
+            "unable to find data for input tensor '{}' for model '{model}' in request.",
+            input.name
+        )));
+    }
     if request.inputs.len() != request.raw_input_contents.len() {
         return Err(InferError::BadRequest(format!(
             "expected {} raw_input_contents, one per input, got {}",
@@ -195,22 +202,20 @@ fn decode(
         .into_iter()
         .zip(request.raw_input_contents)
         .collect();
-    let ordered = order_input(declared, pairs, |(item, _)| item.name.as_str())?;
+    let ordered = order_input(model, declared, pairs, |(item, _)| item.name.as_str())?;
+    let batch_size = check_batch(
+        model,
+        ordered
+            .iter()
+            .map(|(input, _)| (input.name.as_str(), input.shape.as_slice())),
+        max_batch,
+    )?;
     let mut tensors = Vec::with_capacity(ordered.len());
-    let mut batch_sizes = Vec::with_capacity(ordered.len());
     for (expected, (input, raw)) in declared.iter().zip(ordered) {
-        let batch_size = check_input(
-            expected,
-            &input.name,
-            &input.datatype,
-            &input.shape,
-            max_batch,
-        )?;
-        tensors.push(check_raw_input(expected, raw, batch_size)?);
-        batch_sizes.push(batch_size);
+        check_input(model, expected, &input.datatype, &input.shape)?;
+        tensors.push(check_raw_input(model, expected, raw, batch_size)?);
     }
-    // TODO(#25): reject inputs whose batch sizes differ.
-    Ok((request.id, tensors, batch_sizes[0]))
+    Ok((request.id, tensors, batch_size))
 }
 
 #[cfg(test)]
@@ -356,7 +361,10 @@ mod tests {
 
             let status = response.unwrap_err();
             assert_eq!(status.code(), Code::NotFound);
-            assert_eq!(status.message(), "unknown model: mobilenet");
+            assert_eq!(
+                status.message(),
+                "Request for unknown model: 'mobilenet' is not found"
+            );
         }
     }
 
@@ -444,7 +452,7 @@ mod tests {
             Load::Loaded(ModelInfo::resnet()),
             "mobilenet",
             Code::NotFound,
-            "unknown model: mobilenet"
+            "Request for unknown model: 'mobilenet' is not found"
         )]
         #[tokio::test]
         async fn errors_carry_a_code_and_a_reason(
@@ -613,7 +621,7 @@ mod tests {
             Load::Loaded(ModelInfo::resnet()),
             "mobilenet",
             Code::NotFound,
-            "unknown model: mobilenet"
+            "Request for unknown model: 'mobilenet' is not found"
         )]
         #[case::model_loading(
             Load::Loading,
@@ -650,7 +658,11 @@ mod tests {
         }
 
         #[rstest]
-        #[case::other_version("2", Code::NotFound, "model resnet has no version 2")]
+        #[case::other_version(
+            "2",
+            Code::NotFound,
+            "Request for unknown model: 'resnet' version 2 is not found"
+        )]
         #[case::non_numeric_version(
             "abc",
             Code::InvalidArgument,
@@ -679,18 +691,45 @@ mod tests {
             assert!(jobs.try_recv().is_err(), "the request was queued");
         }
 
+        #[tokio::test]
+        async fn inputs_with_different_batches_are_refused_before_the_batch_limit() {
+            let (model, mut jobs) = Model::stub("pair", Load::Loaded(ModelInfo::two_inputs()));
+            let service = service(vec![model]);
+            let request = ModelInferRequest {
+                model_name: "pair".to_string(),
+                inputs: vec![
+                    tensor("ids", "INT64", &[2, 4]),
+                    tensor("scale", "FP32", &[9, 1]),
+                ],
+                raw_input_contents: vec![vec![0; 8 * 2 * 4].into(), vec![0; 4 * 9].into()],
+                ..Default::default()
+            };
+
+            let status = service
+                .model_infer(Request::new(request))
+                .await
+                .unwrap_err();
+
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(
+                status.message(),
+                "input 'scale' batch size does not match other inputs for 'pair'"
+            );
+            assert!(jobs.try_recv().is_err(), "the request was queued");
+        }
+
         #[rstest]
         #[case::no_raw_input_contents(
             ModelInferRequest { raw_input_contents: vec![], ..valid_request() },
-            "expected 1 raw_input_contents, one per input, got 0"
+            "unable to find data for input tensor 'image' for model 'resnet' in request."
         )]
         #[case::short_raw_bytes(
             ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE - 4].into()], ..valid_request() },
-            "input byte size mismatch for input 'image', expected 602112, got 602108"
+            "input byte size mismatch for input 'image' for model 'resnet'. Expected 602112, got 602108"
         )]
         #[case::too_many_raw_bytes(
             ModelInferRequest { raw_input_contents: vec![vec![0; 4 * IMAGE + 4].into()], ..valid_request() },
-            "input byte size mismatch for input 'image', expected 602112, got 602116"
+            "input byte size mismatch for input 'image' for model 'resnet'. Expected 602112, got 602116"
         )]
         #[case::wrong_input_name(
             ModelInferRequest { inputs: vec![tensor("pixels", "FP32", &[1, 3, 224, 224])], ..valid_request() },
@@ -698,7 +737,7 @@ mod tests {
         )]
         #[case::wrong_datatype(
             ModelInferRequest { inputs: vec![tensor("image", "INT8", &[1, 3, 224, 224])], ..valid_request() },
-            "expected datatype FP32, got INT8"
+            "inference input 'image' data-type is 'INT8', but model 'resnet' expects 'FP32'"
         )]
         #[case::wrong_shape(
             ModelInferRequest { inputs: vec![tensor("image", "FP32", &[1, 3, 32, 32])], ..valid_request() },
@@ -734,7 +773,14 @@ mod tests {
                 ],
                 ..valid_request()
             },
-            "expected 2 raw_input_contents, one per input, got 1"
+            "unable to find data for input tensor 'extra' for model 'resnet' in request."
+        )]
+        #[case::more_raw_contents_than_inputs(
+            ModelInferRequest {
+                raw_input_contents: vec![vec![0; 4 * IMAGE].into(), vec![0; 4].into()],
+                ..valid_request()
+            },
+            "expected 1 raw_input_contents, one per input, got 2"
         )]
         #[case::no_inputs(
             ModelInferRequest { inputs: vec![], raw_input_contents: vec![], ..valid_request() },

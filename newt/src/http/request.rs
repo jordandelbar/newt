@@ -4,9 +4,11 @@ use super::{InferRequest, JsonElement, response::Encoding};
 
 use crate::{
     engine::InferError,
-    model::ModelInfo,
-    protocol::{check_input, check_json_input, check_raw_input, order_input, select_outputs},
-    tensor::{DataType, with_element},
+    model::{ModelInfo, TensorInfo},
+    protocol::{
+        check_batch, check_input, check_json_input, check_raw_input, order_input, select_outputs,
+    },
+    tensor::with_element,
 };
 
 #[derive(serde::Deserialize)]
@@ -34,15 +36,6 @@ pub(super) struct WireInferRequest<T> {
 }
 
 impl<T> WireInferRequest<T> {
-    fn map_inputs<U>(self, f: impl FnMut(T) -> U) -> WireInferRequest<U> {
-        WireInferRequest {
-            id: self.id,
-            inputs: self.inputs.into_iter().map(f).collect(),
-            parameters: self.parameters,
-            outputs: self.outputs,
-        }
-    }
-
     fn outputs(
         &self,
         model_name: &str,
@@ -80,19 +73,11 @@ impl<T> WireInferRequest<T> {
 }
 
 #[derive(serde::Deserialize)]
-struct WireJsonInputTensor<T> {
+struct JsonInputTensor<D> {
     name: String,
     shape: Vec<i64>,
     datatype: String,
-    data: Vec<T>,
-}
-
-pub(super) struct JsonInputTensor {
-    name: String,
-    shape: Vec<i64>,
-    datatype: String,
-    data: Bytes,
-    len: usize,
+    data: D,
 }
 
 #[derive(serde::Deserialize)]
@@ -109,11 +94,10 @@ struct BinaryParameters {
     binary_data_size: usize,
 }
 
-type JsonRequest = WireInferRequest<JsonInputTensor>;
 type BinaryRequest = WireInferRequest<BinaryInputTensor>;
 
 pub(super) enum WireRequest {
-    Json(JsonRequest),
+    Json(Bytes),
     Binary(BinaryRequest, Bytes),
 }
 
@@ -121,7 +105,6 @@ impl WireRequest {
     pub(super) fn parse(
         headers: &axum::http::HeaderMap,
         mut body: Bytes,
-        datatype: DataType,
     ) -> Result<Self, InferError> {
         let n: Option<usize> = match headers.get("Inference-Header-Content-Length") {
             None => None,
@@ -139,33 +122,70 @@ impl WireRequest {
         };
 
         match n {
-            None => with_element!(datatype, T => parse_json::<T>(&body)),
+            None => Ok(WireRequest::Json(body)),
             Some(n) if n <= body.len() => {
                 let head = body.split_to(n);
                 let request: BinaryRequest = serde_json::from_slice(&head)
                     .map_err(|error| InferError::BadRequest(format!("invalid JSON: {error}")))?;
                 Ok(WireRequest::Binary(request, body))
             }
-            Some(_) => Err(InferError::BadRequest(
-                "header length exceeds body".to_string(),
-            )),
+            Some(n) => Err(InferError::BadRequest(format!(
+                "inference header size should be in range (0, {}), got: {n}",
+                body.len()
+            ))),
         }
     }
 }
 
-fn parse_json<T: JsonElement>(body: &[u8]) -> Result<WireRequest, InferError> {
-    let request: WireInferRequest<WireJsonInputTensor<T::Json>> = serde_json::from_slice(body)
-        .map_err(|error| InferError::BadRequest(format!("invalid JSON: {error}")))?;
-    Ok(WireRequest::Json(request.map_inputs(|input| {
-        let values: Vec<T> = input.data.into_iter().map(T::from_json).collect();
-        JsonInputTensor {
-            name: input.name,
-            shape: input.shape,
-            datatype: input.datatype,
-            len: values.len(),
-            data: T::write(&values),
-        }
-    })))
+fn invalid_json(error: serde_json::Error) -> InferError {
+    InferError::BadRequest(format!("invalid JSON: {error}"))
+}
+
+fn encode_json<T: JsonElement>(values: Vec<T::Json>) -> (Bytes, usize) {
+    let values: Vec<T> = values.into_iter().map(T::from_json).collect();
+    (T::write(&values), values.len())
+}
+
+fn decode_json<T: JsonElement>(
+    data: &serde_json::value::RawValue,
+) -> Result<(Bytes, usize), InferError> {
+    let values: Vec<T::Json> = serde_json::from_str(data.get()).map_err(invalid_json)?;
+    Ok(encode_json::<T>(values))
+}
+
+fn json_request<'a, D: serde::Deserialize<'a>>(
+    body: &'a [u8],
+    model_name: &str,
+    info: &ModelInfo,
+    max_batch: usize,
+    decode: impl Fn(&TensorInfo, D) -> Result<(Bytes, usize), InferError>,
+) -> Result<InferRequest, InferError> {
+    let request: WireInferRequest<JsonInputTensor<D>> =
+        serde_json::from_slice(body).map_err(invalid_json)?;
+    let (selected, encodings) = request.outputs(model_name, info)?;
+    let ordered = order_input(model_name, &info.inputs, request.inputs, |input| {
+        &input.name
+    })?;
+    let batch_size = check_batch(
+        model_name,
+        ordered
+            .iter()
+            .map(|input| (input.name.as_str(), input.shape.as_slice())),
+        max_batch,
+    )?;
+    let mut inputs = Vec::with_capacity(ordered.len());
+    for (expected, input) in info.inputs.iter().zip(ordered) {
+        check_input(model_name, expected, &input.datatype, &input.shape)?;
+        let (data, len) = decode(expected, input.data)?;
+        inputs.push(check_json_input(expected, data, len, batch_size)?);
+    }
+    Ok(InferRequest {
+        id: request.id,
+        inputs,
+        batch_size,
+        selected,
+        encodings,
+    })
 }
 
 impl InferRequest {
@@ -176,58 +196,58 @@ impl InferRequest {
         max_batch: usize,
     ) -> Result<Self, InferError> {
         match wire {
-            WireRequest::Json(request) => {
-                let (selected, encodings) = request.outputs(model_name, info)?;
-                let ordered = order_input(&info.inputs, request.inputs, |input| &input.name)?;
-                let mut inputs = Vec::with_capacity(ordered.len());
-                let mut batch_sizes = Vec::with_capacity(ordered.len());
-                for (expected, input) in info.inputs.iter().zip(ordered) {
-                    let batch_size = check_input(
-                        expected,
-                        &input.name,
-                        &input.datatype,
-                        &input.shape,
+            WireRequest::Json(body) => {
+                let first = info.inputs[0].datatype;
+                if info.inputs.iter().all(|input| input.datatype == first) {
+                    with_element!(first, T => json_request(&body, model_name, info, max_batch, |_, values| Ok(encode_json::<T>(values))))
+                } else {
+                    json_request(
+                        &body,
+                        model_name,
+                        info,
                         max_batch,
-                    )?;
-                    inputs.push(check_json_input(
-                        expected, input.data, input.len, batch_size,
-                    )?);
-                    batch_sizes.push(batch_size);
+                        |expected, data: &serde_json::value::RawValue| with_element!(expected.datatype, T => decode_json::<T>(data)),
+                    )
+                }
+            }
+            WireRequest::Binary(request, raw) => {
+                let (selected, encodings) = request.outputs(model_name, info)?;
+                let mut rest = raw;
+                let mut pairs = Vec::with_capacity(request.inputs.len());
+                for input in request.inputs {
+                    let size = input.parameters.binary_data_size;
+                    if size > rest.len() {
+                        return Err(InferError::BadRequest(format!(
+                            "unexpected size for input '{}', expecting {} additional bytes for model '{model_name}'",
+                            input.name,
+                            size - rest.len()
+                        )));
+                    }
+                    let bytes = rest.split_to(size);
+                    pairs.push((input, bytes));
+                }
+                if !rest.is_empty() {
+                    return Err(InferError::BadRequest(format!(
+                        "unexpected additional input data for model '{model_name}'"
+                    )));
+                }
+                let ordered =
+                    order_input(model_name, &info.inputs, pairs, |(input, _)| &input.name)?;
+                let batch_size = check_batch(
+                    model_name,
+                    ordered
+                        .iter()
+                        .map(|(input, _)| (input.name.as_str(), input.shape.as_slice())),
+                    max_batch,
+                )?;
+                let mut inputs = Vec::with_capacity(ordered.len());
+                for (expected, (input, bytes)) in info.inputs.iter().zip(ordered) {
+                    check_input(model_name, expected, &input.datatype, &input.shape)?;
+                    inputs.push(check_raw_input(model_name, expected, bytes, batch_size)?);
                 }
                 Ok(InferRequest {
                     id: request.id,
                     inputs,
-                    // TODO(#25): reject inputs whose batch sizes differ.
-                    batch_size: batch_sizes[0],
-                    selected,
-                    encodings,
-                })
-            }
-            WireRequest::Binary(request, raw) => {
-                let (selected, encodings) = request.outputs(model_name, info)?;
-                // TODO(#25): split `raw` per input, in request order, before reordering.
-                let ordered = order_input(&info.inputs, request.inputs, |input| &input.name)?;
-                let [input] = <[BinaryInputTensor; 1]>::try_from(ordered).map_err(|_| {
-                    InferError::BadRequest("expected exactly one input".to_string())
-                })?;
-                let expected = &info.inputs[0];
-                let batch_size = check_input(
-                    expected,
-                    &input.name,
-                    &input.datatype,
-                    &input.shape,
-                    max_batch,
-                )?;
-                if input.parameters.binary_data_size != raw.len() {
-                    return Err(InferError::BadRequest(format!(
-                        "binary_data_size is {}, but {} bytes were sent",
-                        input.parameters.binary_data_size,
-                        raw.len()
-                    )));
-                }
-                Ok(InferRequest {
-                    id: request.id,
-                    inputs: vec![check_raw_input(expected, raw, batch_size)?],
                     batch_size,
                     selected,
                     encodings,
