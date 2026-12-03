@@ -758,6 +758,7 @@ mod tests {
         use super::{binary_request, json, le_bytes, send};
         use crate::AppState;
         use crate::model::{Load, Model, ModelInfo};
+        use crate::tensor::{DataType, Tensor};
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
         use rstest::rstest;
@@ -843,6 +844,47 @@ mod tests {
             );
         }
 
+        #[tokio::test]
+        async fn several_inputs_are_cut_in_request_order_then_reordered() {
+            let ids: Vec<u8> = (1i64..=8).flat_map(i64::to_le_bytes).collect();
+            let scale = le_bytes(&[0.5, -2.0]);
+            let (model, mut jobs) = Model::stub("pair", Load::Loaded(ModelInfo::two_inputs()));
+            let state = AppState::with(vec![model]);
+            let head = json!({"inputs": [
+                {"name": "scale", "shape": [2, 1], "datatype": "FP32",
+                 "parameters": {"binary_data_size": scale.len()}},
+                {"name": "ids", "shape": [2, 4], "datatype": "INT64",
+                 "parameters": {"binary_data_size": ids.len()}},
+            ]});
+            let (expected_ids, expected_scale) = (ids.clone(), scale.clone());
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                assert_eq!(job.batch_size, 2);
+                assert_eq!(
+                    job.tensors,
+                    vec![
+                        Tensor::from_bytes(expected_ids.into(), vec![2, 4], DataType::Int64),
+                        Tensor::from_bytes(expected_scale.into(), vec![2, 1], DataType::Fp32),
+                    ]
+                );
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![vec![
+                        0.0;
+                        8
+                    ]])))
+                    .unwrap();
+            });
+
+            let response = send(
+                state,
+                binary_request("/v2/models/pair/infer", &head, &[scale, ids].concat()),
+            )
+            .await;
+
+            assert_eq!(response.status(), StatusCode::OK);
+            worker.await.unwrap();
+        }
+
         #[rstest]
         #[case::header_past_the_body(
             head(4 * IMAGE),
@@ -860,7 +902,7 @@ mod tests {
             head(4 * IMAGE),
             vec![0; 4 * IMAGE - 4],
             None,
-            "binary_data_size is 602112, but 602108 bytes were sent"
+            "binary_data_size adds up to 602112, but 602108 bytes were sent"
         )]
         #[case::announced_size_is_not_one_image(
             head(4 * IMAGE - 4),

@@ -211,29 +211,49 @@ impl InferRequest {
             }
             WireRequest::Binary(request, raw) => {
                 let (selected, encodings) = request.outputs(model_name, info)?;
-                // TODO(#25): split `raw` per input, in request order, before reordering.
-                let ordered = order_input(&info.inputs, request.inputs, |input| &input.name)?;
-                let [input] = <[BinaryInputTensor; 1]>::try_from(ordered).map_err(|_| {
-                    InferError::BadRequest("expected exactly one input".to_string())
-                })?;
-                let expected = &info.inputs[0];
-                let batch_size = check_input(
-                    expected,
-                    &input.name,
-                    &input.datatype,
-                    &input.shape,
-                    max_batch,
-                )?;
-                if input.parameters.binary_data_size != raw.len() {
+                let announced: usize = request
+                    .inputs
+                    .iter()
+                    .map(|input| input.parameters.binary_data_size)
+                    .sum();
+                if announced != raw.len() {
                     return Err(InferError::BadRequest(format!(
-                        "binary_data_size is {}, but {} bytes were sent",
-                        input.parameters.binary_data_size,
+                        "binary_data_size adds up to {announced}, but {} bytes were sent",
                         raw.len()
                     )));
                 }
+                let mut offset = 0;
+                let pairs: Vec<(BinaryInputTensor, Bytes)> = request
+                    .inputs
+                    .into_iter()
+                    .map(|input| {
+                        let end = offset + input.parameters.binary_data_size;
+                        let bytes = raw.slice(offset..end);
+                        offset = end;
+                        (input, bytes)
+                    })
+                    .collect();
+                let ordered = order_input(&info.inputs, pairs, |(input, _)| &input.name)?;
+                check_same_batch(
+                    ordered
+                        .iter()
+                        .map(|(input, _)| (input.name.as_str(), input.shape.as_slice())),
+                )?;
+                let mut inputs = Vec::with_capacity(ordered.len());
+                let mut batch_size = 0;
+                for (expected, (input, bytes)) in info.inputs.iter().zip(ordered) {
+                    batch_size = check_input(
+                        expected,
+                        &input.name,
+                        &input.datatype,
+                        &input.shape,
+                        max_batch,
+                    )?;
+                    inputs.push(check_raw_input(expected, bytes, batch_size)?);
+                }
                 Ok(InferRequest {
                     id: request.id,
-                    inputs: vec![check_raw_input(expected, raw, batch_size)?],
+                    inputs,
                     batch_size,
                     selected,
                     encodings,
