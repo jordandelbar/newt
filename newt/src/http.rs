@@ -385,7 +385,7 @@ mod tests {
         async fn describes_the_signature_the_model_loaded_with() {
             let mut info = ModelInfo::resnet();
             info.inputs[0].name = "pixels".to_string();
-            info.outputs[0].shape = vec![-1, 10];
+            info.outputs[0].item = vec![crate::tensor::Dim::Fixed(10)];
             let (model, _jobs) = Model::stub("resnet", Load::Loaded(info));
             let state = AppState::with(vec![model]);
 
@@ -444,7 +444,7 @@ mod tests {
         use super::{get, json, post};
         use crate::AppState;
         use crate::model::{Load, Model, ModelInfo, Worker};
-        use crate::tensor::{DataType, Tensor};
+        use crate::tensor::{DataType, Shape, Tensor};
         use axum::http::StatusCode;
         use rstest::rstest;
         use serde_json::json;
@@ -647,7 +647,7 @@ mod tests {
                 assert_eq!(
                     job.tensors,
                     vec![
-                        Tensor::from_bytes(ids.into(), vec![1, 4], DataType::Int64),
+                        Tensor::from_bytes(ids.into(), Shape::new(vec![1, 4]), DataType::Int64),
                         Tensor::from_f32(&[0.5], vec![1, 1]),
                     ]
                 );
@@ -796,7 +796,7 @@ mod tests {
         use super::{binary_request, json, le_bytes, send};
         use crate::AppState;
         use crate::model::{Load, Model, ModelInfo};
-        use crate::tensor::{DataType, Tensor};
+        use crate::tensor::{DataType, Shape, Tensor};
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
         use rstest::rstest;
@@ -901,8 +901,16 @@ mod tests {
                 assert_eq!(
                     job.tensors,
                     vec![
-                        Tensor::from_bytes(expected_ids.into(), vec![2, 4], DataType::Int64),
-                        Tensor::from_bytes(expected_scale.into(), vec![2, 1], DataType::Fp32),
+                        Tensor::from_bytes(
+                            expected_ids.into(),
+                            Shape::new(vec![2, 4]),
+                            DataType::Int64
+                        ),
+                        Tensor::from_bytes(
+                            expected_scale.into(),
+                            Shape::new(vec![2, 1]),
+                            DataType::Fp32
+                        ),
                     ]
                 );
                 job.reply
@@ -1292,16 +1300,14 @@ mod tests {
         use crate::AppState;
         use crate::engine::InferenceOutput;
         use crate::model::{Load, Model, ModelInfo, TensorInfo};
-        use crate::tensor::{DataType, Tensor};
+        use crate::tensor::{DataType, Shape, Tensor};
         use axum::http::StatusCode;
         use rstest::rstest;
         use serde_json::{Value, json};
 
         fn model(input: DataType, output: DataType) -> ModelInfo {
-            let tensor = |name: &str, datatype| TensorInfo {
-                name: name.to_string(),
-                datatype,
-                shape: vec![-1, 3],
+            let tensor = |name: &str, datatype| {
+                TensorInfo::new(name.to_string(), datatype, &[-1, 3]).unwrap()
             };
             ModelInfo::from_lists(vec![tensor("x", input)], vec![tensor("y", output)]).unwrap()
         }
@@ -1345,7 +1351,11 @@ mod tests {
         async fn int64_stays_exact_above_two_to_the_53() {
             let values = [9_007_199_254_740_993, -1, i64::MIN];
             let bytes = le(&values);
-            let reply = Tensor::from_bytes(bytes.clone().into(), vec![1, 3], DataType::Int64);
+            let reply = Tensor::from_bytes(
+                bytes.clone().into(),
+                Shape::new(vec![1, 3]),
+                DataType::Int64,
+            );
 
             let output = round_trip(
                 model(DataType::Int64, DataType::Int64),
@@ -1361,7 +1371,8 @@ mod tests {
 
         #[tokio::test]
         async fn bool_is_true_and_false_in_json_and_one_byte_per_value() {
-            let reply = Tensor::from_bytes(vec![0, 1, 1].into(), vec![1, 3], DataType::Bool);
+            let reply =
+                Tensor::from_bytes(vec![0, 1, 1].into(), Shape::new(vec![1, 3]), DataType::Bool);
 
             let output = round_trip(
                 model(DataType::Bool, DataType::Bool),
@@ -1403,7 +1414,7 @@ mod tests {
                 bits(&[0x2E66, 0x3C00, 0x7C00]),
                 Tensor::from_bytes(
                     bits(&[0x2E66, 0x3C00, 0xC000]).into(),
-                    vec![1, 3],
+                    Shape::new(vec![1, 3]),
                     DataType::Fp16,
                 ),
             )
@@ -1421,7 +1432,7 @@ mod tests {
                 bits(&[0x3DCD, 0x4789, 0x7E96]),
                 Tensor::from_bytes(
                     bits(&[0x3DCD, 0x4789, 0x3F80]).into(),
-                    vec![1, 3],
+                    Shape::new(vec![1, 3]),
                     DataType::Bf16,
                 ),
             )
@@ -1438,7 +1449,11 @@ mod tests {
                     model(datatype, datatype),
                     json!([-0.0, 0.0, -0.0]),
                     bits(&[0x8000, 0x0000, 0x8000]),
-                    Tensor::from_bytes(bits(&[0x8000, 0, 0]).into(), vec![1, 3], datatype),
+                    Tensor::from_bytes(
+                        bits(&[0x8000, 0, 0]).into(),
+                        Shape::new(vec![1, 3]),
+                        datatype,
+                    ),
                 )
                 .await;
 
@@ -1471,7 +1486,7 @@ mod tests {
                             .flat_map(|v| v.to_le_bytes())
                             .collect(),
                     };
-                    let reply = Tensor::from_bytes(bytes.into(), vec![1, 3], datatype);
+                    let reply = Tensor::from_bytes(bytes.into(), Shape::new(vec![1, 3]), datatype);
                     job.reply
                         .send(Ok(InferenceOutput {
                             tensors: vec![reply],
@@ -1500,7 +1515,8 @@ mod tests {
         async fn fp64_stays_exact() {
             let values = [0.1, 1e308, f64::MIN_POSITIVE];
             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let reply = Tensor::from_bytes(bytes.clone().into(), vec![1, 3], DataType::Fp64);
+            let reply =
+                Tensor::from_bytes(bytes.clone().into(), Shape::new(vec![1, 3]), DataType::Fp64);
 
             let output = round_trip(
                 model(DataType::Fp64, DataType::Fp64),

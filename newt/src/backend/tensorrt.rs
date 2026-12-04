@@ -53,11 +53,7 @@ impl TensorrtInstance {
             let desc = ffi::tensor_desc(&engine, index).map_err(|e| e.to_string())?;
             let datatype = DataType::parse(&desc.datatype)
                 .ok_or_else(|| format!("{}: unsupported datatype {}", desc.name, desc.datatype))?;
-            let tensor = TensorInfo {
-                name: desc.name,
-                datatype,
-                shape: desc.shape,
-            };
+            let tensor = TensorInfo::new(desc.name, datatype, &desc.shape)?;
             if desc.is_input {
                 inputs.push(tensor)
             } else {

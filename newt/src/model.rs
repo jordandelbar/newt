@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::engine::{Error, InferError, Job, batcher, gpu_worker};
 use crate::grpc::proto::{ModelConfig, ModelQueuePolicy, model_config::SchedulingChoice};
 use crate::repository::ModelEntry;
-use crate::tensor::DataType;
+use crate::tensor::{DataType, Dim, Shape};
 
 pub struct Pipeline {
     batcher: std::thread::JoinHandle<()>,
@@ -120,28 +120,61 @@ fn request_timeout(config: &ModelConfig) -> Option<Duration> {
 pub struct TensorInfo {
     pub name: String,
     pub datatype: DataType,
-    pub shape: Vec<i64>,
+    pub item: Vec<Dim>,
 }
 
 impl TensorInfo {
-    pub fn item_shape(&self) -> Vec<i64> {
-        let mut shape = self.shape.clone();
-        shape[0] = 1;
-        shape
+    pub fn new(name: String, datatype: DataType, dims: &[i64]) -> Result<Self, Error> {
+        match dims.split_first() {
+            Some((&-1, rest)) if !rest.is_empty() && rest.iter().all(|&d| d > 0) => Ok(Self {
+                name,
+                datatype,
+                item: rest.iter().map(|&d| Dim::Fixed(d as usize)).collect(),
+            }),
+            _ => Err(format!(
+                "{name}: expected a dynamic batch then fixed dimensions [-1, ...], got {dims:?}"
+            )),
+        }
+    }
+
+    pub fn shape_for(&self, batch: usize) -> Shape {
+        let mut dims = vec![batch];
+        dims.extend(self.item.iter().map(|dim| match dim {
+            Dim::Fixed(size) => *size,
+            Dim::Any => panic!("{}: shape_for needs fixed dimensions", self.name),
+        }));
+        Shape::new(dims)
     }
 
     pub fn item_len(&self) -> usize {
-        self.shape[1..].iter().product::<i64>() as usize
+        self.item
+            .iter()
+            .map(|dim| match dim {
+                Dim::Fixed(size) => *size,
+                Dim::Any => panic!("{}: item_len needs fixed dimensions", self.name),
+            })
+            .product()
     }
 
-    fn check_batched(&self) -> Result<(), Error> {
-        match self.shape.split_first() {
-            Some((&-1, rest)) if !rest.is_empty() && rest.iter().all(|&d| d > 0) => Ok(()),
-            _ => Err(format!(
-                "{}: expected a dynamic batch then fixed dimensions [-1, ...], got {:?}",
-                self.name, self.shape
-            )),
-        }
+    pub fn admits(&self, shape: &Shape) -> bool {
+        shape.item().len() == self.item.len()
+            && self
+                .item
+                .iter()
+                .zip(shape.item())
+                .all(|(dim, &size)| match dim {
+                    Dim::Any => true,
+                    Dim::Fixed(fixed) => *fixed == size,
+                })
+    }
+
+    pub fn declared(&self) -> Vec<i64> {
+        std::iter::once(-1)
+            .chain(self.item.iter().map(|dim| match dim {
+                Dim::Any => -1,
+                Dim::Fixed(size) => *size as i64,
+            }))
+            .collect()
     }
 }
 
@@ -158,9 +191,6 @@ impl ModelInfo {
         }
         if outputs.is_empty() {
             return Err("this server requires at least one output".to_string());
-        }
-        for tensor in inputs.iter().chain(&outputs) {
-            tensor.check_batched()?;
         }
         Ok(Self { inputs, outputs })
     }
@@ -269,10 +299,8 @@ fn parked_job() -> Job {
 #[cfg(test)]
 impl ModelInfo {
     pub(crate) fn resnet() -> Self {
-        let tensor = |name: &str, shape: &[i64]| TensorInfo {
-            name: name.to_string(),
-            datatype: DataType::Fp32,
-            shape: shape.to_vec(),
+        let tensor = |name: &str, shape: &[i64]| {
+            TensorInfo::new(name.to_string(), DataType::Fp32, shape).unwrap()
         };
         ModelInfo {
             inputs: vec![tensor("image", &[-1, 3, 224, 224])],
@@ -282,10 +310,8 @@ impl ModelInfo {
 
     /// ResNet-18 with three outputs, in this config order: logits, probs, embedding.
     pub(crate) fn resnet_multi() -> Self {
-        let tensor = |name: &str, shape: &[i64]| TensorInfo {
-            name: name.to_string(),
-            datatype: DataType::Fp32,
-            shape: shape.to_vec(),
+        let tensor = |name: &str, shape: &[i64]| {
+            TensorInfo::new(name.to_string(), DataType::Fp32, shape).unwrap()
         };
         ModelInfo {
             inputs: vec![tensor("image", &[-1, 3, 224, 224])],
@@ -298,10 +324,8 @@ impl ModelInfo {
     }
 
     pub(crate) fn two_inputs() -> Self {
-        let tensor = |name: &str, datatype: DataType, shape: &[i64]| TensorInfo {
-            name: name.to_string(),
-            datatype,
-            shape: shape.to_vec(),
+        let tensor = |name: &str, datatype: DataType, shape: &[i64]| {
+            TensorInfo::new(name.to_string(), datatype, shape).unwrap()
         };
         ModelInfo {
             inputs: vec![
@@ -313,10 +337,8 @@ impl ModelInfo {
     }
 
     pub(crate) fn mnist() -> Self {
-        let tensor = |name: &str, shape: &[i64]| TensorInfo {
-            name: name.to_string(),
-            datatype: DataType::Fp32,
-            shape: shape.to_vec(),
+        let tensor = |name: &str, shape: &[i64]| {
+            TensorInfo::new(name.to_string(), DataType::Fp32, shape).unwrap()
         };
         ModelInfo {
             inputs: vec![tensor("pixels", &[-1, 784])],
@@ -327,17 +349,80 @@ impl ModelInfo {
 
 #[cfg(test)]
 mod tests {
+    mod tensor_info {
+        use crate::model::TensorInfo;
+        use crate::tensor::{DataType, Dim, Shape};
+        use rstest::rstest;
+
+        fn declared(dims: &[i64]) -> TensorInfo {
+            TensorInfo::new("x".to_string(), DataType::Fp32, dims).unwrap()
+        }
+
+        fn with_item(item: Vec<Dim>) -> TensorInfo {
+            TensorInfo {
+                name: "x".to_string(),
+                datatype: DataType::Fp32,
+                item,
+            }
+        }
+
+        #[test]
+        fn new_keeps_the_item_dims_without_the_batch() {
+            assert_eq!(
+                declared(&[-1, 3, 224]).item,
+                vec![Dim::Fixed(3), Dim::Fixed(224)]
+            );
+        }
+
+        #[rstest]
+        #[case::fixed_batch(&[1, 100, 80])]
+        #[case::no_item_dims(&[-1])]
+        #[case::no_dims(&[])]
+        #[case::dynamic_item_dim(&[-1, 3, -1])]
+        #[case::zero_item_dim(&[-1, 0])]
+        #[case::negative_item_dim(&[-1, -2])]
+        fn new_refuses_anything_but_a_dynamic_batch_then_fixed_dims(#[case] dims: &[i64]) {
+            assert_eq!(
+                TensorInfo::new("scores".to_string(), DataType::Fp32, dims).unwrap_err(),
+                format!(
+                    "scores: expected a dynamic batch then fixed dimensions [-1, ...], got {dims:?}"
+                )
+            );
+        }
+
+        #[rstest]
+        #[case::same_dims(vec![2, 3, 4], true)]
+        #[case::different_dim(vec![1, 3, 5], false)]
+        #[case::fewer_dims(vec![1, 3], false)]
+        #[case::more_dims(vec![1, 3, 4, 1], false)]
+        fn admits_a_shape_with_the_same_fixed_dims(#[case] dims: Vec<usize>, #[case] fits: bool) {
+            assert_eq!(declared(&[-1, 3, 4]).admits(&Shape::new(dims)), fits);
+        }
+
+        #[rstest]
+        #[case::any_size(vec![1, 7, 4], true)]
+        #[case::zero_size(vec![1, 0, 4], true)]
+        #[case::fixed_dim_differs(vec![1, 7, 5], false)]
+        fn admits_any_size_where_the_dim_is_any(#[case] dims: Vec<usize>, #[case] fits: bool) {
+            let info = with_item(vec![Dim::Any, Dim::Fixed(4)]);
+            assert_eq!(info.admits(&Shape::new(dims)), fits);
+        }
+
+        #[rstest]
+        #[case::fixed(vec![Dim::Fixed(3), Dim::Fixed(224)], vec![-1, 3, 224])]
+        #[case::any(vec![Dim::Fixed(3), Dim::Any, Dim::Any], vec![-1, 3, -1, -1])]
+        fn declared_puts_back_the_dynamic_batch(#[case] item: Vec<Dim>, #[case] dims: Vec<i64>) {
+            assert_eq!(with_item(item).declared(), dims);
+        }
+    }
+
     mod from_lists {
         use crate::model::{ModelInfo, TensorInfo};
         use crate::tensor::DataType;
         use rstest::rstest;
 
         fn tensor(name: &str, shape: &[i64]) -> TensorInfo {
-            TensorInfo {
-                name: name.to_string(),
-                datatype: DataType::Fp32,
-                shape: shape.to_vec(),
-            }
+            TensorInfo::new(name.to_string(), DataType::Fp32, shape).unwrap()
         }
 
         #[test]
@@ -394,47 +479,11 @@ mod tests {
             );
         }
 
-        #[test]
-        fn validates_later_outputs() {
-            let info = ModelInfo::from_lists(
-                vec![tensor("image", &[-1, 4])],
-                vec![
-                    tensor("boxes", &[-1, 100, 4]),
-                    tensor("scores", &[1, 100, 80]),
-                ],
-            );
-
-            assert_eq!(
-                info.unwrap_err(),
-                "scores: expected a dynamic batch then fixed dimensions [-1, ...], got [1, 100, 80]"
-            );
-        }
-
         #[rstest]
         #[case::no_input(
             vec![],
             vec![tensor("logits", &[-1, 2])],
             "this server requires at least one input"
-        )]
-        #[case::later_input_with_a_fixed_batch(
-            vec![tensor("image", &[-1, 4]), tensor("mask", &[1, 4])],
-            vec![tensor("logits", &[-1, 2])],
-            "mask: expected a dynamic batch then fixed dimensions [-1, ...], got [1, 4]"
-        )]
-        #[case::fixed_batch(
-            vec![tensor("image", &[1, 4])],
-            vec![tensor("logits", &[-1, 2])],
-            "image: expected a dynamic batch then fixed dimensions [-1, ...], got [1, 4]"
-        )]
-        #[case::no_item_dims(
-            vec![tensor("image", &[-1])],
-            vec![tensor("logits", &[-1, 2])],
-            "image: expected a dynamic batch then fixed dimensions [-1, ...], got [-1]"
-        )]
-        #[case::dynamic_item_dim(
-            vec![tensor("image", &[-1, -1])],
-            vec![tensor("logits", &[-1, 2])],
-            "image: expected a dynamic batch then fixed dimensions [-1, ...], got [-1, -1]"
         )]
         fn rejects_a_signature_this_server_cannot_serve(
             #[case] inputs: Vec<TensorInfo>,

@@ -45,7 +45,7 @@ impl From<&TensorInfo> for TensorMetadata {
         TensorMetadata {
             name: spec.name.to_string(),
             datatype: spec.datatype.as_str().to_string(),
-            shape: spec.shape.to_vec(),
+            shape: spec.declared(),
         }
     }
 }
@@ -192,7 +192,7 @@ impl InferResponse {
             response_outputs.push(InferOutputTensor {
                 name: output_info.name.clone(),
                 shape: {
-                    let mut shape = output_info.item_shape();
+                    let mut shape = output_info.declared();
                     shape[0] = batch_size as i64;
                     shape
                 },

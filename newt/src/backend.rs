@@ -41,9 +41,7 @@ pub fn pack_inputs<T: Element>(
         }
         T::read(input.as_bytes(), buffer);
     }
-    let mut shape = vec![batch_size];
-    shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
-    Ok(shape)
+    Ok(expected.shape_for(batch_size).dims().to_vec())
 }
 
 pub fn split_outputs(
@@ -62,11 +60,9 @@ pub fn split_outputs(
     let mut offset = 0;
     for &batch_size in batch_sizes {
         let length = batch_size * item_bytes;
-        let mut shape = vec![batch_size];
-        shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
         outputs.push(Tensor::from_bytes(
             batched_outputs.slice(offset..offset + length),
-            shape,
+            expected.shape_for(batch_size),
             expected.datatype,
         ));
         offset += length;
