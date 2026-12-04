@@ -221,6 +221,10 @@ impl Tensor {
         &self.bytes
     }
 
+    pub(crate) fn bytes(&self) -> Bytes {
+        self.bytes.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn f32s(&self) -> impl Iterator<Item = f32> + '_ {
         self.bytes
