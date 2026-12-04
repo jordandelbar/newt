@@ -218,6 +218,46 @@ fn decode(
     Ok((request.id, tensors, batch_size))
 }
 
+#[derive(Default)]
+pub struct InferCodec<T, U>(std::marker::PhantomData<(T, U)>);
+
+impl<T, U> tonic::codec::Codec for InferCodec<T, U>
+where
+    T: prost::Message + Send + 'static,
+    U: prost::Message + Default + Send + 'static,
+{
+    type Encode = T;
+    type Decode = U;
+    type Encoder = SizedEncoder<T>;
+    type Decoder = <tonic_prost::ProstCodec<T, U> as tonic::codec::Codec>::Decoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        SizedEncoder(std::marker::PhantomData)
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        tonic::codec::Codec::decoder(&mut tonic_prost::ProstCodec::<T, U>::default())
+    }
+}
+
+pub struct SizedEncoder<T>(std::marker::PhantomData<T>);
+
+impl<T: prost::Message> tonic::codec::Encoder for SizedEncoder<T> {
+    type Item = T;
+    type Error = tonic::Status;
+
+    fn encode(
+        &mut self,
+        item: Self::Item,
+        buf: &mut tonic::codec::EncodeBuf<'_>,
+    ) -> Result<(), Self::Error> {
+        buf.reserve(item.encoded_len());
+        item.encode(buf)
+            .expect("Message only errors if not enough space");
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Service;
