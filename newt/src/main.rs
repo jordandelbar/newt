@@ -96,5 +96,5 @@ fn cap_malloc_arenas() -> bool {
         return true;
     }
     // SAFETY: mallopt only changes allocator parameters; it takes no pointers.
-    unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) != 0 }
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 4) != 0 }
 }
