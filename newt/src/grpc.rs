@@ -212,8 +212,8 @@ fn decode(
     )?;
     let mut tensors = Vec::with_capacity(ordered.len());
     for (expected, (input, raw)) in declared.iter().zip(ordered) {
-        check_input(model, expected, &input.datatype, &input.shape)?;
-        tensors.push(check_raw_input(model, expected, raw, batch_size)?);
+        let shape = check_input(model, expected, &input.datatype, &input.shape)?;
+        tensors.push(check_raw_input(model, expected, raw, shape)?);
     }
     Ok((request.id, tensors, batch_size))
 }

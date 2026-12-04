@@ -141,8 +141,9 @@ impl ModelInstance for TensorrtInstance {
             let data =
                 &ffi::output_buffer(&self.engine, slot, index).map_err(|e| e.to_string())?[..len];
             for (result, tensor) in results.iter_mut().zip(split_outputs(
-                output_info,
+                output_info.datatype,
                 Bytes::copy_from_slice(data),
+                &output_info.shape_for(rows),
                 &batch_sizes,
             )?) {
                 result.tensors.push(tensor);
@@ -168,7 +169,7 @@ pub fn compute_capability() -> Result<String, Error> {
 mod tests {
     use super::*;
     use crate::backend::{OrtInstance, RunBatch};
-    use crate::tensor::tensors;
+    use crate::tensor::{resnet_tensors, tensors};
 
     const IMAGE: usize = 3 * 224 * 224;
     const MODEL_PATH: &str = concat!(
@@ -228,7 +229,7 @@ mod tests {
         let info = crate::onnx::read_model_info(MODEL_PATH).unwrap();
         OrtInstance::load(MODEL_PATH, info)
             .unwrap()
-            .run(vec![tensors(&images())])
+            .run(vec![resnet_tensors(&images())])
             .unwrap()
     }
 
@@ -236,7 +237,7 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn fp32_engine_matches_ort_cuda() {
         let expected = reference();
-        let got = infer(&mut trt("fp32"), tensors(&images())).unwrap();
+        let got = infer(&mut trt("fp32"), resnet_tensors(&images())).unwrap();
         assert_eq!(got.len(), expected.len());
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(row.tensors.len(), 1);
@@ -258,7 +259,7 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn fp16_engine_keeps_top1() {
         let expected = reference();
-        let got = infer(&mut trt("fp16"), tensors(&images())).unwrap();
+        let got = infer(&mut trt("fp16"), resnet_tensors(&images())).unwrap();
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(
                 argmax(&row.tensors[0]),
@@ -285,21 +286,21 @@ mod tests {
             infer(&mut instance, tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
             "short image accepted"
         );
-        let single = infer(&mut instance, tensors(&vec![vec![0.0; IMAGE]; 8])).unwrap();
+        let single = infer(&mut instance, resnet_tensors(&vec![vec![0.0; IMAGE]; 8])).unwrap();
         assert_eq!(single.len(), 8, "instance unusable after errors");
     }
 
     #[test]
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn two_instances_on_two_threads_stay_correct() {
-        let expected = infer(&mut trt("fp32"), tensors(&images())).unwrap();
+        let expected = infer(&mut trt("fp32"), resnet_tensors(&images())).unwrap();
         let workers: Vec<_> = (0..2)
             .map(|_| {
                 let expected = expected.clone();
                 std::thread::spawn(move || {
                     let mut instance = trt("fp32");
                     for _ in 0..50 {
-                        let got = infer(&mut instance, tensors(&images())).unwrap();
+                        let got = infer(&mut instance, resnet_tensors(&images())).unwrap();
                         for (row, want) in got.iter().zip(&expected) {
                             assert!(
                                 row.tensors[0]
@@ -324,13 +325,13 @@ mod tests {
         let mut instance = trt("fp32");
         let too_many = instance.max_batch().unwrap() + 1;
 
-        let refused = instance.submit(vec![tensors(&vec![vec![0.0; IMAGE]; too_many])]);
+        let refused = instance.submit(vec![resnet_tensors(&vec![vec![0.0; IMAGE]; too_many])]);
 
         assert_eq!(
             refused.unwrap_err(),
             format!("batch of {too_many} does not fit the engine")
         );
-        let after = infer(&mut instance, tensors(&images())).unwrap();
+        let after = infer(&mut instance, resnet_tensors(&images())).unwrap();
         assert_eq!(
             after.len(),
             images().len(),
@@ -343,12 +344,14 @@ mod tests {
     fn two_batches_in_flight_come_back_in_submission_order() {
         let mut instance = trt("fp32");
         let [first, second, third] = images().try_into().unwrap();
-        let first_alone = infer(&mut instance, tensors(std::slice::from_ref(&first))).unwrap();
-        let second_alone = infer(&mut instance, tensors(std::slice::from_ref(&second))).unwrap();
+        let first_alone =
+            infer(&mut instance, resnet_tensors(std::slice::from_ref(&first))).unwrap();
+        let second_alone =
+            infer(&mut instance, resnet_tensors(std::slice::from_ref(&second))).unwrap();
 
-        instance.submit(vec![tensors(&[first])]).unwrap();
-        instance.submit(vec![tensors(&[second])]).unwrap();
-        let third_while_both_slots_are_busy = instance.submit(vec![tensors(&[third])]);
+        instance.submit(vec![resnet_tensors(&[first])]).unwrap();
+        instance.submit(vec![resnet_tensors(&[second])]).unwrap();
+        let third_while_both_slots_are_busy = instance.submit(vec![resnet_tensors(&[third])]);
         let first_back = instance.collect().unwrap();
         let second_back = instance.collect().unwrap();
 

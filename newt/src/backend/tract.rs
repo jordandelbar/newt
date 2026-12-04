@@ -1,8 +1,8 @@
 use super::{RunBatch, pack_inputs, split_outputs};
 use crate::{
     engine::{Error, InferenceOutput},
-    model::{ModelInfo, TensorInfo},
-    tensor::{DataType, Element, Tensor, with_element},
+    model::ModelInfo,
+    tensor::{DataType, Element, Shape, Tensor, with_element},
 };
 use half::bf16;
 use tract_onnx::prelude::tract_linalg::multithread::{Executor, set_default_executor};
@@ -58,7 +58,6 @@ fn output_bytes<T: Element + Datum>(
 }
 
 fn pack_one<T: TractElement>(
-    expected: &TensorInfo,
     tensors: Vec<Tensor>,
     buffer: &mut Box<dyn std::any::Any + Send>,
 ) -> Result<tract_onnx::prelude::Tensor, Error> {
@@ -66,8 +65,8 @@ fn pack_one<T: TractElement>(
         *buffer = Box::new(Vec::<T>::new());
     }
     let buffer = buffer.downcast_mut::<Vec<T>>().expect("set just above");
-    let shape = pack_inputs(expected, tensors, buffer)?;
-    T::to_tract(&shape, buffer)
+    let shape = pack_inputs(tensors, buffer)?;
+    T::to_tract(shape.dims(), buffer)
 }
 
 trait TractElement: Element {
@@ -126,8 +125,7 @@ impl RunBatch for TractInstance {
         for ((expected, tensors), buffer) in
             self.info.inputs.iter().zip(inputs).zip(&mut self.buffers)
         {
-            let packed =
-                with_element!(expected.datatype, T => pack_one::<T>(expected, tensors, buffer))?;
+            let packed = with_element!(expected.datatype, T => pack_one::<T>(tensors, buffer))?;
             values.push(packed.into());
         }
         let outputs = self.model.run(values).map_err(|e| e.to_string())?;
@@ -141,7 +139,8 @@ impl RunBatch for TractInstance {
             .collect();
         for (output_tensor, output_info) in outputs.iter().zip(&self.info.outputs) {
             let bytes = with_element!(output_info.datatype, U => U::tract_bytes(output_tensor, &output_info.name))?;
-            let slices = split_outputs(output_info, bytes, &batch_sizes)?;
+            let shape = Shape::new(output_tensor.shape().to_vec());
+            let slices = split_outputs(output_info.datatype, bytes, &shape, &batch_sizes)?;
             for (result, tensor) in results.iter_mut().zip(slices) {
                 result.tensors.push(tensor);
             }
@@ -154,7 +153,7 @@ impl RunBatch for TractInstance {
 mod tests {
     use super::*;
     use crate::backend::RunBatch;
-    use crate::tensor::tensors;
+    use crate::tensor::{resnet_tensors, tensors};
 
     const IMAGE: usize = 3 * 224 * 224;
     const MODEL_PATH: &str = concat!(
@@ -198,13 +197,13 @@ mod tests {
         let first = vec![0.0; IMAGE];
         let second = fixed_image();
         let first_alone = instance
-            .run(vec![tensors(std::slice::from_ref(&first))])
+            .run(vec![resnet_tensors(std::slice::from_ref(&first))])
             .unwrap();
         let second_alone = instance
-            .run(vec![tensors(std::slice::from_ref(&second))])
+            .run(vec![resnet_tensors(std::slice::from_ref(&second))])
             .unwrap();
         let together = instance
-            .run(vec![tensors(&[first, second.clone()])])
+            .run(vec![resnet_tensors(&[first, second.clone()])])
             .unwrap();
         assert_eq!(together.len(), 2);
         for (row, alone) in together
@@ -227,7 +226,7 @@ mod tests {
                 .is_err(),
             "short image accepted"
         );
-        let again = instance.run(vec![tensors(&[second])]).unwrap();
+        let again = instance.run(vec![resnet_tensors(&[second])]).unwrap();
         assert!(
             again[0].tensors[0]
                 .f32s()
