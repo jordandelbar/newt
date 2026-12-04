@@ -120,7 +120,7 @@ impl Service {
         let raw_output_contents = selected
             .iter()
             .map(|&index| &result.tensors[index])
-            .map(|tensor| tensor.as_bytes().to_vec())
+            .map(|tensor| tensor.bytes())
             .collect();
         Ok(proto::ModelInferResponse {
             model_name: model.name.clone(),
@@ -524,7 +524,7 @@ mod tests {
                         parameters: Default::default(),
                         contents: None,
                     }],
-                    raw_output_contents: vec![le_bytes(&logits)],
+                    raw_output_contents: vec![le_bytes(&logits).into()],
                 }
             );
         }
@@ -882,7 +882,7 @@ mod tests {
                         parameters: Default::default(),
                         contents: None,
                     }],
-                    raw_output_contents: vec![le_bytes(&probs)],
+                    raw_output_contents: vec![le_bytes(&probs).into()],
                 }
             );
         }
