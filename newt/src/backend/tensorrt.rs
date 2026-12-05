@@ -46,7 +46,7 @@ pub struct TensorrtInstance {
 impl TensorrtInstance {
     pub fn load(engine_path: &str) -> Result<Self, Error> {
         let bytes = std::fs::read(engine_path).map_err(|e| e.to_string())?;
-        let engine = ffi::load_engine(&bytes).map_err(|e| e.to_string())?;
+        let engine = ffi::load_engine(&bytes).map_err(|e| explain_load_error(e.what()))?;
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
         for index in 0..ffi::io_tensor_count(&engine) {
@@ -188,6 +188,15 @@ fn shape_for(tensor: &TensorInfo, rows: usize) -> Shape {
     )
 }
 
+fn explain_load_error(message: &str) -> Error {
+    if cfg!(feature = "tensorrt-full") || message != "cannot deserialize engine" {
+        return message.to_string();
+    }
+    format!(
+        "{message}: the lean TensorRT runtime may lack what this engine needs, try the tensorrt-full image"
+    )
+}
+
 fn require_fixed_item_dims(info: &ModelInfo) -> Result<(), Error> {
     match info
         .inputs
@@ -231,6 +240,32 @@ mod tests {
         assert_eq!(
             require_fixed_item_dims(&info).unwrap_err(),
             "image: dynamic item dimensions are not supported on TensorRT yet"
+        );
+    }
+
+    #[cfg(not(feature = "tensorrt-full"))]
+    #[test]
+    fn a_lean_build_points_to_the_full_image_when_an_engine_cannot_be_deserialized() {
+        assert_eq!(
+            explain_load_error("cannot deserialize engine"),
+            "cannot deserialize engine: the lean TensorRT runtime may lack what this engine needs, try the tensorrt-full image"
+        );
+    }
+
+    #[cfg(feature = "tensorrt-full")]
+    #[test]
+    fn a_full_build_keeps_the_deserialization_error() {
+        assert_eq!(
+            explain_load_error("cannot deserialize engine"),
+            "cannot deserialize engine"
+        );
+    }
+
+    #[test]
+    fn other_load_errors_are_kept() {
+        assert_eq!(
+            explain_load_error("cannot create context"),
+            "cannot create context"
         );
     }
 
