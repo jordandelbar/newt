@@ -1,7 +1,8 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{
-    mpsc,
+    OwnedSemaphorePermit, Semaphore, mpsc,
     oneshot::{self, Sender},
 };
 
@@ -78,6 +79,7 @@ pub struct Job {
     pub admission_timestamp: std::time::Instant,
     pub request: tracing::Span,
     pub phase: tracing::Span,
+    pub(crate) permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Job {
@@ -98,6 +100,7 @@ impl Job {
             admission_timestamp,
             request,
             phase,
+            permit: None,
         }
     }
 
@@ -110,6 +113,33 @@ impl Job {
             .iter()
             .zip(&other.tensors)
             .all(|(mine, theirs)| mine.shape().item() == theirs.shape().item())
+    }
+}
+
+#[derive(Clone)]
+pub struct JobQueue {
+    tx: mpsc::Sender<Job>,
+    permits: Arc<Semaphore>,
+}
+
+impl JobQueue {
+    pub fn new(capacity: usize) -> (Self, mpsc::Receiver<Job>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let permits = Arc::new(Semaphore::new(capacity));
+        (Self { tx, permits }, rx)
+    }
+
+    pub(crate) fn send(&self, mut job: Job) -> Result<(), InferError> {
+        let permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| InferError::QueueFull)?;
+        job.permit = Some(permit);
+        self.tx.try_send(job).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => InferError::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => InferError::WorkerUnavailable,
+        })
     }
 }
 
@@ -174,12 +204,18 @@ pub fn batcher(
                     }
                 }
                 None => {
+                    for job in &mut batch {
+                        job.permit = None;
+                    }
                     let _ = batch_tx.blocking_send(batch);
                     return;
                 }
             };
         }
 
+        for job in &mut batch {
+            job.permit = None;
+        }
         if batch_tx.blocking_send(batch).is_err() {
             return;
         };
@@ -340,7 +376,7 @@ fn live_jobs(batch: Batch) -> Batch {
 }
 
 pub(crate) async fn submit(
-    job_tx: &mpsc::Sender<Job>,
+    queue: &JobQueue,
     tensors: Vec<Tensor>,
     batch_size: usize,
     timeout: Option<Duration>,
@@ -349,11 +385,7 @@ pub(crate) async fn submit(
     let (sender, receiver) = oneshot::channel();
     let job = Job::new(sender, tensors, batch_size, deadline);
 
-    match job_tx.try_send(job) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => return Err(InferError::QueueFull),
-        Err(mpsc::error::TrySendError::Closed(_)) => return Err(InferError::WorkerUnavailable),
-    };
+    queue.send(job)?;
 
     let reply = match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline.into(), receiver)
@@ -392,6 +424,7 @@ mod tests {
                 admission_timestamp: std::time::Instant::now(),
                 request: tracing::Span::none(),
                 phase: tracing::Span::none(),
+                permit: None,
             },
             receiver,
         )
@@ -1337,7 +1370,7 @@ mod tests {
             // answer is "no one" and our spans vanish. A second subscriber makes it ask all.
             let _second = tracing::Dispatch::new(tracing_subscriber::registry());
 
-            let (jobs, input) = mpsc::channel(1);
+            let (jobs, input) = JobQueue::new(1);
             let (output, batches) = mpsc::channel(1);
             let (ready, signals) = mpsc::channel(1);
             let batcher_dispatch = dispatch.clone();
@@ -1481,12 +1514,11 @@ mod tests {
     }
 
     mod submit {
-        use super::{InferError, InferenceOutput, Job, Tensor, submit};
-        use tokio::sync::mpsc;
+        use super::{InferError, InferenceOutput, JobQueue, Tensor, submit};
 
         #[tokio::test]
         async fn hands_the_tensor_to_the_worker_and_returns_its_reply() {
-            let (job_tx, mut jobs) = mpsc::channel::<Job>(1);
+            let (job_tx, mut jobs) = JobQueue::new(1);
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 let doubled = job.tensors[0].f32s().map(|v| v * 2.0).collect();
@@ -1512,7 +1544,7 @@ mod tests {
         // Paused: the timeout would otherwise wait out the real 500 ms deadline.
         #[tokio::test(start_paused = true)]
         async fn a_timeout_drops_the_reply_receiver() {
-            let (job_tx, mut jobs) = mpsc::channel(1);
+            let (job_tx, mut jobs) = JobQueue::new(1);
             let worker = tokio::spawn(async move { jobs.recv().await.unwrap() });
 
             let result = submit(
@@ -1534,7 +1566,7 @@ mod tests {
         // Paused: the worker answers long after the old 500 ms deadline without real waiting.
         #[tokio::test(start_paused = true)]
         async fn without_a_timeout_it_waits_for_the_reply() {
-            let (job_tx, mut jobs) = mpsc::channel::<Job>(1);
+            let (job_tx, mut jobs) = JobQueue::new(1);
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.deadline, None);

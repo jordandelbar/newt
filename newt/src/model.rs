@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use crate::engine::{Error, InferError, Job, batcher, gpu_worker};
+use crate::engine::{Error, InferError, JobQueue, batcher, gpu_worker};
+#[cfg(test)]
+use crate::engine::Job;
 use crate::grpc::proto::{ModelConfig, ModelQueuePolicy, model_config::SchedulingChoice};
 use crate::repository::ModelEntry;
 use crate::tensor::{DataType, Dim, Shape};
@@ -25,7 +27,7 @@ impl Pipeline {
 #[derive(Clone)]
 pub struct Model {
     pub name: String,
-    pub job_tx: tokio::sync::mpsc::Sender<Job>,
+    pub queue: JobQueue,
     pub info: std::sync::Arc<std::sync::OnceLock<Result<ModelInfo, String>>>,
     pub version: u64,
     pub platform: String,
@@ -56,7 +58,7 @@ impl Model {
         };
         let instances = config.instance_group.first().map_or(1, |g| g.count.max(1)) as usize;
 
-        let (job_tx, job_rx) = tokio::sync::mpsc::channel(queue_capacity(config));
+        let (queue, job_rx) = JobQueue::new(queue_capacity(config));
         let (batch_tx, batch_rx) = tokio::sync::mpsc::channel(1);
         let (ready_tx, ready_rx) = tokio::sync::mpsc::channel::<()>(1);
         let batcher =
@@ -65,7 +67,7 @@ impl Model {
 
         let model = Model {
             name: config.name.clone(),
-            job_tx,
+            queue,
             info: std::sync::Arc::new(std::sync::OnceLock::new()),
             version: entry.version,
             platform: config.platform.clone(),
@@ -210,7 +212,7 @@ pub(crate) enum Load {
 impl Model {
     /// Dropping the returned receiver closes the queue, as a dead pipeline would.
     pub(crate) fn stub(name: &str, load: Load) -> (Model, tokio::sync::mpsc::Receiver<Job>) {
-        let (job_tx, jobs) = tokio::sync::mpsc::channel(100);
+        let (queue, jobs) = JobQueue::new(100);
         let info = match load {
             Load::Loading => std::sync::OnceLock::new(),
             Load::Loaded(info) => std::sync::OnceLock::from(Ok(info)),
@@ -218,7 +220,7 @@ impl Model {
         };
         let model = Model {
             name: name.to_string(),
-            job_tx,
+            queue,
             info: std::sync::Arc::new(info),
             version: 1,
             platform: "onnxruntime_onnx".to_string(),
@@ -252,7 +254,7 @@ impl Worker {
                 tokio::spawn(async {})
             }
             Worker::IsBusy => {
-                while model.job_tx.try_send(parked_job()).is_ok() {}
+                while model.queue.send(parked_job()).is_ok() {}
                 tokio::spawn(async move {
                     let _jobs = jobs;
                     std::future::pending::<()>().await;
@@ -285,6 +287,7 @@ fn parked_job() -> Job {
         admission_timestamp: now,
         request: tracing::Span::none(),
         phase: tracing::Span::none(),
+        permit: None,
     }
 }
 

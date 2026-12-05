@@ -237,7 +237,7 @@ async fn infer(
         model.max_batch,
     )?;
     let batch_size = request.batch_size;
-    let result = submit(&model.job_tx, request.inputs, batch_size, model.timeout).await?;
+    let result = submit(&model.queue, request.inputs, batch_size, model.timeout).await?;
     response::InferResponse::from_inference(
         &model,
         request.id,
