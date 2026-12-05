@@ -36,7 +36,12 @@ fn tensorrt() {
 
     println!("cargo:rustc-link-search=native={trt}/lib");
     println!("cargo:rustc-link-search=native={cuda}/lib");
-    println!("cargo:rustc-link-lib=nvinfer_lean");
+    let runtime = if cfg!(feature = "tensorrt-full") {
+        "nvinfer"
+    } else {
+        "nvinfer_lean"
+    };
+    println!("cargo:rustc-link-lib={runtime}");
     println!("cargo:rustc-link-lib=static=cudart_static");
     println!("cargo:rustc-link-lib=dl");
     println!("cargo:rustc-link-lib=rt");

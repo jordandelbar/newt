@@ -51,6 +51,7 @@ ort-cpu = ["ort"]
 ort-cuda = ["ort", "ort/cuda"]
 tract = ["dep:tract-onnx", "dep:tract-linalg"]
 tensorrt = ["dep:cxx", "dep:cxx-build"]
+tensorrt-full = ["tensorrt"]
 
 [dev-dependencies]
 rstest = { version = "0.28.0", default-features = false }

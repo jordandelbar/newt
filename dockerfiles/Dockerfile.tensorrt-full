@@ -1,0 +1,33 @@
+FROM nvidia/cuda:13.0.2-base-ubuntu24.04 AS sdk
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        cuda-cudart-dev-13-0=13.0.96-1 \
+        cuda-crt-13-0=13.0.88-1 \
+        libnvinfer10=10.14.1.48-1+cuda13.0 \
+        libnvinfer-headers-dev=10.14.1.48-1+cuda13.0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build
+FROM rust:1.99-trixie AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=sdk /usr/include/x86_64-linux-gnu/Nv*.h /opt/tensorrt/include/
+COPY --from=sdk /usr/lib/x86_64-linux-gnu/libnvinfer.so.10.14.1 /opt/tensorrt/lib/
+RUN ln -s libnvinfer.so.10.14.1 /opt/tensorrt/lib/libnvinfer.so.10 \
+    && ln -s libnvinfer.so.10 /opt/tensorrt/lib/libnvinfer.so
+COPY --from=sdk /usr/local/cuda/targets/x86_64-linux/include /opt/cuda/include
+COPY --from=sdk /usr/local/cuda/targets/x86_64-linux/lib/libcudart_static.a /opt/cuda/lib/
+ENV TENSORRT_ROOT=/opt/tensorrt CUDA_ROOT=/opt/cuda
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY newt newt
+RUN cargo build --release -p newt --no-default-features --features tensorrt-full
+
+# Runtime
+FROM gcr.io/distroless/cc-debian13
+COPY --from=build /opt/tensorrt/lib/libnvinfer.so.10 /app/lib/
+COPY --from=build /src/target/release/newt /app/server/
+ENV LD_LIBRARY_PATH=/app/lib
+WORKDIR /app/server
+ENTRYPOINT ["/app/server/newt"]
