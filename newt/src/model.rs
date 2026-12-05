@@ -1,8 +1,8 @@
 use std::time::Duration;
 
-use crate::engine::{Error, InferError, JobQueue, batcher, gpu_worker};
 #[cfg(test)]
 use crate::engine::Job;
+use crate::engine::{Error, InferError, JobQueue, batcher, gpu_worker};
 use crate::grpc::proto::{ModelConfig, ModelQueuePolicy, model_config::SchedulingChoice};
 use crate::repository::ModelEntry;
 use crate::tensor::{DataType, Dim, Shape};
