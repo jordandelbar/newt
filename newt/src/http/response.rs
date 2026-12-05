@@ -161,7 +161,6 @@ impl InferResponse {
         outputs: &[TensorInfo],
         selected: &[usize],
         encodings: &[Encoding],
-        batch_size: usize,
     ) -> Result<Self, InferError> {
         if result.tensors.len() != outputs.len() || encodings.len() != selected.len() {
             return Err(InferError::Worker(
@@ -173,7 +172,7 @@ impl InferResponse {
         let mut has_binary = false;
 
         for (&index, encoding) in selected.iter().zip(encodings) {
-            let tensor = &result.tensors[index];
+            let tensor: &Tensor = &result.tensors[index];
             let output_info = &outputs[index];
             let (data, parameters) = match encoding {
                 Encoding::Json => (Some(JsonData(tensor.clone())), None),
@@ -191,11 +190,12 @@ impl InferResponse {
             };
             response_outputs.push(InferOutputTensor {
                 name: output_info.name.clone(),
-                shape: {
-                    let mut shape = output_info.declared();
-                    shape[0] = batch_size as i64;
-                    shape
-                },
+                shape: tensor
+                    .shape()
+                    .dims()
+                    .iter()
+                    .map(|&dim| dim as i64)
+                    .collect(),
                 datatype: output_info.datatype.as_str().to_string(),
                 data,
                 parameters,

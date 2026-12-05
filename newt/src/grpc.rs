@@ -129,20 +129,22 @@ impl Service {
             parameters: Default::default(),
             outputs: selected
                 .iter()
-                .map(|&index| &info.outputs[index])
-                .map(
-                    |output_info| proto::model_infer_response::InferOutputTensor {
+                .map(|&index| {
+                    let output_info = &info.outputs[index];
+                    let tensor = &result.tensors[index];
+                    proto::model_infer_response::InferOutputTensor {
                         name: output_info.name.clone(),
                         datatype: output_info.datatype.as_str().to_string(),
-                        shape: {
-                            let mut shape = output_info.declared();
-                            shape[0] = batch_size as i64;
-                            shape
-                        },
+                        shape: tensor
+                            .shape()
+                            .dims()
+                            .iter()
+                            .map(|&dim| dim as i64)
+                            .collect(),
                         parameters: Default::default(),
                         contents: None,
-                    },
-                )
+                    }
+                })
                 .collect(),
             raw_output_contents,
         })
@@ -570,6 +572,36 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn an_output_shape_comes_from_the_tensor_the_backend_returns() {
+            let mut info = ModelInfo::mnist();
+            info.outputs[0].item = vec![crate::tensor::Dim::Any, crate::tensor::Dim::Fixed(6)];
+            let (model, mut jobs) = Model::stub("mnist", Load::Loaded(info));
+            let service = service(vec![model]);
+            let worker = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                job.reply
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![crate::tensor::Tensor::from_f32(&[0.0; 12], vec![1, 2, 6])],
+                    }))
+                    .unwrap();
+            });
+            let request = ModelInferRequest {
+                model_name: "mnist".to_string(),
+                inputs: vec![tensor("pixels", "FP32", &[1, 784])],
+                raw_input_contents: vec![le_bytes(&[0.0; 784]).into()],
+                ..Default::default()
+            };
+
+            let response = service.model_infer(Request::new(request)).await;
+
+            worker.await.unwrap();
+            assert_eq!(
+                response.unwrap().into_inner().outputs[0].shape,
+                vec![1, 2, 6]
+            );
+        }
+
+        #[tokio::test]
         async fn a_request_of_two_rows_gets_both_rows_back_in_order() {
             let pixels: Vec<f32> = (0..2 * 784).map(|i| i as f32).collect();
             let probs: Vec<f32> = (0..2 * 10).map(|i| i as f32).collect();
@@ -581,7 +613,9 @@ mod tests {
                 assert_eq!(job.tensors[0].batch_size(), 2);
                 assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![crate::tensor::Tensor::from_f32(&reply, vec![2, 10])],
+                    }))
                     .unwrap();
             });
             let request = ModelInferRequest {
