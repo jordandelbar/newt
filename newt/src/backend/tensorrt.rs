@@ -1,7 +1,7 @@
 use super::{ModelInstance, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
-use crate::tensor::{DataType, Tensor};
+use crate::tensor::{DataType, Dim, Shape, Tensor};
 use bytes::Bytes;
 
 #[cfg(target_endian = "big")]
@@ -61,10 +61,11 @@ impl TensorrtInstance {
             }
         }
         let info = ModelInfo::from_lists(inputs, outputs)?;
+        require_fixed_item_dims(&info)?;
         let max_batch = ffi::output_buffer(&engine, 0, 0)
             .map_err(|e| e.to_string())?
             .len()
-            / (info.outputs[0].datatype.size() * info.outputs[0].item_len());
+            / (info.outputs[0].datatype.size() * item_len(&info.outputs[0]));
         Ok(Self {
             engine,
             info,
@@ -103,7 +104,7 @@ impl ModelInstance for TensorrtInstance {
         }
         let slot = self.next_slot;
         for (index, (expected, tensors)) in self.info.inputs.iter().zip(inputs).enumerate() {
-            let item_bytes = expected.datatype.size() * expected.item_len();
+            let item_bytes = expected.datatype.size() * item_len(expected);
             let buffer = ffi::input_buffer(self.engine.pin_mut(), slot, index);
             let mut offset = 0;
             for tensor in &tensors {
@@ -137,13 +138,13 @@ impl ModelInstance for TensorrtInstance {
             })
             .collect();
         for (index, output_info) in self.info.outputs.iter().enumerate() {
-            let len = rows * output_info.datatype.size() * output_info.item_len();
+            let len = rows * output_info.datatype.size() * item_len(output_info);
             let data =
                 &ffi::output_buffer(&self.engine, slot, index).map_err(|e| e.to_string())?[..len];
             for (result, tensor) in results.iter_mut().zip(split_outputs(
                 output_info.datatype,
                 Bytes::copy_from_slice(data),
-                &output_info.shape_for(rows),
+                &shape_for(output_info, rows),
                 &batch_sizes,
             )?) {
                 result.tensors.push(tensor);
@@ -165,6 +166,43 @@ pub fn compute_capability() -> Result<String, Error> {
     ffi::compute_capability().map_err(|e| e.to_string())
 }
 
+fn fixed_item_dims(tensor: &TensorInfo) -> impl Iterator<Item = usize> + '_ {
+    tensor.item.iter().map(|dim| match dim {
+        Dim::Fixed(size) => *size,
+        Dim::Any => panic!(
+            "{}: TensorRT models have fixed item dimensions",
+            tensor.name
+        ),
+    })
+}
+
+fn item_len(tensor: &TensorInfo) -> usize {
+    fixed_item_dims(tensor).product()
+}
+
+fn shape_for(tensor: &TensorInfo, rows: usize) -> Shape {
+    Shape::new(
+        std::iter::once(rows)
+            .chain(fixed_item_dims(tensor))
+            .collect(),
+    )
+}
+
+fn require_fixed_item_dims(info: &ModelInfo) -> Result<(), Error> {
+    match info
+        .inputs
+        .iter()
+        .chain(&info.outputs)
+        .find(|tensor| tensor.item.contains(&Dim::Any))
+    {
+        Some(tensor) => Err(format!(
+            "{}: dynamic item dimensions are not supported on TensorRT yet",
+            tensor.name
+        )),
+        None => Ok(()),
+    }
+}
+
 #[cfg(all(test, feature = "ort-cuda"))]
 mod tests {
     use super::*;
@@ -180,6 +218,26 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../model_repository/image_classifier/1"
     );
+
+    #[test]
+    fn dynamic_item_dims_are_refused_until_profiles_are_supported() {
+        let mut info = ModelInfo::resnet();
+        info.inputs[0].item = vec![
+            crate::tensor::Dim::Fixed(3),
+            crate::tensor::Dim::Any,
+            crate::tensor::Dim::Any,
+        ];
+
+        assert_eq!(
+            require_fixed_item_dims(&info).unwrap_err(),
+            "image: dynamic item dimensions are not supported on TensorRT yet"
+        );
+    }
+
+    #[test]
+    fn fixed_item_dims_are_accepted() {
+        assert!(require_fixed_item_dims(&ModelInfo::resnet()).is_ok());
+    }
 
     fn images() -> Vec<Vec<f32>> {
         let ramp = (0..IMAGE).map(|i| (i % 257) as f32 / 128.0 - 1.0).collect();

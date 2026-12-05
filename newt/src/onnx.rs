@@ -96,7 +96,14 @@ mod tests {
         assert_eq!(info.inputs[0], tensor("image", &[-1, 3, 224, 224]));
         assert_eq!(info.outputs[0], tensor("logits", &[-1, 1000]));
         assert_eq!(info.outputs[0].declared(), vec![-1, 1000]);
-        assert_eq!(info.inputs[0].item_len(), 3 * 224 * 224);
+        assert_eq!(
+            info.inputs[0].item,
+            vec![
+                crate::tensor::Dim::Fixed(3),
+                crate::tensor::Dim::Fixed(224),
+                crate::tensor::Dim::Fixed(224)
+            ]
+        );
     }
 
     #[test]
