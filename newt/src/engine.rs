@@ -1,7 +1,8 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{
-    mpsc,
+    OwnedSemaphorePermit, Semaphore, mpsc,
     oneshot::{self, Sender},
 };
 
@@ -78,6 +79,7 @@ pub struct Job {
     pub admission_timestamp: std::time::Instant,
     pub request: tracing::Span,
     pub phase: tracing::Span,
+    pub(crate) permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Job {
@@ -98,6 +100,7 @@ impl Job {
             admission_timestamp,
             request,
             phase,
+            permit: None,
         }
     }
 
@@ -113,9 +116,148 @@ impl Job {
     }
 }
 
+#[derive(Clone)]
+pub struct JobQueue {
+    tx: mpsc::Sender<Job>,
+    permits: Arc<Semaphore>,
+}
+
+impl JobQueue {
+    pub fn new(capacity: usize) -> (Self, mpsc::Receiver<Job>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let permits = Arc::new(Semaphore::new(capacity));
+        (Self { tx, permits }, rx)
+    }
+
+    pub(crate) fn send(&self, mut job: Job) -> Result<(), InferError> {
+        let permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| InferError::QueueFull)?;
+        job.permit = Some(permit);
+        self.tx.try_send(job).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => InferError::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => InferError::WorkerUnavailable,
+        })
+    }
+}
+
 const POLL: Duration = Duration::from_micros(50);
 const GPU_SPIN_WINDOW: Duration = Duration::from_micros(100);
 const GPU_POLL_INTERVAL: Duration = Duration::from_micros(20);
+
+struct PendingBatch {
+    jobs: Batch,
+    rows: usize,
+    sealed: bool,
+    deadline: std::time::Instant,
+}
+
+impl PendingBatch {
+    fn new(job: Job, delay: Duration, max_batch: usize) -> Self {
+        let rows = job.batch_size;
+        Self {
+            deadline: job.admission_timestamp + delay,
+            rows,
+            sealed: rows >= max_batch,
+            jobs: vec![job],
+        }
+    }
+
+    fn open_for(&self, job: &Job) -> bool {
+        !self.sealed && self.jobs[0].same_item_dims(job)
+    }
+
+    fn push(&mut self, job: Job, max_batch: usize) {
+        self.rows += job.batch_size;
+        self.sealed = self.rows >= max_batch;
+        self.jobs.push(job);
+    }
+
+    fn expired(&self, now: std::time::Instant) -> bool {
+        now >= self.deadline
+    }
+
+    fn into_jobs(self) -> Batch {
+        let mut jobs = self.jobs;
+        for job in &mut jobs {
+            job.permit = None;
+        }
+        jobs
+    }
+}
+
+struct PendingBatches {
+    batches: Vec<PendingBatch>,
+    delay: Duration,
+    max_batch: usize,
+}
+
+impl PendingBatches {
+    fn new(delay: Duration, max_batch: usize) -> Self {
+        Self {
+            batches: Vec::new(),
+            delay,
+            max_batch,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.batches.is_empty()
+    }
+
+    fn add_job(&mut self, mut job: Job) {
+        job.start_batch();
+        if let Some(open) = self.batches.iter_mut().find(|batch| batch.open_for(&job)) {
+            if open.rows + job.batch_size <= self.max_batch {
+                open.push(job, self.max_batch);
+                return;
+            }
+            open.sealed = true;
+        }
+        self.batches
+            .push(PendingBatch::new(job, self.delay, self.max_batch));
+    }
+
+    fn oldest(&self) -> Option<usize> {
+        (0..self.batches.len()).min_by_key(|&i| self.batches[i].deadline)
+    }
+
+    fn pick(&self, now: std::time::Instant, closed: bool) -> Option<usize> {
+        let oldest = self.oldest()?;
+        if closed || self.batches[oldest].expired(now) {
+            return Some(oldest);
+        }
+        let sealed = (0..self.batches.len())
+            .filter(|&i| self.batches[i].sealed)
+            .min_by_key(|&i| self.batches[i].deadline);
+        if sealed.is_some() {
+            return sealed;
+        }
+        (self.batches.len() > 1).then_some(oldest)
+    }
+
+    fn time_left(&self, now: std::time::Instant) -> Duration {
+        self.oldest().map_or(Duration::ZERO, |i| {
+            self.batches[i].deadline.saturating_duration_since(now)
+        })
+    }
+
+    fn take(&mut self, index: usize) -> Batch {
+        self.batches.remove(index).into_jobs()
+    }
+}
+
+fn drain(job_rx: &mut mpsc::Receiver<Job>, pending: &mut PendingBatches) -> bool {
+    loop {
+        match job_rx.try_recv() {
+            Ok(job) => pending.add_job(job),
+            Err(mpsc::error::TryRecvError::Empty) => return false,
+            Err(mpsc::error::TryRecvError::Disconnected) => return true,
+        }
+    }
+}
 
 pub fn batcher(
     mut job_rx: mpsc::Receiver<Job>,
@@ -124,63 +266,29 @@ pub fn batcher(
     delay: std::time::Duration,
     max_batch: usize,
 ) {
-    let mut leftover: Option<Job> = None;
+    let mut pending = PendingBatches::new(delay, max_batch);
 
     loop {
         if ready_rx.blocking_recv().is_none() {
             return;
         };
-        let first = match leftover.take() {
-            Some(job) => Some(job),
-            None => job_rx.blocking_recv(),
-        };
-
-        let (mut batch, deadline) = match first {
-            Some(mut job) => {
-                job.start_batch();
-                let deadline = job.admission_timestamp + delay;
-                (vec![job], deadline)
+        if pending.is_empty() {
+            match job_rx.blocking_recv() {
+                Some(job) => pending.add_job(job),
+                None => return,
             }
-            None => return,
-        };
-
-        let mut seats_filled = batch[0].batch_size;
-
-        while seats_filled < max_batch {
-            let next: Option<Job> = match job_rx.try_recv() {
-                Ok(job) => Some(job),
-                Err(mpsc::error::TryRecvError::Disconnected) => None,
-                Err(mpsc::error::TryRecvError::Empty) => {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(POLL.min(deadline - now));
-                    continue;
-                }
-            };
-            match next {
-                Some(mut job) => {
-                    job.start_batch();
-                    let tensor_batch_size = job.batch_size;
-                    if seats_filled + tensor_batch_size <= max_batch
-                        && job.same_item_dims(&batch[0])
-                    {
-                        batch.push(job);
-                        seats_filled += tensor_batch_size;
-                    } else {
-                        leftover = Some(job);
-                        break;
-                    }
-                }
-                None => {
-                    let _ = batch_tx.blocking_send(batch);
-                    return;
-                }
-            };
         }
 
-        if batch_tx.blocking_send(batch).is_err() {
+        let next = loop {
+            let closed = drain(&mut job_rx, &mut pending);
+            let now = std::time::Instant::now();
+            if let Some(index) = pending.pick(now, closed) {
+                break index;
+            }
+            std::thread::sleep(POLL.min(pending.time_left(now)));
+        };
+
+        if batch_tx.blocking_send(pending.take(next)).is_err() {
             return;
         };
     }
@@ -340,7 +448,7 @@ fn live_jobs(batch: Batch) -> Batch {
 }
 
 pub(crate) async fn submit(
-    job_tx: &mpsc::Sender<Job>,
+    queue: &JobQueue,
     tensors: Vec<Tensor>,
     batch_size: usize,
     timeout: Option<Duration>,
@@ -349,11 +457,7 @@ pub(crate) async fn submit(
     let (sender, receiver) = oneshot::channel();
     let job = Job::new(sender, tensors, batch_size, deadline);
 
-    match job_tx.try_send(job) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => return Err(InferError::QueueFull),
-        Err(mpsc::error::TrySendError::Closed(_)) => return Err(InferError::WorkerUnavailable),
-    };
+    queue.send(job)?;
 
     let reply = match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline.into(), receiver)
@@ -392,6 +496,7 @@ mod tests {
                 admission_timestamp: std::time::Instant::now(),
                 request: tracing::Span::none(),
                 phase: tracing::Span::none(),
+                permit: None,
             },
             receiver,
         )
@@ -824,11 +929,11 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn the_job_that_cuts_starts_the_next_batch() {
+        async fn interleaved_shapes_are_grouped() {
             let jobs = vec![
                 job_with(&[&[1, 3]]),
-                job_with(&[&[1, 3]]),
                 job_with(&[&[1, 4]]),
+                job_with(&[&[1, 3]]),
                 job_with(&[&[1, 4]]),
             ];
 
@@ -836,6 +941,51 @@ mod tests {
 
             let dims: Vec<_> = batches.iter().map(|batch| item_dims_of(batch)).collect();
             assert_eq!(dims, vec![vec![vec![3]; 2], vec![vec![4]; 2]]);
+        }
+
+        #[tokio::test]
+        async fn a_job_that_does_not_fit_seals_its_batch_and_opens_the_next() {
+            let jobs = vec![job_with(&[&[6, 3]]), job_with(&[&[3, 3]])];
+
+            let batches = all_batches(jobs, Duration::from_secs(30)).await;
+
+            let rows: Vec<Vec<usize>> = batches
+                .iter()
+                .map(|batch| batch.iter().map(|job| job.batch_size).collect())
+                .collect();
+            assert_eq!(rows, vec![vec![6], vec![3]]);
+        }
+
+        #[tokio::test]
+        async fn on_shutdown_every_pending_batch_goes_out_oldest_first() {
+            let jobs = vec![
+                job_with(&[&[1, 5]]),
+                job_with(&[&[1, 3]]),
+                job_with(&[&[1, 4]]),
+                job_with(&[&[1, 3]]),
+            ];
+
+            let batches = all_batches(jobs, Duration::from_secs(30)).await;
+
+            let dims: Vec<_> = batches.iter().map(|batch| item_dims_of(batch)).collect();
+            assert_eq!(dims, vec![vec![vec![5]], vec![vec![3]; 2], vec![vec![4]]]);
+        }
+
+        // B3 (sealed batches before expired ones) starved a rare shape behind a stream of
+        // full batches of another shape: the expired one must go first.
+        #[tokio::test]
+        async fn an_expired_batch_goes_before_a_sealed_one() {
+            let delay = Duration::from_millis(20);
+            let mut h = Harness::new(4, 2, delay);
+            h.jobs.try_send(job_with(&[&[1, 4]])).unwrap();
+            sleep(delay * 3).await;
+            h.jobs.try_send(job_with(&[&[1, 3]])).unwrap();
+            h.jobs.try_send(job_with(&[&[1, 3]])).unwrap();
+
+            h.ready.send(()).await.unwrap();
+
+            assert_eq!(item_dims_of(&h.next().await), vec![vec![4]]);
+            h.stop().await;
         }
 
         #[tokio::test]
@@ -890,7 +1040,6 @@ mod tests {
             h.ready.send(()).await.unwrap();
             assert_eq!(h.next().await.len(), 2);
             assert!(timeout(QUIET, h.batches.recv()).await.is_err());
-            assert_eq!(h.jobs.capacity(), 2, "batcher prefetched another batch");
             h.stop().await;
         }
 
@@ -1337,7 +1486,7 @@ mod tests {
             // answer is "no one" and our spans vanish. A second subscriber makes it ask all.
             let _second = tracing::Dispatch::new(tracing_subscriber::registry());
 
-            let (jobs, input) = mpsc::channel(1);
+            let (jobs, input) = JobQueue::new(1);
             let (output, batches) = mpsc::channel(1);
             let (ready, signals) = mpsc::channel(1);
             let batcher_dispatch = dispatch.clone();
@@ -1481,12 +1630,11 @@ mod tests {
     }
 
     mod submit {
-        use super::{InferError, InferenceOutput, Job, Tensor, submit};
-        use tokio::sync::mpsc;
+        use super::{InferError, InferenceOutput, JobQueue, Tensor, submit};
 
         #[tokio::test]
         async fn hands_the_tensor_to_the_worker_and_returns_its_reply() {
-            let (job_tx, mut jobs) = mpsc::channel::<Job>(1);
+            let (job_tx, mut jobs) = JobQueue::new(1);
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 let doubled = job.tensors[0].f32s().map(|v| v * 2.0).collect();
@@ -1512,7 +1660,7 @@ mod tests {
         // Paused: the timeout would otherwise wait out the real 500 ms deadline.
         #[tokio::test(start_paused = true)]
         async fn a_timeout_drops_the_reply_receiver() {
-            let (job_tx, mut jobs) = mpsc::channel(1);
+            let (job_tx, mut jobs) = JobQueue::new(1);
             let worker = tokio::spawn(async move { jobs.recv().await.unwrap() });
 
             let result = submit(
@@ -1534,7 +1682,7 @@ mod tests {
         // Paused: the worker answers long after the old 500 ms deadline without real waiting.
         #[tokio::test(start_paused = true)]
         async fn without_a_timeout_it_waits_for_the_reply() {
-            let (job_tx, mut jobs) = mpsc::channel::<Job>(1);
+            let (job_tx, mut jobs) = JobQueue::new(1);
             tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
                 assert_eq!(job.deadline, None);

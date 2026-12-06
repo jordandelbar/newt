@@ -111,7 +111,7 @@ impl Service {
             .collect();
         let selected = select_outputs(&model.name, info, &names)?;
         let (id, inputs, batch_size) = decode(&model.name, &info.inputs, request, model.max_batch)?;
-        let result = submit(&model.job_tx, inputs, batch_size, model.timeout).await?;
+        let result = submit(&model.queue, inputs, batch_size, model.timeout).await?;
         if result.tensors.len() != info.outputs.len() {
             return Err(InferError::Worker(
                 "inference output count does not match model metadata".to_string(),
