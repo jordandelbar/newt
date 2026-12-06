@@ -1,6 +1,6 @@
 use crate::engine::{InferError, submit};
-use crate::model::TensorInfo;
-use crate::protocol::{check_batch, check_input, check_raw_input, order_input, select_outputs};
+use crate::model::{Model, TensorInfo};
+use crate::protocol::{RequestInput, check_raw_input, select_outputs};
 use crate::tensor::Tensor;
 use crate::{AppState, EXTENSIONS, SERVER_NAME, SERVER_VERSION};
 
@@ -110,7 +110,7 @@ impl Service {
             .map(|output| output.name.as_str())
             .collect();
         let selected = select_outputs(&model.name, info, &names)?;
-        let (id, inputs, batch_size) = decode(&model.name, &info.inputs, request, model.max_batch)?;
+        let (id, inputs, batch_size) = decode(&model, request)?;
         let result = submit(&model.queue, inputs, batch_size, model.timeout).await?;
         if result.tensors.len() != info.outputs.len() {
             return Err(InferError::Worker(
@@ -180,16 +180,26 @@ impl From<&TensorInfo> for proto::model_metadata_response::TensorMetadata {
     }
 }
 
+impl RequestInput for proto::model_infer_request::InferInputTensor {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn datatype(&self) -> &str {
+        &self.datatype
+    }
+    fn shape(&self) -> &[i64] {
+        &self.shape
+    }
+}
+
 fn decode(
-    model: &str,
-    declared: &[TensorInfo],
+    model: &Model,
     request: proto::ModelInferRequest,
-    max_batch: usize,
 ) -> Result<(String, Vec<Tensor>, usize), InferError> {
     if let Some(input) = request.inputs.get(request.raw_input_contents.len()) {
         return Err(InferError::BadRequest(format!(
-            "unable to find data for input tensor '{}' for model '{model}' in request.",
-            input.name
+            "unable to find data for input tensor '{}' for model '{}' in request.",
+            input.name, model.name
         )));
     }
     if request.inputs.len() != request.raw_input_contents.len() {
@@ -204,19 +214,9 @@ fn decode(
         .into_iter()
         .zip(request.raw_input_contents)
         .collect();
-    let ordered = order_input(model, declared, pairs, |(item, _)| item.name.as_str())?;
-    let batch_size = check_batch(
-        model,
-        ordered
-            .iter()
-            .map(|(input, _)| (input.name.as_str(), input.shape.as_slice())),
-        max_batch,
-    )?;
-    let mut tensors = Vec::with_capacity(ordered.len());
-    for (expected, (input, raw)) in declared.iter().zip(ordered) {
-        let shape = check_input(model, expected, &input.datatype, &input.shape)?;
-        tensors.push(check_raw_input(model, expected, raw, shape)?);
-    }
+    let (tensors, batch_size) = model.validate_inputs(pairs, |expected, (_, raw), shape| {
+        check_raw_input(&model.name, expected, raw, shape)
+    })?;
     Ok((request.id, tensors, batch_size))
 }
 
