@@ -1,7 +1,7 @@
 use super::{RunBatch, pack_inputs, split_outputs};
 use crate::engine::{Error, InferenceOutput};
-use crate::model::{ModelInfo, TensorInfo};
-use crate::tensor::{Element, Tensor, with_element};
+use crate::model::ModelInfo;
+use crate::tensor::{Element, Shape, Tensor, with_element};
 
 fn environment() -> ort::Result<ort::environment::Environment> {
     static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
@@ -45,13 +45,13 @@ impl OrtInstance {
 
 fn output_bytes<T: Element + ort::value::PrimitiveTensorElementType>(
     value: &ort::value::DynValue,
-) -> Result<bytes::Bytes, Error> {
-    let (_, data) = value.try_extract_tensor::<T>().map_err(|e| e.to_string())?;
-    Ok(T::write(data))
+) -> Result<(Shape, bytes::Bytes), Error> {
+    let (dims, data) = value.try_extract_tensor::<T>().map_err(|e| e.to_string())?;
+    let shape = Shape::new(dims.iter().map(|&dim| dim as usize).collect());
+    Ok((shape, T::write(data)))
 }
 
 fn pack_one<'a, T: Element + ort::value::PrimitiveTensorElementType>(
-    expected: &TensorInfo,
     tensors: Vec<Tensor>,
     buffer: &'a mut Box<dyn std::any::Any + Send>,
 ) -> Result<ort::session::SessionInputValue<'a>, Error> {
@@ -59,8 +59,8 @@ fn pack_one<'a, T: Element + ort::value::PrimitiveTensorElementType>(
         *buffer = Box::new(Vec::<T>::new());
     }
     let buffer = buffer.downcast_mut::<Vec<T>>().expect("set just above");
-    let shape = pack_inputs(expected, tensors, buffer)?;
-    let tensor = ort::value::TensorRef::from_array_view((shape, buffer.as_slice()))
+    let shape = pack_inputs(tensors, buffer)?;
+    let tensor = ort::value::TensorRef::from_array_view((shape.dims().to_vec(), buffer.as_slice()))
         .map_err(|error| error.to_string())?;
     Ok(tensor.into())
 }
@@ -85,8 +85,7 @@ impl RunBatch for OrtInstance {
         for ((expected, tensors), buffer) in
             self.info.inputs.iter().zip(inputs).zip(&mut self.buffers)
         {
-            let packed =
-                with_element!(expected.datatype, T => pack_one::<T>(expected, tensors, buffer))?;
+            let packed = with_element!(expected.datatype, T => pack_one::<T>(tensors, buffer))?;
             values.push((expected.name.as_str(), packed));
         }
         let outputs = self
@@ -105,8 +104,9 @@ impl RunBatch for OrtInstance {
                 .get(output_info.name.as_str())
                 .ok_or_else(|| format!("missing output {}", output_info.name))?;
 
-            let bytes = with_element!(output_info.datatype, U => output_bytes::<U>(output_tensor))?;
-            let slices = split_outputs(output_info, bytes, &batch_sizes)?;
+            let (shape, bytes) =
+                with_element!(output_info.datatype, U => output_bytes::<U>(output_tensor))?;
+            let slices = split_outputs(output_info.datatype, bytes, &shape, &batch_sizes)?;
 
             for (result, tensor) in results.iter_mut().zip(slices) {
                 result.tensors.push(tensor)
@@ -120,7 +120,7 @@ impl RunBatch for OrtInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::tensors;
+    use crate::tensor::{resnet_tensors, tensors};
 
     mod real_model {
         use super::*;
@@ -159,13 +159,13 @@ mod tests {
             let first = vec![0.0; IMAGE];
             let second = fixed_image();
             let first_alone = instance
-                .run(vec![tensors(std::slice::from_ref(&first))])
+                .run(vec![resnet_tensors(std::slice::from_ref(&first))])
                 .unwrap();
             let second_alone = instance
-                .run(vec![tensors(std::slice::from_ref(&second))])
+                .run(vec![resnet_tensors(std::slice::from_ref(&second))])
                 .unwrap();
             let together = instance
-                .run(vec![tensors(&[first, second.clone()])])
+                .run(vec![resnet_tensors(&[first, second.clone()])])
                 .unwrap();
             assert_eq!(together.len(), 2);
             for (row, alone) in together
@@ -188,7 +188,7 @@ mod tests {
                     .is_err(),
                 "short image accepted"
             );
-            let again = instance.run(vec![tensors(&[second])]).unwrap();
+            let again = instance.run(vec![resnet_tensors(&[second])]).unwrap();
             assert!(
                 again[0].tensors[0]
                     .f32s()
@@ -236,12 +236,14 @@ mod tests {
             options.enable_profiling(&prefix).unwrap();
             let mut data: Vec<f32> = Vec::new();
             let shape = pack_inputs(
-                &crate::model::ModelInfo::resnet().inputs[0],
-                tensors(&[vec![0.0; 3 * 224 * 224]]),
+                vec![Tensor::from_f32(
+                    &vec![0.0; 3 * 224 * 224],
+                    vec![1, 3, 224, 224],
+                )],
                 &mut data,
             )
             .unwrap();
-            let input = ort::value::Tensor::from_array((shape, data)).unwrap();
+            let input = ort::value::Tensor::from_array((shape.dims().to_vec(), data)).unwrap();
             {
                 let outputs = session
                     .run_with_options(ort::inputs!["image" => input], &options)

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::engine::InferError;
 use crate::model::TensorInfo;
-use crate::tensor::{DataType, Tensor};
+use crate::tensor::{DataType, Shape, Tensor};
 use bytes::Bytes;
 
 fn bad(message: String) -> InferError {
@@ -102,8 +102,8 @@ pub(crate) fn check_input(
     model: &str,
     expected: &TensorInfo,
     datatype: &str,
-    shape: &[i64],
-) -> Result<(), InferError> {
+    request: &[i64],
+) -> Result<Shape, InferError> {
     let name = &expected.name;
     if DataType::parse(datatype) != Some(expected.datatype) {
         return Err(bad(format!(
@@ -111,28 +111,30 @@ pub(crate) fn check_input(
             expected.datatype.as_str()
         )));
     }
-    let declared = expected.declared();
-    if shape[1..] != declared[1..] {
+    if request.iter().any(|&dim| dim < 0) {
         return Err(bad(format!(
-            "unexpected shape for input '{name}' for model '{model}'. Expected {}, got {}. NOTE: Setting a non-zero max_batch_size in the model config requires a batch dimension to be prepended to each input shape. If you want to specify the full shape including the batch dim in your input dims config, try setting max_batch_size to zero. See the model configuration docs for more info on max_batch_size.",
-            dims(&declared),
-            dims(shape)
+            "input '{name}' for model '{model}' has a negative dimension in shape {}",
+            dims(request)
         )));
     }
-    Ok(())
-}
-
-fn tensor(expected: &TensorInfo, data: Bytes, batch_size: usize) -> Tensor {
-    Tensor::from_bytes(data, expected.shape_for(batch_size), expected.datatype)
+    let shape = Shape::new(request.iter().map(|&dim| dim as usize).collect());
+    if !expected.admits(&shape) {
+        return Err(bad(format!(
+            "unexpected shape for input '{name}' for model '{model}'. Expected {}, got {}. NOTE: ...",
+            dims(&expected.declared()),
+            dims(request)
+        )));
+    }
+    Ok(shape)
 }
 
 pub(crate) fn check_raw_input(
     model: &str,
     expected: &TensorInfo,
     raw: Bytes,
-    batch_size: usize,
+    shape: Shape,
 ) -> Result<Tensor, InferError> {
-    let input_bytes = batch_size * expected.datatype.size() * expected.item_len();
+    let input_bytes = shape.element_count() * expected.datatype.size();
     if raw.len() != input_bytes {
         return Err(bad(format!(
             "input byte size mismatch for input '{}' for model '{model}'. Expected {input_bytes}, got {}",
@@ -140,29 +142,30 @@ pub(crate) fn check_raw_input(
             raw.len()
         )));
     }
-    Ok(tensor(expected, raw, batch_size))
+    Ok(Tensor::from_bytes(raw, shape, expected.datatype))
 }
 
 pub(crate) fn check_json_input(
     expected: &TensorInfo,
     data: Bytes,
     len: usize,
-    batch_size: usize,
+    shape: Shape,
 ) -> Result<Tensor, InferError> {
-    if len != batch_size * expected.item_len() {
+    if len != shape.element_count() {
         return Err(bad(
             "Unable to parse 'data': Shape does not match true shape of 'data' field".to_string(),
         ));
     }
-    Ok(tensor(expected, data, batch_size))
+    Ok(Tensor::from_bytes(data, shape, expected.datatype))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{check_batch, order_input};
+    use super::{check_batch, check_input, check_json_input, check_raw_input, dims, order_input};
     use crate::engine::InferError;
     use crate::model::TensorInfo;
-    use crate::tensor::DataType;
+    use crate::tensor::{DataType, Dim, Shape};
+    use bytes::Bytes;
     use rstest::rstest;
 
     fn declared(names: &[&str]) -> Vec<TensorInfo> {
@@ -248,6 +251,125 @@ mod tests {
         assert_eq!(
             bad_request(check_batch("m", inputs.iter().copied(), 8)),
             expected
+        );
+    }
+
+    fn spec(pattern: &[i64]) -> TensorInfo {
+        TensorInfo {
+            name: "x".to_string(),
+            datatype: DataType::Fp32,
+            item: pattern[1..]
+                .iter()
+                .map(|&dim| match dim {
+                    -1 => Dim::Any,
+                    size => Dim::Fixed(size as usize),
+                })
+                .collect(),
+        }
+    }
+
+    #[rstest]
+    #[case::fixed(&[-1, 4], &[2, 4], vec![2, 4])]
+    #[case::dynamic(&[-1, 3, -1, -1], &[1, 3, 224, 288], vec![1, 3, 224, 288])]
+    #[case::zero_in_a_dynamic_dim(&[-1, 3, -1, 5], &[1, 3, 0, 5], vec![1, 3, 0, 5])]
+    fn returns_the_request_shape_that_fits_the_pattern(
+        #[case] pattern: &[i64],
+        #[case] shape: &[i64],
+        #[case] expected: Vec<usize>,
+    ) {
+        assert_eq!(
+            check_input("m", &spec(pattern), "FP32", shape).unwrap(),
+            Shape::new(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::wrong_fixed_dim(&[-1, 3, -1, -1], &[1, 4, 5, 5])]
+    #[case::zero_in_a_fixed_dim(&[-1, 4], &[1, 0])]
+    #[case::too_few_dims(&[-1, 3, -1, -1], &[1, 3, 5])]
+    #[case::too_many_dims(&[-1, 4], &[1, 4, 1])]
+    fn rejects_a_shape_outside_the_pattern(#[case] pattern: &[i64], #[case] shape: &[i64]) {
+        let message = bad_request(check_input("m", &spec(pattern), "FP32", shape));
+        let triton = format!(
+            "unexpected shape for input 'x' for model 'm'. Expected {}, got {}. NOTE:",
+            dims(pattern),
+            dims(shape)
+        );
+        assert!(message.starts_with(&triton), "{message}");
+    }
+
+    #[rstest]
+    #[case::minus_one_in_a_dynamic_dim(&[-1, 3, -1, 5], &[1, 3, -1, 5])]
+    #[case::minus_two_in_a_dynamic_dim(&[-1, 3, -1, 5], &[1, 3, -2, 5])]
+    #[case::negative_in_a_fixed_dim(&[-1, 4], &[1, -4])]
+    fn rejects_a_negative_dimension(#[case] pattern: &[i64], #[case] shape: &[i64]) {
+        assert_eq!(
+            bad_request(check_input("m", &spec(pattern), "FP32", shape)),
+            format!(
+                "input 'x' for model 'm' has a negative dimension in shape {}",
+                dims(shape)
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::fixed(&[-1, 4], vec![2, 4])]
+    #[case::dynamic(&[-1, 3, -1], vec![2, 3, 5])]
+    #[case::zero_in_a_dynamic_dim(&[-1, 3, -1], vec![1, 3, 0])]
+    fn raw_input_takes_the_size_of_the_request_shape(
+        #[case] pattern: &[i64],
+        #[case] dims: Vec<usize>,
+    ) {
+        let shape = Shape::new(dims);
+        let raw = Bytes::from(vec![0u8; shape.element_count() * 4]);
+
+        let tensor = check_raw_input("m", &spec(pattern), raw, shape.clone()).unwrap();
+
+        assert_eq!(tensor.shape(), &shape);
+    }
+
+    #[test]
+    fn raw_input_of_another_size_is_refused() {
+        let raw = Bytes::from(vec![0u8; 116]);
+
+        assert_eq!(
+            bad_request(check_raw_input(
+                "m",
+                &spec(&[-1, 3, -1]),
+                raw,
+                Shape::new(vec![2, 3, 5])
+            )),
+            "input byte size mismatch for input 'x' for model 'm'. Expected 120, got 116"
+        );
+    }
+
+    #[rstest]
+    #[case::dynamic(vec![2, 3, 5], 30)]
+    #[case::zero_in_a_dynamic_dim(vec![1, 3, 0], 0)]
+    fn json_input_takes_the_value_count_of_the_request_shape(
+        #[case] dims: Vec<usize>,
+        #[case] values: usize,
+    ) {
+        let shape = Shape::new(dims);
+        let data = Bytes::from(vec![0u8; values * 4]);
+
+        let tensor = check_json_input(&spec(&[-1, 3, -1]), data, values, shape.clone()).unwrap();
+
+        assert_eq!(tensor.shape(), &shape);
+    }
+
+    #[test]
+    fn json_input_with_another_value_count_is_refused() {
+        let data = Bytes::from(vec![0u8; 29 * 4]);
+
+        assert_eq!(
+            bad_request(check_json_input(
+                &spec(&[-1, 3, -1]),
+                data,
+                29,
+                Shape::new(vec![2, 3, 5])
+            )),
+            "Unable to parse 'data': Shape does not match true shape of 'data' field"
         );
     }
 }

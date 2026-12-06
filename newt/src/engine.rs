@@ -104,6 +104,13 @@ impl Job {
     fn start_batch(&mut self) {
         self.phase = tracing::info_span!(parent: &self.request, "batch");
     }
+
+    fn same_item_dims(&self, other: &Job) -> bool {
+        self.tensors
+            .iter()
+            .zip(&other.tensors)
+            .all(|(mine, theirs)| mine.shape().item() == theirs.shape().item())
+    }
 }
 
 const POLL: Duration = Duration::from_micros(50);
@@ -156,7 +163,9 @@ pub fn batcher(
                 Some(mut job) => {
                     job.start_batch();
                     let tensor_batch_size = job.batch_size;
-                    if seats_filled + tensor_batch_size <= max_batch {
+                    if seats_filled + tensor_batch_size <= max_batch
+                        && job.same_item_dims(&batch[0])
+                    {
                         batch.push(job);
                         seats_filled += tensor_batch_size;
                     } else {
@@ -742,6 +751,110 @@ mod tests {
 
             assert_eq!(values, vec![0.0, 1.0, 2.0, 3.0, 4.0]);
             timeout(LIMIT, task).await.unwrap().unwrap();
+        }
+
+        fn job_with(inputs: &[&[usize]]) -> Job {
+            let (mut job, _) = job(0.0);
+            job.tensors = inputs
+                .iter()
+                .map(|dims| Tensor::from_f32(&vec![0.0; dims.iter().product()], dims.to_vec()))
+                .collect();
+            job.batch_size = inputs[0][0];
+            job
+        }
+
+        fn item_dims_of(batch: &[Job]) -> Vec<Vec<usize>> {
+            batch
+                .iter()
+                .map(|job| job.tensors[0].shape().item().to_vec())
+                .collect()
+        }
+
+        async fn all_batches(jobs: Vec<Job>, delay: Duration) -> Vec<Vec<Job>> {
+            let (tx, rx) = mpsc::channel(jobs.len());
+            let (out, mut batches) = mpsc::channel(1);
+            for job in jobs {
+                tx.try_send(job).unwrap();
+            }
+            drop(tx);
+            let task = tokio::spawn(batcher(rx, out, delay, 8));
+            let all = timeout(LIMIT, async {
+                let mut all = Vec::new();
+                while let Some(batch) = batches.recv().await {
+                    all.push(batch);
+                }
+                all
+            })
+            .await
+            .unwrap();
+            timeout(LIMIT, task).await.unwrap().unwrap();
+            all
+        }
+
+        #[tokio::test]
+        async fn jobs_with_the_same_item_dims_share_a_batch_whatever_their_rows() {
+            let jobs = vec![
+                job_with(&[&[1, 3]]),
+                job_with(&[&[2, 3]]),
+                job_with(&[&[1, 3]]),
+            ];
+
+            let batches = all_batches(jobs, Duration::from_secs(30)).await;
+
+            assert_eq!(batches.len(), 1);
+            assert_eq!(item_dims_of(&batches[0]), vec![vec![3]; 3]);
+        }
+
+        #[tokio::test]
+        async fn a_job_with_other_item_dims_closes_the_batch_without_waiting() {
+            let (tx, rx) = mpsc::channel(3);
+            let (out, mut batches) = mpsc::channel(1);
+            for dims in [[1, 3], [1, 3], [1, 4]] {
+                tx.try_send(job_with(&[&dims])).unwrap();
+            }
+            let task = tokio::spawn(batcher(rx, out, Duration::from_secs(30), 8));
+
+            let first = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
+
+            assert_eq!(item_dims_of(&first), vec![vec![3], vec![3]]);
+            drop(tx);
+            let second = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
+            assert_eq!(item_dims_of(&second), vec![vec![4]]);
+            timeout(LIMIT, task).await.unwrap().unwrap();
+        }
+
+        #[tokio::test]
+        async fn the_job_that_cuts_starts_the_next_batch() {
+            let jobs = vec![
+                job_with(&[&[1, 3]]),
+                job_with(&[&[1, 3]]),
+                job_with(&[&[1, 4]]),
+                job_with(&[&[1, 4]]),
+            ];
+
+            let batches = all_batches(jobs, Duration::from_secs(30)).await;
+
+            let dims: Vec<_> = batches.iter().map(|batch| item_dims_of(batch)).collect();
+            assert_eq!(dims, vec![vec![vec![3]; 2], vec![vec![4]; 2]]);
+        }
+
+        #[tokio::test]
+        async fn a_change_on_any_input_cuts() {
+            let jobs = vec![job_with(&[&[1, 3], &[1, 2]]), job_with(&[&[1, 3], &[1, 5]])];
+
+            let batches = all_batches(jobs, Duration::from_secs(30)).await;
+
+            assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 1]);
+        }
+
+        #[tokio::test]
+        async fn an_empty_item_dim_is_compared_like_any_other() {
+            let jobs = vec![job_with(&[&[1, 3, 0]]), job_with(&[&[2, 3, 0]])];
+
+            let batches = all_batches(jobs, Duration::from_secs(30)).await;
+
+            assert_eq!(batches.len(), 1);
+            assert_eq!(item_dims_of(&batches[0]), vec![vec![3, 0]; 2]);
         }
 
         #[tokio::test]

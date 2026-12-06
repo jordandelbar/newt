@@ -175,9 +175,9 @@ fn json_request<'a, D: serde::Deserialize<'a>>(
     )?;
     let mut inputs = Vec::with_capacity(ordered.len());
     for (expected, input) in info.inputs.iter().zip(ordered) {
-        check_input(model_name, expected, &input.datatype, &input.shape)?;
+        let shape = check_input(model_name, expected, &input.datatype, &input.shape)?;
         let (data, len) = decode(expected, input.data)?;
-        inputs.push(check_json_input(expected, data, len, batch_size)?);
+        inputs.push(check_json_input(expected, data, len, shape)?);
     }
     Ok(InferRequest {
         id: request.id,
@@ -242,8 +242,8 @@ impl InferRequest {
                 )?;
                 let mut inputs = Vec::with_capacity(ordered.len());
                 for (expected, (input, bytes)) in info.inputs.iter().zip(ordered) {
-                    check_input(model_name, expected, &input.datatype, &input.shape)?;
-                    inputs.push(check_raw_input(model_name, expected, bytes, batch_size)?);
+                    let shape = check_input(model_name, expected, &input.datatype, &input.shape)?;
+                    inputs.push(check_raw_input(model_name, expected, bytes, shape)?);
                 }
                 Ok(InferRequest {
                     id: request.id,

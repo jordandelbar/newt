@@ -1,7 +1,7 @@
 use super::{ModelInstance, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
-use crate::tensor::{DataType, Tensor};
+use crate::tensor::{DataType, Dim, Shape, Tensor};
 use bytes::Bytes;
 
 #[cfg(target_endian = "big")]
@@ -61,10 +61,11 @@ impl TensorrtInstance {
             }
         }
         let info = ModelInfo::from_lists(inputs, outputs)?;
+        require_fixed_item_dims(&info)?;
         let max_batch = ffi::output_buffer(&engine, 0, 0)
             .map_err(|e| e.to_string())?
             .len()
-            / (info.outputs[0].datatype.size() * info.outputs[0].item_len());
+            / (info.outputs[0].datatype.size() * item_len(&info.outputs[0]));
         Ok(Self {
             engine,
             info,
@@ -103,7 +104,7 @@ impl ModelInstance for TensorrtInstance {
         }
         let slot = self.next_slot;
         for (index, (expected, tensors)) in self.info.inputs.iter().zip(inputs).enumerate() {
-            let item_bytes = expected.datatype.size() * expected.item_len();
+            let item_bytes = expected.datatype.size() * item_len(expected);
             let buffer = ffi::input_buffer(self.engine.pin_mut(), slot, index);
             let mut offset = 0;
             for tensor in &tensors {
@@ -137,12 +138,13 @@ impl ModelInstance for TensorrtInstance {
             })
             .collect();
         for (index, output_info) in self.info.outputs.iter().enumerate() {
-            let len = rows * output_info.datatype.size() * output_info.item_len();
+            let len = rows * output_info.datatype.size() * item_len(output_info);
             let data =
                 &ffi::output_buffer(&self.engine, slot, index).map_err(|e| e.to_string())?[..len];
             for (result, tensor) in results.iter_mut().zip(split_outputs(
-                output_info,
+                output_info.datatype,
                 Bytes::copy_from_slice(data),
+                &shape_for(output_info, rows),
                 &batch_sizes,
             )?) {
                 result.tensors.push(tensor);
@@ -164,11 +166,48 @@ pub fn compute_capability() -> Result<String, Error> {
     ffi::compute_capability().map_err(|e| e.to_string())
 }
 
+fn fixed_item_dims(tensor: &TensorInfo) -> impl Iterator<Item = usize> + '_ {
+    tensor.item.iter().map(|dim| match dim {
+        Dim::Fixed(size) => *size,
+        Dim::Any => panic!(
+            "{}: TensorRT models have fixed item dimensions",
+            tensor.name
+        ),
+    })
+}
+
+fn item_len(tensor: &TensorInfo) -> usize {
+    fixed_item_dims(tensor).product()
+}
+
+fn shape_for(tensor: &TensorInfo, rows: usize) -> Shape {
+    Shape::new(
+        std::iter::once(rows)
+            .chain(fixed_item_dims(tensor))
+            .collect(),
+    )
+}
+
+fn require_fixed_item_dims(info: &ModelInfo) -> Result<(), Error> {
+    match info
+        .inputs
+        .iter()
+        .chain(&info.outputs)
+        .find(|tensor| tensor.item.contains(&Dim::Any))
+    {
+        Some(tensor) => Err(format!(
+            "{}: dynamic item dimensions are not supported on TensorRT yet",
+            tensor.name
+        )),
+        None => Ok(()),
+    }
+}
+
 #[cfg(all(test, feature = "ort-cuda"))]
 mod tests {
     use super::*;
     use crate::backend::{OrtInstance, RunBatch};
-    use crate::tensor::tensors;
+    use crate::tensor::{resnet_tensors, tensors};
 
     const IMAGE: usize = 3 * 224 * 224;
     const MODEL_PATH: &str = concat!(
@@ -179,6 +218,26 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../model_repository/image_classifier/1"
     );
+
+    #[test]
+    fn dynamic_item_dims_are_refused_until_profiles_are_supported() {
+        let mut info = ModelInfo::resnet();
+        info.inputs[0].item = vec![
+            crate::tensor::Dim::Fixed(3),
+            crate::tensor::Dim::Any,
+            crate::tensor::Dim::Any,
+        ];
+
+        assert_eq!(
+            require_fixed_item_dims(&info).unwrap_err(),
+            "image: dynamic item dimensions are not supported on TensorRT yet"
+        );
+    }
+
+    #[test]
+    fn fixed_item_dims_are_accepted() {
+        assert!(require_fixed_item_dims(&ModelInfo::resnet()).is_ok());
+    }
 
     fn images() -> Vec<Vec<f32>> {
         let ramp = (0..IMAGE).map(|i| (i % 257) as f32 / 128.0 - 1.0).collect();
@@ -228,7 +287,7 @@ mod tests {
         let info = crate::onnx::read_model_info(MODEL_PATH).unwrap();
         OrtInstance::load(MODEL_PATH, info)
             .unwrap()
-            .run(vec![tensors(&images())])
+            .run(vec![resnet_tensors(&images())])
             .unwrap()
     }
 
@@ -236,7 +295,7 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn fp32_engine_matches_ort_cuda() {
         let expected = reference();
-        let got = infer(&mut trt("fp32"), tensors(&images())).unwrap();
+        let got = infer(&mut trt("fp32"), resnet_tensors(&images())).unwrap();
         assert_eq!(got.len(), expected.len());
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(row.tensors.len(), 1);
@@ -258,7 +317,7 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn fp16_engine_keeps_top1() {
         let expected = reference();
-        let got = infer(&mut trt("fp16"), tensors(&images())).unwrap();
+        let got = infer(&mut trt("fp16"), resnet_tensors(&images())).unwrap();
         for (img, (row, want)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(
                 argmax(&row.tensors[0]),
@@ -285,21 +344,21 @@ mod tests {
             infer(&mut instance, tensors(&[vec![0.0; IMAGE - 1]])).is_err(),
             "short image accepted"
         );
-        let single = infer(&mut instance, tensors(&vec![vec![0.0; IMAGE]; 8])).unwrap();
+        let single = infer(&mut instance, resnet_tensors(&vec![vec![0.0; IMAGE]; 8])).unwrap();
         assert_eq!(single.len(), 8, "instance unusable after errors");
     }
 
     #[test]
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn two_instances_on_two_threads_stay_correct() {
-        let expected = infer(&mut trt("fp32"), tensors(&images())).unwrap();
+        let expected = infer(&mut trt("fp32"), resnet_tensors(&images())).unwrap();
         let workers: Vec<_> = (0..2)
             .map(|_| {
                 let expected = expected.clone();
                 std::thread::spawn(move || {
                     let mut instance = trt("fp32");
                     for _ in 0..50 {
-                        let got = infer(&mut instance, tensors(&images())).unwrap();
+                        let got = infer(&mut instance, resnet_tensors(&images())).unwrap();
                         for (row, want) in got.iter().zip(&expected) {
                             assert!(
                                 row.tensors[0]
@@ -324,13 +383,13 @@ mod tests {
         let mut instance = trt("fp32");
         let too_many = instance.max_batch().unwrap() + 1;
 
-        let refused = instance.submit(vec![tensors(&vec![vec![0.0; IMAGE]; too_many])]);
+        let refused = instance.submit(vec![resnet_tensors(&vec![vec![0.0; IMAGE]; too_many])]);
 
         assert_eq!(
             refused.unwrap_err(),
             format!("batch of {too_many} does not fit the engine")
         );
-        let after = infer(&mut instance, tensors(&images())).unwrap();
+        let after = infer(&mut instance, resnet_tensors(&images())).unwrap();
         assert_eq!(
             after.len(),
             images().len(),
@@ -343,12 +402,14 @@ mod tests {
     fn two_batches_in_flight_come_back_in_submission_order() {
         let mut instance = trt("fp32");
         let [first, second, third] = images().try_into().unwrap();
-        let first_alone = infer(&mut instance, tensors(std::slice::from_ref(&first))).unwrap();
-        let second_alone = infer(&mut instance, tensors(std::slice::from_ref(&second))).unwrap();
+        let first_alone =
+            infer(&mut instance, resnet_tensors(std::slice::from_ref(&first))).unwrap();
+        let second_alone =
+            infer(&mut instance, resnet_tensors(std::slice::from_ref(&second))).unwrap();
 
-        instance.submit(vec![tensors(&[first])]).unwrap();
-        instance.submit(vec![tensors(&[second])]).unwrap();
-        let third_while_both_slots_are_busy = instance.submit(vec![tensors(&[third])]);
+        instance.submit(vec![resnet_tensors(&[first])]).unwrap();
+        instance.submit(vec![resnet_tensors(&[second])]).unwrap();
+        let third_while_both_slots_are_busy = instance.submit(vec![resnet_tensors(&[third])]);
         let first_back = instance.collect().unwrap();
         let second_back = instance.collect().unwrap();
 

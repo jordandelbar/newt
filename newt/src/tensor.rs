@@ -206,6 +206,10 @@ impl Tensor {
         Self::from_bytes(f32::write(values), Shape::new(shape), DataType::Fp32)
     }
 
+    pub(crate) fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
     pub(crate) fn batch_size(&self) -> usize {
         self.shape.batch()
     }
@@ -270,6 +274,14 @@ pub(crate) fn tensors(images: &[Vec<f32>]) -> Vec<Tensor> {
     images
         .iter()
         .map(|image| Tensor::from_f32(image, vec![1, image.len()]))
+        .collect()
+}
+
+#[cfg(all(test, any(feature = "ort", feature = "tract")))]
+pub(crate) fn resnet_tensors(images: &[Vec<f32>]) -> Vec<Tensor> {
+    images
+        .iter()
+        .map(|image| Tensor::from_f32(image, vec![1, 3, 224, 224]))
         .collect()
 }
 

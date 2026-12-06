@@ -245,7 +245,6 @@ async fn infer(
         &info.outputs,
         &request.selected,
         &request.encodings,
-        batch_size,
     )
 }
 
@@ -528,7 +527,9 @@ mod tests {
                 assert_eq!(job.tensors[0].batch_size(), 2);
                 assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![crate::tensor::Tensor::from_f32(&reply, vec![2, 10])],
+                    }))
                     .unwrap();
             });
             let request = json!({
@@ -859,7 +860,9 @@ mod tests {
                 assert_eq!(job.tensors[0].batch_size(), 2);
                 assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
-                    .send(Ok(crate::engine::InferenceOutput::from_f32s(vec![reply])))
+                    .send(Ok(crate::engine::InferenceOutput {
+                        tensors: vec![crate::tensor::Tensor::from_f32(&reply, vec![2, 10])],
+                    }))
                     .unwrap();
             });
             let head = json!({
@@ -1384,6 +1387,17 @@ mod tests {
 
             assert_eq!(output["datatype"], "BOOL");
             assert_eq!(output["data"], json!([false, true, true]));
+        }
+
+        #[tokio::test]
+        async fn an_output_shape_comes_from_the_tensor_the_backend_returns() {
+            let mut info = model(DataType::Bool, DataType::Fp32);
+            info.outputs[0].item = vec![crate::tensor::Dim::Any, crate::tensor::Dim::Fixed(3)];
+            let reply = Tensor::from_f32(&[0.0; 6], vec![1, 2, 3]);
+
+            let output = round_trip(info, json!([true, false, true]), vec![1, 0, 1], reply).await;
+
+            assert_eq!(output["shape"], json!([1, 2, 3]));
         }
 
         #[tokio::test]

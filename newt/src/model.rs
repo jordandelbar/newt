@@ -126,34 +126,26 @@ pub struct TensorInfo {
 impl TensorInfo {
     pub fn new(name: String, datatype: DataType, dims: &[i64]) -> Result<Self, Error> {
         match dims.split_first() {
-            Some((&-1, rest)) if !rest.is_empty() && rest.iter().all(|&d| d > 0) => Ok(Self {
-                name,
-                datatype,
-                item: rest.iter().map(|&d| Dim::Fixed(d as usize)).collect(),
-            }),
+            Some((&-1, rest)) if !rest.is_empty() && rest.iter().all(|&d| d > 0 || d == -1) => {
+                Ok(Self {
+                    name,
+                    datatype,
+                    item: rest
+                        .iter()
+                        .map(|&d| {
+                            if d == -1 {
+                                Dim::Any
+                            } else {
+                                Dim::Fixed(d as usize)
+                            }
+                        })
+                        .collect(),
+                })
+            }
             _ => Err(format!(
-                "{name}: expected a dynamic batch then fixed dimensions [-1, ...], got {dims:?}"
+                "{name}: expected a dynamic batch then item dimensions that are positive or -1, got {dims:?}"
             )),
         }
-    }
-
-    pub fn shape_for(&self, batch: usize) -> Shape {
-        let mut dims = vec![batch];
-        dims.extend(self.item.iter().map(|dim| match dim {
-            Dim::Fixed(size) => *size,
-            Dim::Any => panic!("{}: shape_for needs fixed dimensions", self.name),
-        }));
-        Shape::new(dims)
-    }
-
-    pub fn item_len(&self) -> usize {
-        self.item
-            .iter()
-            .map(|dim| match dim {
-                Dim::Fixed(size) => *size,
-                Dim::Any => panic!("{}: item_len needs fixed dimensions", self.name),
-            })
-            .product()
     }
 
     pub fn admits(&self, shape: &Shape) -> bool {
@@ -378,15 +370,24 @@ mod tests {
         #[case::fixed_batch(&[1, 100, 80])]
         #[case::no_item_dims(&[-1])]
         #[case::no_dims(&[])]
-        #[case::dynamic_item_dim(&[-1, 3, -1])]
         #[case::zero_item_dim(&[-1, 0])]
         #[case::negative_item_dim(&[-1, -2])]
-        fn new_refuses_anything_but_a_dynamic_batch_then_fixed_dims(#[case] dims: &[i64]) {
+        fn new_refuses_anything_but_a_dynamic_batch_then_positive_or_any_dims(
+            #[case] dims: &[i64],
+        ) {
             assert_eq!(
                 TensorInfo::new("scores".to_string(), DataType::Fp32, dims).unwrap_err(),
                 format!(
-                    "scores: expected a dynamic batch then fixed dimensions [-1, ...], got {dims:?}"
+                    "scores: expected a dynamic batch then item dimensions that are positive or -1, got {dims:?}"
                 )
+            );
+        }
+
+        #[test]
+        fn new_reads_a_minus_one_item_dim_as_any() {
+            assert_eq!(
+                declared(&[-1, 3, -1, -1]).item,
+                vec![Dim::Fixed(3), Dim::Any, Dim::Any]
             );
         }
 
