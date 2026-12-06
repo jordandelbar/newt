@@ -230,12 +230,7 @@ async fn infer(
 ) -> Result<response::InferResponse, InferError> {
     let model = app_state.models.find(&path.name, &path.version)?;
     let info = model.ready_info()?;
-    let request = InferRequest::from_wire(
-        WireRequest::parse(&headers, body)?,
-        &model.name,
-        info,
-        model.max_batch,
-    )?;
+    let request = InferRequest::from_wire(WireRequest::parse(&headers, body)?, &model)?;
     let batch_size = request.batch_size;
     let result = submit(&model.queue, request.inputs, batch_size, model.timeout).await?;
     response::InferResponse::from_inference(

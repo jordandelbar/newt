@@ -1,9 +1,49 @@
 use std::collections::HashMap;
 
 use crate::engine::InferError;
-use crate::model::TensorInfo;
+use crate::model::{Model, TensorInfo};
 use crate::tensor::{DataType, Shape, Tensor};
 use bytes::Bytes;
+
+pub(crate) trait RequestInput {
+    fn name(&self) -> &str;
+    fn datatype(&self) -> &str;
+    fn shape(&self) -> &[i64];
+}
+
+impl<I: RequestInput, P> RequestInput for (I, P) {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn datatype(&self) -> &str {
+        self.0.datatype()
+    }
+    fn shape(&self) -> &[i64] {
+        self.0.shape()
+    }
+}
+
+impl Model {
+    pub(crate) fn validate_inputs<T: RequestInput>(
+        &self,
+        items: Vec<T>,
+        mut to_tensor: impl FnMut(&TensorInfo, T, Shape) -> Result<Tensor, InferError>,
+    ) -> Result<(Vec<Tensor>, usize), InferError> {
+        let declared = &self.ready_info()?.inputs;
+        let ordered = order_input(&self.name, declared, items, |item| item.name())?;
+        let batch_size = check_batch(
+            &self.name,
+            ordered.iter().map(|item| (item.name(), item.shape())),
+            self.max_batch,
+        )?;
+        let mut tensors = Vec::with_capacity(ordered.len());
+        for (expected, item) in declared.iter().zip(ordered) {
+            let shape = check_input(&self.name, expected, item.datatype(), item.shape())?;
+            tensors.push(to_tensor(expected, item, shape)?);
+        }
+        Ok((tensors, batch_size))
+    }
+}
 
 fn bad(message: String) -> InferError {
     InferError::BadRequest(message)
@@ -19,7 +59,7 @@ fn dims(shape: &[i64]) -> String {
     format!("[{}]", dims.join(","))
 }
 
-pub(crate) fn order_input<T>(
+fn order_input<T>(
     model: &str,
     declared: &[TensorInfo],
     inputs: Vec<T>,
@@ -62,7 +102,7 @@ pub(crate) fn order_input<T>(
         .collect())
 }
 
-pub(crate) fn check_batch<'a>(
+fn check_batch<'a>(
     model: &str,
     inputs: impl IntoIterator<Item = (&'a str, &'a [i64])>,
     max_batch: usize,
@@ -98,7 +138,7 @@ pub(crate) fn check_batch<'a>(
     }
 }
 
-pub(crate) fn check_input(
+fn check_input(
     model: &str,
     expected: &TensorInfo,
     datatype: &str,
