@@ -227,6 +227,15 @@ impl ModelInfo {
         }
         Ok(Self { inputs, outputs })
     }
+
+    #[cfg(any(test, feature = "ort-cuda"))]
+    pub fn has_dynamic_item_dims(&self) -> bool {
+        self.inputs
+            .iter()
+            .chain(&self.outputs)
+            .flat_map(|tensor| &tensor.item)
+            .any(|dim| !matches!(dim, Dim::Fixed(_)))
+    }
 }
 
 #[cfg(test)]
@@ -486,6 +495,45 @@ mod tests {
         #[case::bounded(vec![Dim::Bounded { min: 16, max: 256 }], vec![-1, -1])]
         fn declared_puts_back_the_dynamic_batch(#[case] item: Vec<Dim>, #[case] dims: Vec<i64>) {
             assert_eq!(with_item(item).declared(), dims);
+        }
+    }
+
+    mod has_dynamic_item_dims {
+        use crate::model::{ModelInfo, TensorInfo};
+        use crate::tensor::{DataType, Dim};
+
+        fn tensor(name: &str, shape: &[i64]) -> TensorInfo {
+            TensorInfo::new(name.to_string(), DataType::Fp32, shape).unwrap()
+        }
+
+        #[test]
+        fn fixed_item_dims_everywhere_are_not_dynamic() {
+            assert!(!ModelInfo::resnet().has_dynamic_item_dims());
+        }
+
+        #[test]
+        fn a_dynamic_input_dim_is_dynamic() {
+            let info = ModelInfo {
+                inputs: vec![tensor("image", &[-1, 3, -1, -1])],
+                outputs: vec![tensor("logits", &[-1, 1000])],
+            };
+            assert!(info.has_dynamic_item_dims());
+        }
+
+        #[test]
+        fn a_dynamic_output_dim_alone_is_dynamic() {
+            let info = ModelInfo {
+                inputs: vec![tensor("image", &[-1, 3, 640, 640])],
+                outputs: vec![tensor("boxes", &[-1, -1, 4])],
+            };
+            assert!(info.has_dynamic_item_dims());
+        }
+
+        #[test]
+        fn a_bounded_dim_is_dynamic() {
+            let mut info = ModelInfo::resnet();
+            info.inputs[0].item[1] = Dim::Bounded { min: 16, max: 256 };
+            assert!(info.has_dynamic_item_dims());
         }
     }
 
