@@ -1,7 +1,7 @@
 use super::{ModelInstance, split_outputs};
 use crate::engine::{Error, InferenceOutput};
 use crate::model::{ModelInfo, TensorInfo};
-use crate::tensor::{DataType, Dim, Shape, Tensor};
+use crate::tensor::{DataType, Shape, Tensor};
 use bytes::Bytes;
 
 #[cfg(target_endian = "big")]
@@ -14,6 +14,8 @@ mod ffi {
         datatype: String,
         is_input: bool,
         shape: Vec<i64>,
+        min: Vec<i64>,
+        max: Vec<i64>,
     }
 
     unsafe extern "C++" {
@@ -58,13 +60,12 @@ impl TensorrtInstance {
                 .ok_or_else(|| format!("{}: unsupported datatype {}", desc.name, desc.datatype))?;
             let tensor = TensorInfo::new(desc.name, datatype, &desc.shape)?;
             if desc.is_input {
-                inputs.push(tensor)
+                inputs.push(tensor.bounded_by(&desc.min, &desc.max))
             } else {
                 outputs.push(tensor)
             }
         }
         let info = ModelInfo::from_lists(inputs, outputs)?;
-        require_fixed_item_dims(&info)?;
         let max_batch = ffi::max_batch(&engine) as usize;
         Ok(Self {
             engine,
@@ -190,21 +191,6 @@ fn explain_load_error(message: &str) -> Error {
     )
 }
 
-fn require_fixed_item_dims(info: &ModelInfo) -> Result<(), Error> {
-    match info
-        .inputs
-        .iter()
-        .chain(&info.outputs)
-        .find(|tensor| tensor.item.contains(&Dim::Any))
-    {
-        Some(tensor) => Err(format!(
-            "{}: dynamic item dimensions are not supported on TensorRT yet",
-            tensor.name
-        )),
-        None => Ok(()),
-    }
-}
-
 #[cfg(all(test, feature = "ort-cuda"))]
 mod tests {
     use super::*;
@@ -220,21 +206,6 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../model_repository/image_classifier/1"
     );
-
-    #[test]
-    fn dynamic_item_dims_are_refused_until_profiles_are_supported() {
-        let mut info = ModelInfo::resnet();
-        info.inputs[0].item = vec![
-            crate::tensor::Dim::Fixed(3),
-            crate::tensor::Dim::Any,
-            crate::tensor::Dim::Any,
-        ];
-
-        assert_eq!(
-            require_fixed_item_dims(&info).unwrap_err(),
-            "image: dynamic item dimensions are not supported on TensorRT yet"
-        );
-    }
 
     #[cfg(not(feature = "tensorrt-full"))]
     #[test]
@@ -260,11 +231,6 @@ mod tests {
             explain_load_error("cannot create context"),
             "cannot create context"
         );
-    }
-
-    #[test]
-    fn fixed_item_dims_are_accepted() {
-        assert!(require_fixed_item_dims(&ModelInfo::resnet()).is_ok());
     }
 
     fn images() -> Vec<Vec<f32>> {

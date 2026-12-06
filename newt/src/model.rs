@@ -156,20 +156,59 @@ impl TensorInfo {
                 .item
                 .iter()
                 .zip(shape.item())
-                .all(|(dim, &size)| match dim {
-                    Dim::Any => true,
-                    Dim::Fixed(fixed) => *fixed == size,
-                })
+                .all(|(dim, &size)| dim.admits(size))
+    }
+
+    pub fn out_of_profile(&self, shape: &Shape) -> Option<OutOfProfile> {
+        if shape.item().len() != self.item.len() {
+            return None;
+        }
+        let mut first = None;
+        for (index, (dim, &size)) in self.item.iter().zip(shape.item()).enumerate() {
+            match *dim {
+                _ if dim.admits(size) => {}
+                Dim::Bounded { min, max } => {
+                    first.get_or_insert(OutOfProfile {
+                        dim: index + 1,
+                        size,
+                        min,
+                        max,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        first
+    }
+
+    pub fn bounded_by(mut self, min: &[i64], max: &[i64]) -> Self {
+        for (index, dim) in self.item.iter_mut().enumerate() {
+            if *dim == Dim::Any {
+                *dim = Dim::Bounded {
+                    min: min[index + 1] as usize,
+                    max: max[index + 1] as usize,
+                };
+            }
+        }
+        self
     }
 
     pub fn declared(&self) -> Vec<i64> {
         std::iter::once(-1)
             .chain(self.item.iter().map(|dim| match dim {
-                Dim::Any => -1,
+                Dim::Any | Dim::Bounded { .. } => -1,
                 Dim::Fixed(size) => *size as i64,
             }))
             .collect()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct OutOfProfile {
+    pub dim: usize,
+    pub size: usize,
+    pub min: usize,
+    pub max: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -413,8 +452,38 @@ mod tests {
         }
 
         #[rstest]
+        #[case::lower_bound(vec![1, 16], true)]
+        #[case::upper_bound(vec![1, 256], true)]
+        #[case::inside(vec![1, 128], true)]
+        #[case::below(vec![1, 15], false)]
+        #[case::above(vec![1, 257], false)]
+        #[case::zero(vec![1, 0], false)]
+        fn admits_sizes_within_the_bounds_where_the_dim_is_bounded(
+            #[case] dims: Vec<usize>,
+            #[case] fits: bool,
+        ) {
+            let info = with_item(vec![Dim::Bounded { min: 16, max: 256 }]);
+            assert_eq!(info.admits(&Shape::new(dims)), fits);
+        }
+
+        #[test]
+        fn bounded_by_turns_each_any_dim_into_its_profile_range() {
+            let info = declared(&[-1, 3, -1, -1]).bounded_by(&[1, 3, 16, 32], &[8, 3, 256, 512]);
+
+            assert_eq!(
+                info.item,
+                vec![
+                    Dim::Fixed(3),
+                    Dim::Bounded { min: 16, max: 256 },
+                    Dim::Bounded { min: 32, max: 512 }
+                ]
+            );
+        }
+
+        #[rstest]
         #[case::fixed(vec![Dim::Fixed(3), Dim::Fixed(224)], vec![-1, 3, 224])]
         #[case::any(vec![Dim::Fixed(3), Dim::Any, Dim::Any], vec![-1, 3, -1, -1])]
+        #[case::bounded(vec![Dim::Bounded { min: 16, max: 256 }], vec![-1, -1])]
         fn declared_puts_back_the_dynamic_batch(#[case] item: Vec<Dim>, #[case] dims: Vec<i64>) {
             assert_eq!(with_item(item).declared(), dims);
         }

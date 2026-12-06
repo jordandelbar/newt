@@ -233,6 +233,14 @@ TensorDesc tensor_desc(const TrtEngine& e, int32_t index) {
 
     for (int i = 0; i < dims.nbDims; i++)
         d.shape.push_back(dims.d[i]);
+    if (d.is_input) {
+        auto min = e.engine->getProfileShape(name, 0, nvinfer1::OptProfileSelector::kMIN);
+        auto max = e.engine->getProfileShape(name, 0, nvinfer1::OptProfileSelector::kMAX);
+        for (int i = 0; i < min.nbDims; i++)
+            d.min.push_back(min.d[i]);
+        for (int i = 0; i < max.nbDims; i++)
+            d.max.push_back(max.d[i]);
+    }
     return d;
 }
 
