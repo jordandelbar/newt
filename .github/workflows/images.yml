@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: [ort-cpu, ort-cuda, tensorrt, tract]
+        backend: [ort-cpu, ort-cuda, tensorrt, tensorrt-full, tract]
     steps:
       - uses: actions/checkout@v7
         with:

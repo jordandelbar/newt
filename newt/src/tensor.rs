@@ -266,6 +266,17 @@ impl Shape {
 pub enum Dim {
     Any,
     Fixed(usize),
+    Bounded { min: usize, max: usize },
+}
+
+impl Dim {
+    pub fn admits(&self, size: usize) -> bool {
+        match *self {
+            Dim::Any => true,
+            Dim::Fixed(fixed) => fixed == size,
+            Dim::Bounded { min, max } => (min..=max).contains(&size),
+        }
+    }
 }
 
 /// Test helper: one `Tensor` per image, for building batches from float literals.

@@ -119,6 +119,12 @@ pub(crate) fn check_input(
     }
     let shape = Shape::new(request.iter().map(|&dim| dim as usize).collect());
     if !expected.admits(&shape) {
+        if let Some(out) = expected.out_of_profile(&shape) {
+            return Err(bad(format!(
+                "input '{name}' for model '{model}' has dimension {} = {}, outside the engine profile [{}, {}]",
+                out.dim, out.size, out.min, out.max
+            )));
+        }
         return Err(bad(format!(
             "unexpected shape for input '{name}' for model '{model}'. Expected {}, got {}. NOTE: ...",
             dims(&expected.declared()),
@@ -293,6 +299,51 @@ mod tests {
         let triton = format!(
             "unexpected shape for input 'x' for model 'm'. Expected {}, got {}. NOTE:",
             dims(pattern),
+            dims(shape)
+        );
+        assert!(message.starts_with(&triton), "{message}");
+    }
+
+    fn profile(min: usize, max: usize) -> TensorInfo {
+        TensorInfo {
+            name: "x".to_string(),
+            datatype: DataType::Fp32,
+            item: vec![Dim::Fixed(3), Dim::Bounded { min, max }],
+        }
+    }
+
+    #[test]
+    fn a_dim_inside_the_profile_is_accepted() {
+        assert_eq!(
+            check_input("m", &profile(16, 256), "FP32", &[2, 3, 256]).unwrap(),
+            Shape::new(vec![2, 3, 256])
+        );
+    }
+
+    #[rstest]
+    #[case::above(&[1, 3, 300], 300)]
+    #[case::below(&[1, 3, 8], 8)]
+    #[case::zero(&[1, 3, 0], 0)]
+    fn a_dim_outside_the_profile_names_the_dim_and_the_bounds(
+        #[case] shape: &[i64],
+        #[case] size: usize,
+    ) {
+        assert_eq!(
+            bad_request(check_input("m", &profile(16, 256), "FP32", shape)),
+            format!(
+                "input 'x' for model 'm' has dimension 2 = {size}, outside the engine profile [16, 256]"
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::too_many_dims(&[1, 3, 20, 1])]
+    #[case::wrong_fixed_dim(&[1, 4, 20])]
+    #[case::wrong_fixed_dim_and_outside_the_profile(&[1, 4, 300])]
+    fn a_rank_or_fixed_dim_error_keeps_tritons_message_on_a_bounded_input(#[case] shape: &[i64]) {
+        let message = bad_request(check_input("m", &profile(16, 256), "FP32", shape));
+        let triton = format!(
+            "unexpected shape for input 'x' for model 'm'. Expected [-1,3,-1], got {}. NOTE:",
             dims(shape)
         );
         assert!(message.starts_with(&triton), "{message}");
