@@ -106,6 +106,8 @@ std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes) {
             throw std::runtime_error("inputs disagree on the maximum batch");
         e->inputs.push_back(
             InputBuffer{name, volume(max) * element_size(e->engine->getTensorDataType(name))});
+        if (!e->context->setInputShape(name, max))
+            throw std::runtime_error("cannot set the maximum input shape");
     }
     if (e->inputs.empty())
         throw std::runtime_error("engine has no input");
@@ -117,8 +119,9 @@ std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes) {
         const char* name = e->engine->getIOTensorName(i);
         if (e->engine->getTensorIOMode(name) != nvinfer1::TensorIOMode::kOUTPUT)
             continue;
-        auto dims = e->engine->getTensorShape(name);
-        dims.d[0] = e->max_batch;
+        auto dims = e->context->getTensorShape(name);
+        if (volume(dims) < 0)
+            throw std::runtime_error("output shape depends on the input data");
         e->outputs.push_back(OutputBuffer{name});
         OutputBuffer& output = e->outputs.back();
         output.bytes = volume(dims) * element_size(e->engine->getTensorDataType(name));
@@ -142,6 +145,7 @@ std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes) {
             check(cudaMallocHost(&host, output.bytes));
             slot.h_out.push_back(host);
         }
+        slot.out_dims.resize(e->outputs.size());
         check(cudaEventCreateWithFlags(&slot.uploaded, cudaEventDisableTiming));
         check(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming | cudaEventBlockingSync));
     }
@@ -156,19 +160,29 @@ rust::Slice<const uint8_t> output_buffer(const TrtEngine& e, uint32_t slot, size
     return {static_cast<const uint8_t*>(e.slots[slot].h_out.at(index)), e.outputs.at(index).bytes};
 }
 
-void enqueue(TrtEngine& e, uint32_t slot, int32_t batch) {
-    if (batch < 1 || batch > e.max_batch)
+void set_input_shape(TrtEngine& e, size_t index, rust::Slice<const int64_t> dims) {
+    if (dims.empty() || dims.size() > nvinfer1::Dims::MAX_DIMS)
+        throw std::runtime_error("input shape has an unsupported rank");
+    if (dims[0] < 1 || dims[0] > e.max_batch)
         throw std::runtime_error("batch out of range");
+    nvinfer1::Dims shape;
+    shape.nbDims = static_cast<int32_t>(dims.size());
+    for (size_t d = 0; d < dims.size(); d++)
+        shape.d[d] = dims[d];
+    if (!e.context->setInputShape(e.inputs.at(index).name.c_str(), shape))
+        throw std::runtime_error("input shape is outside the engine profile");
+}
+
+void enqueue(TrtEngine& e, uint32_t slot) {
     Slot& s = e.slots[slot];
     for (size_t i = 0; i < e.inputs.size(); i++) {
         const char* in = e.inputs[i].name.c_str();
-        auto dims = e.engine->getTensorShape(in);
-        dims.d[0] = batch;
-        if (!e.context->setInputShape(in, dims))
-            throw std::runtime_error("bad input shape");
+        size_t in_bytes =
+            volume(e.context->getTensorShape(in)) * element_size(e.engine->getTensorDataType(in));
+        if (in_bytes > e.inputs[i].bytes)
+            throw std::runtime_error("input larger than its buffer");
         if (!e.context->setTensorAddress(in, s.d_in[i]))
             throw std::runtime_error("bad input address");
-        size_t in_bytes = e.inputs[i].bytes / e.max_batch * batch;
         check(cudaMemcpyAsync(s.d_in[i], s.h_in[i], in_bytes, cudaMemcpyHostToDevice, e.stream));
     }
     cudaStream_t compute = e.compute;
@@ -180,12 +194,26 @@ void enqueue(TrtEngine& e, uint32_t slot, int32_t batch) {
     if (!e.context->enqueueV3(compute))
         throw std::runtime_error("enqueue failed");
     for (size_t i = 0; i < e.outputs.size(); i++) {
-        size_t out_bytes = e.outputs[i].bytes / e.max_batch * batch;
+        const char* name = e.outputs[i].name.c_str();
+        auto out = e.context->getTensorShape(name);
+        size_t out_bytes = volume(out) * element_size(e.engine->getTensorDataType(name));
+        if (out_bytes > e.outputs[i].bytes)
+            throw std::runtime_error("output larger than its buffer");
+        s.out_dims[i].assign(out.d, out.d + out.nbDims);
         check(cudaMemcpyAsync(s.h_out[i], e.outputs[i].device, out_bytes, cudaMemcpyDeviceToHost,
                               compute));
     }
     check(cudaEventRecord(s.done, compute));
 }
+
+rust::Vec<int64_t> output_dims(const TrtEngine& e, uint32_t slot, size_t index) {
+    rust::Vec<int64_t> dims;
+    for (int64_t d : e.slots[slot].out_dims.at(index))
+        dims.push_back(d);
+    return dims;
+}
+
+int32_t max_batch(const TrtEngine& e) { return e.max_batch; }
 
 bool is_done(const TrtEngine& e, uint32_t slot) {
     return cudaEventQuery(e.slots[slot].done) == cudaSuccess;

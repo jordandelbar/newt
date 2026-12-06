@@ -24,6 +24,7 @@ struct Slot {
     std::vector<void*> h_out;
     cudaEvent_t uploaded = nullptr;
     cudaEvent_t done = nullptr;
+    std::vector<std::vector<int64_t>> out_dims;
 };
 
 class TrtEngine {
@@ -44,7 +45,10 @@ std::unique_ptr<TrtEngine> load_engine(rust::Slice<const uint8_t> bytes);
 rust::Slice<uint8_t> input_buffer(TrtEngine& e, uint32_t slot, size_t index);
 rust::Slice<const uint8_t> output_buffer(const TrtEngine& e, uint32_t slot, size_t index);
 int32_t io_tensor_count(const TrtEngine& e);
-void enqueue(TrtEngine& e, uint32_t slot, int32_t batch);
+void set_input_shape(TrtEngine& e, size_t index, rust::Slice<const int64_t> dims);
+void enqueue(TrtEngine& e, uint32_t slot);
+rust::Vec<int64_t> output_dims(const TrtEngine& e, uint32_t slot, size_t index);
+int32_t max_batch(const TrtEngine& e);
 bool is_done(const TrtEngine& e, uint32_t slot);
 void wait(const TrtEngine& e, uint32_t slot);
 

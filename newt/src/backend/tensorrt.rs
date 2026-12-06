@@ -25,7 +25,10 @@ mod ffi {
         fn input_buffer(e: Pin<&mut TrtEngine>, slot: u32, index: usize) -> &mut [u8];
         fn output_buffer(e: &TrtEngine, slot: u32, index: usize) -> Result<&[u8]>;
         fn io_tensor_count(e: &TrtEngine) -> i32;
-        fn enqueue(e: Pin<&mut TrtEngine>, slot: u32, batch: i32) -> Result<()>;
+        fn set_input_shape(e: Pin<&mut TrtEngine>, index: usize, dims: &[i64]) -> Result<()>;
+        fn enqueue(e: Pin<&mut TrtEngine>, slot: u32) -> Result<()>;
+        fn output_dims(e: &TrtEngine, slot: u32, index: usize) -> Result<Vec<i64>>;
+        fn max_batch(e: &TrtEngine) -> i32;
         fn is_done(e: &TrtEngine, slot: u32) -> bool;
         fn wait(e: &TrtEngine, slot: u32) -> Result<()>;
         fn tensor_desc(e: &TrtEngine, index: i32) -> Result<TensorDesc>;
@@ -62,10 +65,7 @@ impl TensorrtInstance {
         }
         let info = ModelInfo::from_lists(inputs, outputs)?;
         require_fixed_item_dims(&info)?;
-        let max_batch = ffi::output_buffer(&engine, 0, 0)
-            .map_err(|e| e.to_string())?
-            .len()
-            / (info.outputs[0].datatype.size() * item_len(&info.outputs[0]));
+        let max_batch = ffi::max_batch(&engine) as usize;
         Ok(Self {
             engine,
             info,
@@ -103,20 +103,29 @@ impl ModelInstance for TensorrtInstance {
             return Err(format!("batch of {rows} does not fit the engine"));
         }
         let slot = self.next_slot;
-        for (index, (expected, tensors)) in self.info.inputs.iter().zip(inputs).enumerate() {
-            let item_bytes = expected.datatype.size() * item_len(expected);
+        for (index, tensors) in inputs.iter().enumerate() {
+            let item = tensors[0].shape().item();
+            if tensors.iter().any(|tensor| tensor.shape().item() != item) {
+                return Err("inputs have different item shapes".to_string());
+            }
+            let dims: Vec<i64> = std::iter::once(rows)
+                .chain(item.iter().copied())
+                .map(|dim| dim as i64)
+                .collect();
+            ffi::set_input_shape(self.engine.pin_mut(), index, &dims).map_err(|e| e.to_string())?;
             let buffer = ffi::input_buffer(self.engine.pin_mut(), slot, index);
             let mut offset = 0;
-            for tensor in &tensors {
+            for tensor in tensors {
                 let bytes = tensor.as_bytes();
-                if bytes.len() != tensor.batch_size() * item_bytes {
-                    return Err("input size is incorrect".to_string());
+                let end = offset + bytes.len();
+                if end > buffer.len() {
+                    return Err("input larger than its buffer".to_string());
                 }
-                buffer[offset..offset + bytes.len()].copy_from_slice(bytes);
-                offset += bytes.len();
+                buffer[offset..end].copy_from_slice(bytes);
+                offset = end;
             }
         }
-        ffi::enqueue(self.engine.pin_mut(), slot, rows as i32).map_err(|e| e.to_string())?;
+        ffi::enqueue(self.engine.pin_mut(), slot).map_err(|e| e.to_string())?;
         self.in_flight.push_back((slot, batch_sizes));
         self.next_slot = (slot + 1) % SLOTS;
         Ok(())
@@ -131,20 +140,26 @@ impl ModelInstance for TensorrtInstance {
     fn collect(&mut self) -> Result<Vec<InferenceOutput>, Error> {
         let (slot, batch_sizes) = self.in_flight.pop_front().ok_or("no batch was submitted")?;
         ffi::wait(&self.engine, slot).map_err(|e| e.to_string())?;
-        let rows: usize = batch_sizes.iter().sum();
         let mut results: Vec<InferenceOutput> = (0..batch_sizes.len())
             .map(|_| InferenceOutput {
                 tensors: Vec::new(),
             })
             .collect();
         for (index, output_info) in self.info.outputs.iter().enumerate() {
-            let len = rows * output_info.datatype.size() * item_len(output_info);
+            let dims = ffi::output_dims(&self.engine, slot, index).map_err(|e| e.to_string())?;
+            let shape = Shape::new(
+                dims.into_iter()
+                    .map(usize::try_from)
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| format!("{}: negative output dimension", output_info.name))?,
+            );
+            let len = shape.element_count() * output_info.datatype.size();
             let data =
                 &ffi::output_buffer(&self.engine, slot, index).map_err(|e| e.to_string())?[..len];
             for (result, tensor) in results.iter_mut().zip(split_outputs(
                 output_info.datatype,
                 Bytes::copy_from_slice(data),
-                &shape_for(output_info, rows),
+                &shape,
                 &batch_sizes,
             )?) {
                 result.tensors.push(tensor);
@@ -164,28 +179,6 @@ impl ModelInstance for TensorrtInstance {
 
 pub fn compute_capability() -> Result<String, Error> {
     ffi::compute_capability().map_err(|e| e.to_string())
-}
-
-fn fixed_item_dims(tensor: &TensorInfo) -> impl Iterator<Item = usize> + '_ {
-    tensor.item.iter().map(|dim| match dim {
-        Dim::Fixed(size) => *size,
-        Dim::Any => panic!(
-            "{}: TensorRT models have fixed item dimensions",
-            tensor.name
-        ),
-    })
-}
-
-fn item_len(tensor: &TensorInfo) -> usize {
-    fixed_item_dims(tensor).product()
-}
-
-fn shape_for(tensor: &TensorInfo, rows: usize) -> Shape {
-    Shape::new(
-        std::iter::once(rows)
-            .chain(fixed_item_dims(tensor))
-            .collect(),
-    )
 }
 
 fn explain_load_error(message: &str) -> Error {
