@@ -111,10 +111,11 @@ pub(crate) fn check_input(
             expected.datatype.as_str()
         )));
     }
-    if shape[1..] != expected.shape[1..] {
+    let declared = expected.declared();
+    if shape[1..] != declared[1..] {
         return Err(bad(format!(
             "unexpected shape for input '{name}' for model '{model}'. Expected {}, got {}. NOTE: Setting a non-zero max_batch_size in the model config requires a batch dimension to be prepended to each input shape. If you want to specify the full shape including the batch dim in your input dims config, try setting max_batch_size to zero. See the model configuration docs for more info on max_batch_size.",
-            dims(&expected.shape),
+            dims(&declared),
             dims(shape)
         )));
     }
@@ -122,9 +123,7 @@ pub(crate) fn check_input(
 }
 
 fn tensor(expected: &TensorInfo, data: Bytes, batch_size: usize) -> Tensor {
-    let mut shape = vec![batch_size];
-    shape.extend(expected.shape[1..].iter().map(|&dim| dim as usize));
-    Tensor::from_bytes(data, shape, expected.datatype)
+    Tensor::from_bytes(data, expected.shape_for(batch_size), expected.datatype)
 }
 
 pub(crate) fn check_raw_input(
@@ -169,11 +168,7 @@ mod tests {
     fn declared(names: &[&str]) -> Vec<TensorInfo> {
         names
             .iter()
-            .map(|&name| TensorInfo {
-                name: name.to_string(),
-                datatype: DataType::Fp32,
-                shape: vec![-1, 4],
-            })
+            .map(|&name| TensorInfo::new(name.to_string(), DataType::Fp32, &[-1, 4]).unwrap())
             .collect()
     }
 

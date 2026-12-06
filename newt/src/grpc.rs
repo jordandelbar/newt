@@ -135,7 +135,7 @@ impl Service {
                         name: output_info.name.clone(),
                         datatype: output_info.datatype.as_str().to_string(),
                         shape: {
-                            let mut shape = output_info.item_shape();
+                            let mut shape = output_info.declared();
                             shape[0] = batch_size as i64;
                             shape
                         },
@@ -173,7 +173,7 @@ impl From<&TensorInfo> for proto::model_metadata_response::TensorMetadata {
         Self {
             name: spec.name.to_string(),
             datatype: spec.datatype.as_str().to_string(),
-            shape: spec.shape.to_vec(),
+            shape: spec.declared(),
         }
     }
 }
@@ -446,7 +446,7 @@ mod tests {
         async fn describes_the_signature_the_model_loaded_with() {
             let mut info = ModelInfo::resnet();
             info.inputs[0].name = "pixels".to_string();
-            info.outputs[0].shape = vec![-1, 10];
+            info.outputs[0].item = vec![crate::tensor::Dim::Fixed(10)];
             let (model, _jobs) = Model::stub("resnet", Load::Loaded(info));
             let service = service(vec![model]);
 

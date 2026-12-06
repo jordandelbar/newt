@@ -66,18 +66,14 @@ fn tensor_info(value: &pb::ValueInfoProto) -> Result<TensorInfo, Error> {
         .as_ref()
         .ok_or_else(|| format!("{name}: no shape"))?
         .dim;
-    let shape = dims
+    let shape: Vec<i64> = dims
         .iter()
         .map(|d| match &d.value {
             Some(pb::tensor_shape_proto::dimension::Value::DimValue(n)) => *n,
             _ => -1,
         })
         .collect();
-    Ok(TensorInfo {
-        name,
-        datatype,
-        shape,
-    })
+    TensorInfo::new(name, datatype, &shape)
 }
 
 #[cfg(test)]
@@ -94,14 +90,12 @@ mod tests {
     #[ignore = "requires the local ResNet model"]
     fn reads_the_signature_from_the_file() {
         let info = read_model_info(MODEL_PATH).expect("model setup failed");
-        let tensor = |name: &str, shape: &[i64]| TensorInfo {
-            name: name.to_string(),
-            datatype: crate::tensor::DataType::Fp32,
-            shape: shape.to_vec(),
+        let tensor = |name: &str, shape: &[i64]| {
+            TensorInfo::new(name.to_string(), crate::tensor::DataType::Fp32, shape).unwrap()
         };
         assert_eq!(info.inputs[0], tensor("image", &[-1, 3, 224, 224]));
         assert_eq!(info.outputs[0], tensor("logits", &[-1, 1000]));
-        assert_eq!(info.outputs[0].item_shape(), vec![1, 1000]);
+        assert_eq!(info.outputs[0].declared(), vec![-1, 1000]);
         assert_eq!(info.inputs[0].item_len(), 3 * 224 * 224);
     }
 

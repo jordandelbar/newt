@@ -181,20 +181,17 @@ impl Element for bool {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Tensor {
     bytes: Bytes,
-    shape: Vec<usize>,
+    shape: Shape,
     datatype: DataType,
 }
 
 impl Tensor {
-    pub(crate) fn from_bytes(bytes: Bytes, shape: Vec<usize>, datatype: DataType) -> Self {
-        debug_assert!(
-            !shape.is_empty(),
-            "tensor shape must have a batch dimension"
-        );
+    pub(crate) fn from_bytes(bytes: Bytes, shape: Shape, datatype: DataType) -> Self {
         debug_assert_eq!(
             bytes.len(),
-            datatype.size() * shape.iter().product::<usize>(),
-            "tensor bytes must hold exactly {shape:?} {} values",
+            datatype.size() * shape.element_count(),
+            "tensor bytes must hold exactly {:?} {} values",
+            shape.0,
             datatype.as_str()
         );
         Self {
@@ -206,11 +203,11 @@ impl Tensor {
 
     #[cfg(test)]
     pub(crate) fn from_f32(values: &[f32], shape: Vec<usize>) -> Self {
-        Self::from_bytes(f32::write(values), shape, DataType::Fp32)
+        Self::from_bytes(f32::write(values), Shape::new(shape), DataType::Fp32)
     }
 
     pub(crate) fn batch_size(&self) -> usize {
-        self.shape[0]
+        self.shape.batch()
     }
 
     pub(crate) fn datatype(&self) -> DataType {
@@ -235,6 +232,38 @@ impl Tensor {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shape(Vec<usize>);
+
+impl Shape {
+    pub fn new(dims: Vec<usize>) -> Self {
+        assert!(!dims.is_empty(), "a shape needs a batch dimension");
+        Self(dims)
+    }
+
+    pub fn dims(&self) -> &[usize] {
+        &self.0
+    }
+
+    pub fn batch(&self) -> usize {
+        self.0[0]
+    }
+
+    pub fn item(&self) -> &[usize] {
+        &self.0[1..]
+    }
+
+    pub fn element_count(&self) -> usize {
+        self.0.iter().product()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dim {
+    Any,
+    Fixed(usize),
+}
+
 /// Test helper: one `Tensor` per image, for building batches from float literals.
 #[cfg(all(test, any(feature = "ort", feature = "tract")))]
 pub(crate) fn tensors(images: &[Vec<f32>]) -> Vec<Tensor> {
@@ -246,7 +275,7 @@ pub(crate) fn tensors(images: &[Vec<f32>]) -> Vec<Tensor> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataType, Element, Tensor};
+    use super::{DataType, Element, Shape, Tensor};
     use bytes::Bytes;
 
     const ALL: [(DataType, &str, usize); 13] = [
@@ -301,7 +330,7 @@ mod tests {
     fn bytes_are_read_as_little_endian() {
         let tensor = Tensor::from_bytes(
             Bytes::from_static(&[0, 0, 128, 63, 0, 0, 0, 192]),
-            vec![1, 2],
+            Shape::new(vec![1, 2]),
             DataType::Fp32,
         );
         assert_eq!(tensor.f32s().collect::<Vec<_>>(), [1.0, -2.0]);
@@ -311,7 +340,7 @@ mod tests {
     fn as_bytes_returns_the_wrapped_bytes_untouched() {
         let raw = Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(
-            Tensor::from_bytes(raw.clone(), vec![1, 2], DataType::Fp32).as_bytes(),
+            Tensor::from_bytes(raw.clone(), Shape::new(vec![1, 2]), DataType::Fp32).as_bytes(),
             &raw[..]
         );
     }
@@ -322,7 +351,7 @@ mod tests {
     fn bytes_that_do_not_match_the_shape_are_a_bug() {
         Tensor::from_bytes(
             Bytes::from_static(&[0, 0, 128, 63]),
-            vec![1, 2],
+            Shape::new(vec![1, 2]),
             DataType::Fp32,
         );
     }
@@ -393,5 +422,31 @@ mod tests {
         let mut out = Vec::new();
         bool::read(&[0, 1, 2, 255], &mut out);
         assert_eq!(out, [false, true, true, true]);
+    }
+
+    #[test]
+    fn shape_splits_batch_and_item_dims() {
+        let shape = Shape::new(vec![2, 3, 4]);
+        assert_eq!(shape.batch(), 2);
+        assert_eq!(shape.item(), &[3, 4]);
+        assert_eq!(shape.element_count(), 24);
+    }
+
+    #[test]
+    fn shape_with_only_a_batch_dim_has_no_item_dims() {
+        let shape = Shape::new(vec![4]);
+        assert_eq!(shape.item(), &[] as &[usize]);
+        assert_eq!(shape.element_count(), 4);
+    }
+
+    #[test]
+    fn shape_with_a_zero_dim_holds_no_elements() {
+        assert_eq!(Shape::new(vec![1, 3, 0, 5]).element_count(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "batch dimension")]
+    fn shape_without_a_batch_dim_is_refused() {
+        Shape::new(vec![]);
     }
 }
