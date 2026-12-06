@@ -69,8 +69,16 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
             name: model.name.clone(),
             versions: vec![model.version.to_string()],
             platform: model.platform.clone(),
-            inputs: info.inputs.iter().map(Into::into).collect(),
-            outputs: info.outputs.iter().map(Into::into).collect(),
+            inputs: info
+                .inputs
+                .iter()
+                .map(|spec| (spec, info.batched).into())
+                .collect(),
+            outputs: info
+                .outputs
+                .iter()
+                .map(|spec| (spec, info.batched).into())
+                .collect(),
             properties: Default::default(),
         }))
     }
@@ -170,12 +178,12 @@ impl From<InferError> for tonic::Status {
     }
 }
 
-impl From<&TensorInfo> for proto::model_metadata_response::TensorMetadata {
-    fn from(spec: &TensorInfo) -> Self {
+impl From<(&TensorInfo, bool)> for proto::model_metadata_response::TensorMetadata {
+    fn from((spec, batched): (&TensorInfo, bool)) -> Self {
         Self {
             name: spec.name.to_string(),
             datatype: spec.datatype.as_str().to_string(),
-            shape: spec.declared(),
+            shape: spec.declared(batched),
         }
     }
 }

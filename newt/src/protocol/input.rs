@@ -180,7 +180,7 @@ fn check_input(
         }
         return Err(bad(format!(
             "unexpected shape for input '{name}' for model '{model}'. Expected {}, got {}. NOTE: ...",
-            dims(&expected.declared()),
+            dims(&expected.declared(true)),
             dims(request)
         )));
     }

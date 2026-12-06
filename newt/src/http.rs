@@ -12,7 +12,7 @@ mod request;
 mod response;
 
 use request::WireRequest;
-use response::{Encoding, ErrorBody, ModelMetadata, ServerMetadata, TensorMetadata};
+use response::{Encoding, ErrorBody, ModelMetadata, ServerMetadata};
 
 trait JsonElement: Element {
     type Json: DeserializeOwned + Serialize;
@@ -162,8 +162,16 @@ pub(crate) async fn model_metadata(
         name: model.name.clone(),
         versions: vec![model.version.to_string()],
         platform: model.platform.to_string(),
-        inputs: info.inputs.iter().map(TensorMetadata::from).collect(),
-        outputs: info.outputs.iter().map(TensorMetadata::from).collect(),
+        inputs: info
+            .inputs
+            .iter()
+            .map(|spec| (spec, info.batched).into())
+            .collect(),
+        outputs: info
+            .outputs
+            .iter()
+            .map(|spec| (spec, info.batched).into())
+            .collect(),
     }))
 }
 

@@ -189,7 +189,7 @@ pub fn load_instance(
         "onnxruntime_onnx" => {
             let path = entry.version_dir.join("model.onnx");
             let path = path.to_string_lossy();
-            let info = crate::onnx::read_model_info(&path)?;
+            let info = crate::onnx::read_model_info(&path, entry.config.max_batch_size > 0)?;
             let instance = OrtInstance::load(&path, info.clone()).map_err(|e| e.to_string())?;
             (Box::new(Immediate::new(instance)), info)
         }
@@ -197,7 +197,7 @@ pub fn load_instance(
         "onnxruntime_onnx" => {
             let path = entry.version_dir.join("model.onnx");
             let path = path.to_string_lossy();
-            let info = crate::onnx::read_model_info(&path)?;
+            let info = crate::onnx::read_model_info(&path, entry.config.max_batch_size > 0)?;
             let instance = TractInstance::load(&path, info.clone()).map_err(|e| e.to_string())?;
             (Box::new(Immediate::new(instance)), info)
         }

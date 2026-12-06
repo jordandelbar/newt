@@ -127,27 +127,41 @@ pub struct TensorInfo {
 
 impl TensorInfo {
     pub fn new(name: String, datatype: DataType, dims: &[i64]) -> Result<Self, Error> {
+        let error = format!(
+            "{name}: expected a dynamic batch then item dimensions that are positive or -1, got {dims:?}"
+        );
         match dims.split_first() {
-            Some((&-1, rest)) if !rest.is_empty() && rest.iter().all(|&d| d > 0 || d == -1) => {
-                Ok(Self {
-                    name,
-                    datatype,
-                    item: rest
-                        .iter()
-                        .map(|&d| {
-                            if d == -1 {
-                                Dim::Any
-                            } else {
-                                Dim::Fixed(d as usize)
-                            }
-                        })
-                        .collect(),
-                })
+            Some((&-1, rest)) if !rest.is_empty() => {
+                Self::with_item(name, datatype, rest).ok_or(error)
             }
-            _ => Err(format!(
-                "{name}: expected a dynamic batch then item dimensions that are positive or -1, got {dims:?}"
-            )),
+            _ => Err(error),
         }
+    }
+
+    pub fn unbatched(name: String, datatype: DataType, dims: &[i64]) -> Result<Self, Error> {
+        if dims.is_empty() {
+            return Err(format!(
+                "{name}: a model without batching needs at least one dimension"
+            ));
+        }
+        let error = format!("{name}: expected dimensions that are positive or -1, got {dims:?}");
+        Self::with_item(name, datatype, dims).ok_or(error)
+    }
+
+    fn with_item(name: String, datatype: DataType, dims: &[i64]) -> Option<Self> {
+        let item = dims
+            .iter()
+            .map(|&d| match d {
+                -1 => Some(Dim::Any),
+                d if d > 0 => Some(Dim::Fixed(d as usize)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            name,
+            datatype,
+            item,
+        })
     }
 
     pub fn admits(&self, shape: &Shape) -> bool {
@@ -193,8 +207,10 @@ impl TensorInfo {
         self
     }
 
-    pub fn declared(&self) -> Vec<i64> {
-        std::iter::once(-1)
+    pub fn declared(&self, batched: bool) -> Vec<i64> {
+        batched
+            .then_some(-1)
+            .into_iter()
             .chain(self.item.iter().map(|dim| match dim {
                 Dim::Any | Dim::Bounded { .. } => -1,
                 Dim::Fixed(size) => *size as i64,
@@ -215,6 +231,7 @@ pub struct OutOfProfile {
 pub struct ModelInfo {
     pub inputs: Vec<TensorInfo>,
     pub outputs: Vec<TensorInfo>,
+    pub batched: bool,
 }
 
 impl ModelInfo {
@@ -225,7 +242,11 @@ impl ModelInfo {
         if outputs.is_empty() {
             return Err("this server requires at least one output".to_string());
         }
-        Ok(Self { inputs, outputs })
+        Ok(Self {
+            inputs,
+            outputs,
+            batched: true,
+        })
     }
 
     #[cfg(any(test, feature = "ort-cuda"))]
@@ -346,6 +367,7 @@ impl ModelInfo {
             TensorInfo::new(name.to_string(), DataType::Fp32, shape).unwrap()
         };
         ModelInfo {
+            batched: true,
             inputs: vec![tensor("image", &[-1, 3, 224, 224])],
             outputs: vec![tensor("logits", &[-1, 1000])],
         }
@@ -357,6 +379,7 @@ impl ModelInfo {
             TensorInfo::new(name.to_string(), DataType::Fp32, shape).unwrap()
         };
         ModelInfo {
+            batched: true,
             inputs: vec![tensor("image", &[-1, 3, 224, 224])],
             outputs: vec![
                 tensor("logits", &[-1, 1000]),
@@ -371,6 +394,7 @@ impl ModelInfo {
             TensorInfo::new(name.to_string(), datatype, shape).unwrap()
         };
         ModelInfo {
+            batched: true,
             inputs: vec![
                 tensor("ids", DataType::Int64, &[-1, 4]),
                 tensor("scale", DataType::Fp32, &[-1, 1]),
@@ -384,6 +408,7 @@ impl ModelInfo {
             TensorInfo::new(name.to_string(), DataType::Fp32, shape).unwrap()
         };
         ModelInfo {
+            batched: true,
             inputs: vec![tensor("pixels", &[-1, 784])],
             outputs: vec![tensor("probs", &[-1, 10])],
         }
@@ -494,7 +519,7 @@ mod tests {
         #[case::any(vec![Dim::Fixed(3), Dim::Any, Dim::Any], vec![-1, 3, -1, -1])]
         #[case::bounded(vec![Dim::Bounded { min: 16, max: 256 }], vec![-1, -1])]
         fn declared_puts_back_the_dynamic_batch(#[case] item: Vec<Dim>, #[case] dims: Vec<i64>) {
-            assert_eq!(with_item(item).declared(), dims);
+            assert_eq!(with_item(item).declared(true), dims);
         }
     }
 
@@ -514,6 +539,7 @@ mod tests {
         #[test]
         fn a_dynamic_input_dim_is_dynamic() {
             let info = ModelInfo {
+                batched: true,
                 inputs: vec![tensor("image", &[-1, 3, -1, -1])],
                 outputs: vec![tensor("logits", &[-1, 1000])],
             };
@@ -523,6 +549,7 @@ mod tests {
         #[test]
         fn a_dynamic_output_dim_alone_is_dynamic() {
             let info = ModelInfo {
+                batched: true,
                 inputs: vec![tensor("image", &[-1, 3, 640, 640])],
                 outputs: vec![tensor("boxes", &[-1, -1, 4])],
             };
@@ -555,6 +582,7 @@ mod tests {
             assert_eq!(
                 info.unwrap(),
                 ModelInfo {
+                    batched: true,
                     inputs: vec![input],
                     outputs: vec![output]
                 }
@@ -574,6 +602,7 @@ mod tests {
             assert_eq!(
                 info,
                 ModelInfo {
+                    batched: true,
                     inputs: vec![input],
                     outputs
                 }
@@ -587,7 +616,14 @@ mod tests {
 
             let info = ModelInfo::from_lists(inputs.clone(), outputs.clone()).unwrap();
 
-            assert_eq!(info, ModelInfo { inputs, outputs });
+            assert_eq!(
+                info,
+                ModelInfo {
+                    inputs,
+                    outputs,
+                    batched: true
+                }
+            );
         }
 
         #[test]

@@ -40,12 +40,12 @@ pub(super) struct TensorMetadata {
     pub(super) shape: Vec<i64>,
 }
 
-impl From<&TensorInfo> for TensorMetadata {
-    fn from(spec: &TensorInfo) -> Self {
+impl From<(&TensorInfo, bool)> for TensorMetadata {
+    fn from((spec, batched): (&TensorInfo, bool)) -> Self {
         TensorMetadata {
             name: spec.name.to_string(),
             datatype: spec.datatype.as_str().to_string(),
-            shape: spec.declared(),
+            shape: spec.declared(batched),
         }
     }
 }

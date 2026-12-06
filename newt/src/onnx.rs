@@ -8,7 +8,7 @@ mod pb {
     tonic::include_proto!("onnx");
 }
 
-pub fn read_model_info(path: &str) -> Result<ModelInfo, Error> {
+pub fn read_model_info(path: &str, batched: bool) -> Result<ModelInfo, Error> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let model = pb::ModelProto::decode(bytes.as_slice()).map_err(|e| e.to_string())?;
     let graph = model.graph.ok_or("model has no graph")?;
@@ -21,14 +21,17 @@ pub fn read_model_info(path: &str) -> Result<ModelInfo, Error> {
         .input
         .iter()
         .filter(|v| !weights.contains(v.name.as_deref().unwrap_or("")))
-        .map(tensor_info)
+        .map(|value| tensor_info(value, batched))
         .collect::<Result<Vec<_>, _>>()?;
     let outputs = graph
         .output
         .iter()
-        .map(tensor_info)
+        .map(|value| tensor_info(value, batched))
         .collect::<Result<Vec<_>, _>>()?;
-    ModelInfo::from_lists(inputs, outputs)
+    Ok(ModelInfo {
+        batched,
+        ..ModelInfo::from_lists(inputs, outputs)?
+    })
 }
 
 fn datatype(elem_type: Option<i32>) -> Result<DataType, Error> {
@@ -53,7 +56,7 @@ fn datatype(elem_type: Option<i32>) -> Result<DataType, Error> {
     })
 }
 
-fn tensor_info(value: &pb::ValueInfoProto) -> Result<TensorInfo, Error> {
+fn tensor_info(value: &pb::ValueInfoProto, batched: bool) -> Result<TensorInfo, Error> {
     let name = value.name.clone().unwrap_or_default();
     let Some(pb::type_proto::Value::TensorType(tensor)) =
         value.r#type.as_ref().and_then(|t| t.value.as_ref())
@@ -73,7 +76,11 @@ fn tensor_info(value: &pb::ValueInfoProto) -> Result<TensorInfo, Error> {
             _ => -1,
         })
         .collect();
-    TensorInfo::new(name, datatype, &shape)
+    if batched {
+        TensorInfo::new(name, datatype, &shape)
+    } else {
+        TensorInfo::unbatched(name, datatype, &shape)
+    }
 }
 
 #[cfg(test)]
@@ -89,13 +96,13 @@ mod tests {
     #[test]
     #[ignore = "requires the local ResNet model"]
     fn reads_the_signature_from_the_file() {
-        let info = read_model_info(MODEL_PATH).expect("model setup failed");
+        let info = read_model_info(MODEL_PATH, true).expect("model setup failed");
         let tensor = |name: &str, shape: &[i64]| {
             TensorInfo::new(name.to_string(), crate::tensor::DataType::Fp32, shape).unwrap()
         };
         assert_eq!(info.inputs[0], tensor("image", &[-1, 3, 224, 224]));
         assert_eq!(info.outputs[0], tensor("logits", &[-1, 1000]));
-        assert_eq!(info.outputs[0].declared(), vec![-1, 1000]);
+        assert_eq!(info.outputs[0].declared(true), vec![-1, 1000]);
         assert_eq!(
             info.inputs[0].item,
             vec![
@@ -144,6 +151,6 @@ mod tests {
 
     #[test]
     fn fails_on_a_missing_file() {
-        assert!(read_model_info("/nonexistent/model.onnx").is_err());
+        assert!(read_model_info("/nonexistent/model.onnx", true).is_err());
     }
 }

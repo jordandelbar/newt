@@ -191,7 +191,7 @@ mod tests {
     fn tract_backend_batches_like_single_images_and_survives_bad_input() {
         let mut instance = TractInstance::load(
             MODEL_PATH,
-            crate::onnx::read_model_info(MODEL_PATH).unwrap(),
+            crate::onnx::read_model_info(MODEL_PATH, true).unwrap(),
         )
         .expect("model setup failed");
         let first = vec![0.0; IMAGE];
