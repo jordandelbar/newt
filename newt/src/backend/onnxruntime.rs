@@ -11,6 +11,15 @@ fn environment() -> ort::Result<ort::environment::Environment> {
         .map_err(ort::Error::new)
 }
 
+#[cfg(feature = "ort-cuda")]
+fn arena_strategy(info: &ModelInfo) -> ort::ep::ArenaExtendStrategy {
+    if info.has_dynamic_item_dims() {
+        ort::ep::ArenaExtendStrategy::NextPowerOfTwo
+    } else {
+        ort::ep::ArenaExtendStrategy::SameAsRequested
+    }
+}
+
 pub struct OrtInstance {
     session: ort::session::Session,
     info: ModelInfo,
@@ -25,7 +34,7 @@ impl OrtInstance {
         {
             builder = builder.with_execution_providers([ort::ep::CUDA::default()
                 .with_tf32(false) // TODO: reevaluate -> ampere gets slower but keep f32 precision
-                .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
+                .with_arena_extend_strategy(arena_strategy(&info))
                 .build()
                 .error_on_failure()])?;
         }
@@ -121,6 +130,30 @@ impl RunBatch for OrtInstance {
 mod tests {
     use super::*;
     use crate::tensor::{resnet_tensors, tensors};
+
+    #[cfg(feature = "ort-cuda")]
+    mod arena {
+        use super::*;
+        use ort::ep::ArenaExtendStrategy;
+
+        #[test]
+        fn fixed_models_get_exactly_the_requested_blocks() {
+            assert!(matches!(
+                arena_strategy(&ModelInfo::resnet()),
+                ArenaExtendStrategy::SameAsRequested
+            ));
+        }
+
+        #[test]
+        fn dynamic_models_grow_the_arena_by_powers_of_two() {
+            let mut info = ModelInfo::resnet();
+            info.inputs[0].item[1] = crate::tensor::Dim::Any;
+            assert!(matches!(
+                arena_strategy(&info),
+                ArenaExtendStrategy::NextPowerOfTwo
+            ));
+        }
+    }
 
     mod real_model {
         use super::*;
