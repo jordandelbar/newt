@@ -158,6 +158,19 @@ fn check_input(
         )));
     }
     let shape = Shape::new(request.iter().map(|&dim| dim as usize).collect());
+    if shape
+        .dims()
+        .iter()
+        .try_fold(expected.datatype.size(), |bytes, &dim| {
+            bytes.checked_mul(dim)
+        })
+        .is_none()
+    {
+        return Err(bad(format!(
+            "input '{name}' for model '{model}' has shape {}, which is too large",
+            dims(request)
+        )));
+    }
     if !expected.admits(&shape) {
         if let Some(out) = expected.out_of_profile(&shape) {
             return Err(bad(format!(
@@ -398,6 +411,19 @@ mod tests {
             bad_request(check_input("m", &spec(pattern), "FP32", shape)),
             format!(
                 "input 'x' for model 'm' has a negative dimension in shape {}",
+                dims(shape)
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::element_count_wraps(&[1, 3, 1 << 62, 4])]
+    #[case::byte_size_wraps(&[1, 3, 1 << 62, 1])]
+    fn rejects_a_shape_whose_size_overflows(#[case] shape: &[i64]) {
+        assert_eq!(
+            bad_request(check_input("m", &spec(&[-1, 3, -1, -1]), "FP32", shape)),
+            format!(
+                "input 'x' for model 'm' has shape {}, which is too large",
                 dims(shape)
             )
         );
