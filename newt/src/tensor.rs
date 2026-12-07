@@ -210,10 +210,6 @@ impl Tensor {
         &self.shape
     }
 
-    pub(crate) fn batch_size(&self) -> usize {
-        self.shape.batch()
-    }
-
     pub(crate) fn datatype(&self) -> DataType {
         self.datatype
     }
@@ -241,20 +237,11 @@ pub struct Shape(Vec<usize>);
 
 impl Shape {
     pub fn new(dims: Vec<usize>) -> Self {
-        assert!(!dims.is_empty(), "a shape needs a batch dimension");
         Self(dims)
     }
 
     pub fn dims(&self) -> &[usize] {
         &self.0
-    }
-
-    pub fn batch(&self) -> usize {
-        self.0[0]
-    }
-
-    pub fn item(&self) -> &[usize] {
-        &self.0[1..]
     }
 
     pub fn element_count(&self) -> usize {
@@ -382,7 +369,7 @@ mod tests {
     #[test]
     fn batch_size_is_the_first_dimension() {
         let tensor = Tensor::from_f32(&[0.0; 6], vec![3, 2]);
-        assert_eq!(tensor.batch_size(), 3);
+        assert_eq!(tensor.shape().dims()[0], 3);
     }
 
     fn round_trips<T: Element + PartialEq + std::fmt::Debug>(values: &[T]) {
@@ -448,28 +435,13 @@ mod tests {
     }
 
     #[test]
-    fn shape_splits_batch_and_item_dims() {
-        let shape = Shape::new(vec![2, 3, 4]);
-        assert_eq!(shape.batch(), 2);
-        assert_eq!(shape.item(), &[3, 4]);
-        assert_eq!(shape.element_count(), 24);
-    }
-
-    #[test]
-    fn shape_with_only_a_batch_dim_has_no_item_dims() {
-        let shape = Shape::new(vec![4]);
-        assert_eq!(shape.item(), &[] as &[usize]);
-        assert_eq!(shape.element_count(), 4);
+    fn shape_holds_the_product_of_its_dims() {
+        assert_eq!(Shape::new(vec![2, 3, 4]).element_count(), 24);
+        assert_eq!(Shape::new(vec![4]).element_count(), 4);
     }
 
     #[test]
     fn shape_with_a_zero_dim_holds_no_elements() {
         assert_eq!(Shape::new(vec![1, 3, 0, 5]).element_count(), 0);
-    }
-
-    #[test]
-    #[should_panic(expected = "batch dimension")]
-    fn shape_without_a_batch_dim_is_refused() {
-        Shape::new(vec![]);
     }
 }

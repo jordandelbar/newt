@@ -209,6 +209,21 @@ pub fn onnx_doubling_model(features: usize) -> Vec<u8> {
 
 /// `doubled = x + x` with `x` and `doubled` of exactly `shape`.
 pub fn onnx_doubling_model_shaped(shape: &[i64]) -> Vec<u8> {
+    one_node_model("Add", &["x", "x"], "doubled", shape, shape)
+}
+
+/// `transposed = xᵀ`: its output shape is unrelated to its input's first dimension.
+pub fn onnx_transposing_model(input: &[i64], output: &[i64]) -> Vec<u8> {
+    one_node_model("Transpose", &["x"], "transposed", input, output)
+}
+
+fn one_node_model(
+    op: &str,
+    node_inputs: &[&str],
+    output: &str,
+    input_shape: &[i64],
+    output_shape: &[i64],
+) -> Vec<u8> {
     pb::ModelProto {
         ir_version: Some(8),
         opset_import: vec![pb::OperatorSetIdProto {
@@ -216,15 +231,15 @@ pub fn onnx_doubling_model_shaped(shape: &[i64]) -> Vec<u8> {
             version: Some(13),
         }],
         graph: Some(pb::GraphProto {
-            name: Some("doubling".to_string()),
+            name: Some(op.to_lowercase()),
             node: vec![pb::NodeProto {
-                input: vec!["x".to_string(), "x".to_string()],
-                output: vec!["doubled".to_string()],
-                op_type: Some("Add".to_string()),
+                input: node_inputs.iter().map(|name| name.to_string()).collect(),
+                output: vec![output.to_string()],
+                op_type: Some(op.to_string()),
                 ..Default::default()
             }],
-            input: vec![shaped("x", shape)],
-            output: vec![shaped("doubled", shape)],
+            input: vec![shaped("x", input_shape)],
+            output: vec![shaped(output, output_shape)],
             ..Default::default()
         }),
         ..Default::default()

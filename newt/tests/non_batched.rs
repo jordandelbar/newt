@@ -2,21 +2,36 @@
 
 mod common;
 
-use common::{fresh_repo, http, model_dir, onnx_doubling_model_shaped, start};
+use common::{
+    fresh_repo, http, model_dir, onnx_doubling_model_shaped, onnx_transposing_model, start,
+};
 use rstest::rstest;
 use serde_json::{Value, json};
 
 const CONFIG: &str = "platform: \"onnxruntime_onnx\"\nmax_batch_size: 0\n";
 
-fn repo(name: &str, shape: &[i64], config: &str) -> std::path::PathBuf {
-    let repo = fresh_repo("non_batched_repos", &format!("{name}{shape:?}"));
-    let version = model_dir(&repo, "m", config);
-    std::fs::write(
-        version.join("model.onnx"),
-        onnx_doubling_model_shaped(shape),
+/// Listing both `input` and `output` turns off Triton's max_batch_size auto-complete.
+fn listed(input: &[i64], output: (&str, &[i64]), extra: &str) -> String {
+    format!(
+        "{CONFIG}input [ {{ name: \"x\" data_type: TYPE_FP32 dims: {input:?} }} ]\n\
+         output [ {{ name: \"{}\" data_type: TYPE_FP32 dims: {:?} }} ]\n{extra}",
+        output.0, output.1
     )
-    .unwrap();
+}
+
+fn repo_with(name: &str, model: Vec<u8>, config: &str) -> std::path::PathBuf {
+    let repo = fresh_repo("non_batched_repos", name);
+    let version = model_dir(&repo, "m", config);
+    std::fs::write(version.join("model.onnx"), model).unwrap();
     repo
+}
+
+fn repo(name: &str, shape: &[i64]) -> std::path::PathBuf {
+    repo_with(
+        &format!("{name}{shape:?}"),
+        onnx_doubling_model_shaped(shape),
+        &listed(shape, ("doubled", shape), ""),
+    )
 }
 
 fn body(shape: &[usize]) -> String {
@@ -42,7 +57,7 @@ fn doubled(shape: &[usize]) -> Value {
 #[case::fully_dynamic(&[-1, 3, -1])]
 #[tokio::test(flavor = "multi_thread")]
 async fn metadata_reports_the_shapes_as_written(#[case] shape: &[i64]) {
-    let server = start(repo("metadata", shape, CONFIG), true).await.unwrap();
+    let server = start(repo("metadata", shape), true).await.unwrap();
 
     let (status, body) = http(&server, "GET", "/v2/models/m", "").await;
 
@@ -63,7 +78,7 @@ async fn a_request_of_the_full_shape_gets_the_whole_output(
     #[case] model: &[i64],
     #[case] request: &[usize],
 ) {
-    let server = start(repo(&format!("infer{request:?}"), model, CONFIG), true)
+    let server = start(repo(&format!("infer{request:?}"), model), true)
         .await
         .unwrap();
 
@@ -73,6 +88,36 @@ async fn a_request_of_the_full_shape_gets_the_whole_output(
     let response: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(response["outputs"][0]["shape"], json!(request));
     assert_eq!(response["outputs"][0]["data"], doubled(request));
+    server.shutdown().await;
+}
+
+#[rstest]
+#[case::fixed(&[2, 4], &[4, 2], &[2, 4])]
+#[case::dynamic_first_dim(&[-1, 4], &[4, -1], &[3, 4])]
+#[case::single_row(&[-1, 4], &[4, -1], &[1, 4])]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_output_shape_does_not_have_to_follow_the_first_input_dim(
+    #[case] model_input: &[i64],
+    #[case] model_output: &[i64],
+    #[case] request: &[usize],
+) {
+    let repo = repo_with(
+        &format!("transpose{request:?}{model_input:?}"),
+        onnx_transposing_model(model_input, model_output),
+        &listed(model_input, ("transposed", model_output), ""),
+    );
+    let server = start(repo, true).await.unwrap();
+
+    let (status, body) = http(&server, "POST", "/v2/models/m/infer", &body(request)).await;
+
+    assert_eq!(status, 200, "{body}");
+    let (rows, columns) = (request[0], request[1]);
+    let transposed: Vec<f32> = (0..columns)
+        .flat_map(|column| (0..rows).map(move |row| (row * columns + column) as f32))
+        .collect();
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["outputs"][0]["shape"], json!([columns, rows]));
+    assert_eq!(response["outputs"][0]["data"], json!(transposed));
     server.shutdown().await;
 }
 
@@ -87,7 +132,7 @@ async fn a_request_of_another_shape_gets_tritons_message(
     #[case] expected: &str,
     #[case] got: &str,
 ) {
-    let server = start(repo(&format!("mismatch{request:?}"), model, CONFIG), true)
+    let server = start(repo(&format!("mismatch{request:?}"), model), true)
         .await
         .unwrap();
 
@@ -102,11 +147,17 @@ async fn a_request_of_another_shape_gets_tritons_message(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_sent_together_are_never_merged() {
-    let config = "platform: \"onnxruntime_onnx\"\nmax_batch_size: 0\n\
-                  dynamic_batching { max_queue_delay_microseconds: 50000 }\n";
-    let server = start(repo("never_merged", &[-1, 4], config), true)
-        .await
-        .unwrap();
+    let config = listed(
+        &[-1, 4],
+        ("doubled", &[-1, 4]),
+        "dynamic_batching { max_queue_delay_microseconds: 50000 }\n",
+    );
+    let repo = repo_with(
+        "never_merged",
+        onnx_doubling_model_shaped(&[-1, 4]),
+        &config,
+    );
+    let server = start(repo, true).await.unwrap();
 
     let (body_two, body_three) = (body(&[2, 4]), body(&[3, 4]));
     let (two, three) = tokio::join!(
@@ -125,10 +176,61 @@ async fn requests_sent_together_are_never_merged() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scalar_input_is_refused_at_load() {
-    let error = start(repo("scalar", &[], CONFIG), true)
+    let error = start(
+        repo_with("scalar", onnx_doubling_model_shaped(&[]), CONFIG),
+        true,
+    )
+    .await
+    .err()
+    .expect("a rank 0 model must not load");
+
+    assert!(error.contains("failed to load"), "{error}");
+}
+
+#[rstest]
+#[case::zero("max_batch_size: 0\n")]
+#[case::absent("")]
+#[case::only_inputs_listed(
+    "max_batch_size: 0\ninput [ { name: \"x\" data_type: TYPE_FP32 dims: [-1, 4] } ]\n"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batchable_model_without_listed_inputs_and_outputs_batches_up_to_four(
+    #[case] config: &str,
+) {
+    let config = format!("platform: \"onnxruntime_onnx\"\n{config}");
+    let repo = repo_with(
+        &format!("autocomplete{}", config.len()),
+        onnx_doubling_model_shaped(&[-1, 4]),
+        &config,
+    );
+    let server = start(repo, true).await.unwrap();
+
+    let four = http(&server, "POST", "/v2/models/m/infer", &body(&[4, 4])).await;
+    let five = http(&server, "POST", "/v2/models/m/infer", &body(&[5, 4])).await;
+
+    assert_eq!(four.0, 200, "{}", four.1);
+    assert_eq!(five.0, 400, "{}", five.1);
+    assert!(
+        five.1
+            .contains("inference request batch-size must be <= 4 for 'm'"),
+        "{}",
+        five.1
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_cannot_batch_is_refused_when_the_config_asks_for_batching() {
+    let repo = repo_with(
+        "cannot_batch",
+        onnx_transposing_model(&[-1, 4], &[4, -1]),
+        "platform: \"onnxruntime_onnx\"\nmax_batch_size: 8\n",
+    );
+
+    let error = start(repo, true)
         .await
         .err()
-        .expect("a rank 0 model must not load");
+        .expect("a model without a batch dimension on every output must not load");
 
     assert!(error.contains("failed to load"), "{error}");
 }

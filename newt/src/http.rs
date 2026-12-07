@@ -527,7 +527,7 @@ mod tests {
             let (expected, reply) = (pixels.clone(), probs.clone());
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensors[0].batch_size(), 2);
+                assert_eq!(job.tensors[0].shape().dims()[0], 2);
                 assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput {
@@ -860,7 +860,7 @@ mod tests {
             let (expected, reply) = (pixels.clone(), probs.clone());
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensors[0].batch_size(), 2);
+                assert_eq!(job.tensors[0].shape().dims()[0], 2);
                 assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput {

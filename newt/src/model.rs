@@ -5,7 +5,7 @@ use crate::engine::Job;
 use crate::engine::{Error, InferError, JobQueue, batcher, gpu_worker};
 use crate::grpc::proto::{ModelConfig, ModelQueuePolicy, model_config::SchedulingChoice};
 use crate::repository::ModelEntry;
-use crate::tensor::{DataType, Dim, Shape};
+use crate::tensor::{DataType, Dim};
 
 pub struct Pipeline {
     batcher: std::thread::JoinHandle<()>,
@@ -31,7 +31,6 @@ pub struct Model {
     pub info: std::sync::Arc<std::sync::OnceLock<Result<ModelInfo, String>>>,
     pub version: u64,
     pub platform: String,
-    pub max_batch: usize,
     pub timeout: Option<Duration>,
 }
 
@@ -49,7 +48,6 @@ impl Model {
 
     pub fn start(entry: ModelEntry) -> (Model, Pipeline) {
         let config = &entry.config;
-        let max_batch = config.max_batch_size.max(1) as usize;
         let delay = match &config.scheduling_choice {
             Some(SchedulingChoice::DynamicBatching(d)) => {
                 std::time::Duration::from_micros(d.max_queue_delay_microseconds)
@@ -61,6 +59,12 @@ impl Model {
         let (queue, job_rx) = JobQueue::new(queue_capacity(config));
         let (batch_tx, batch_rx) = tokio::sync::mpsc::channel(1);
         let (ready_tx, ready_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let info = std::sync::Arc::new(std::sync::OnceLock::<Result<ModelInfo, String>>::new());
+        let loaded = info.clone();
+        let max_batch = move || match loaded.get() {
+            Some(Ok(info)) => info.max_batch,
+            _ => 1,
+        };
         let batcher =
             std::thread::spawn(move || batcher(job_rx, ready_rx, batch_tx, delay, max_batch));
         let timeout = request_timeout(config);
@@ -68,10 +72,9 @@ impl Model {
         let model = Model {
             name: config.name.clone(),
             queue,
-            info: std::sync::Arc::new(std::sync::OnceLock::new()),
+            info,
             version: entry.version,
             platform: config.platform.clone(),
-            max_batch,
             timeout,
         };
         let batch_rx = std::sync::Arc::new(std::sync::Mutex::new(batch_rx));
@@ -164,26 +167,26 @@ impl TensorInfo {
         })
     }
 
-    pub fn admits(&self, shape: &Shape) -> bool {
-        shape.item().len() == self.item.len()
+    pub fn admits(&self, item: &[usize]) -> bool {
+        item.len() == self.item.len()
             && self
                 .item
                 .iter()
-                .zip(shape.item())
+                .zip(item)
                 .all(|(dim, &size)| dim.admits(size))
     }
 
-    pub fn out_of_profile(&self, shape: &Shape) -> Option<OutOfProfile> {
-        if shape.item().len() != self.item.len() {
+    pub fn out_of_profile(&self, item: &[usize]) -> Option<OutOfProfile> {
+        if item.len() != self.item.len() {
             return None;
         }
         let mut first = None;
-        for (index, (dim, &size)) in self.item.iter().zip(shape.item()).enumerate() {
+        for (index, (dim, &size)) in self.item.iter().zip(item).enumerate() {
             match *dim {
                 _ if dim.admits(size) => {}
                 Dim::Bounded { min, max } => {
                     first.get_or_insert(OutOfProfile {
-                        dim: index + 1,
+                        dim: index,
                         size,
                         min,
                         max,
@@ -199,8 +202,8 @@ impl TensorInfo {
         for (index, dim) in self.item.iter_mut().enumerate() {
             if *dim == Dim::Any {
                 *dim = Dim::Bounded {
-                    min: min[index + 1] as usize,
-                    max: max[index + 1] as usize,
+                    min: min[index] as usize,
+                    max: max[index] as usize,
                 };
             }
         }
@@ -232,6 +235,16 @@ pub struct ModelInfo {
     pub inputs: Vec<TensorInfo>,
     pub outputs: Vec<TensorInfo>,
     pub batched: bool,
+    pub max_batch: usize,
+}
+
+// TODO: to make configurable with default
+pub const AUTOFILLED_MAX_BATCH: usize = 4;
+
+pub struct DeclaredTensor {
+    pub name: String,
+    pub datatype: DataType,
+    pub dims: Vec<i64>,
 }
 
 impl ModelInfo {
@@ -246,6 +259,46 @@ impl ModelInfo {
             inputs,
             outputs,
             batched: true,
+            max_batch: 1,
+        })
+    }
+
+    pub fn from_model(
+        inputs: Vec<DeclaredTensor>,
+        outputs: Vec<DeclaredTensor>,
+        config: &ModelConfig,
+        autofill: usize,
+    ) -> Result<Self, Error> {
+        let listed = !config.input.is_empty() && !config.output.is_empty();
+        let batchable = inputs
+            .iter()
+            .chain(&outputs)
+            .all(|tensor| tensor.dims.first() == Some(&-1));
+        let max_batch = match config.max_batch_size {
+            0 if batchable && !listed => {
+                tracing::warn!(
+                    model = %config.name,
+                    max_batch_size = autofill,
+                    "autofilled max_batch_size since the model supports batching and the config sets none"
+                );
+                autofill
+            }
+            size => usize::try_from(size).map_err(|_| "max_batch_size must not be negative")?,
+        };
+        let batched = max_batch > 0;
+        let build = |tensor: DeclaredTensor| {
+            if batched {
+                TensorInfo::new(tensor.name, tensor.datatype, &tensor.dims)
+            } else {
+                TensorInfo::unbatched(tensor.name, tensor.datatype, &tensor.dims)
+            }
+        };
+        let inputs = inputs.into_iter().map(build).collect::<Result<_, _>>()?;
+        let outputs = outputs.into_iter().map(build).collect::<Result<_, _>>()?;
+        Ok(Self {
+            batched,
+            max_batch: max_batch.max(1),
+            ..Self::from_lists(inputs, outputs)?
         })
     }
 
@@ -293,7 +346,6 @@ impl Model {
             info: std::sync::Arc::new(info),
             version: 1,
             platform: "onnxruntime_onnx".to_string(),
-            max_batch: 8,
             timeout: Some(Duration::from_millis(500)),
         };
         (model, jobs)
@@ -360,6 +412,14 @@ fn parked_job() -> Job {
     }
 }
 
+#[cfg(all(test, any(feature = "ort", feature = "tract")))]
+pub(crate) fn batched_config(max_batch_size: i32) -> ModelConfig {
+    ModelConfig {
+        max_batch_size,
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 impl ModelInfo {
     pub(crate) fn resnet() -> Self {
@@ -368,6 +428,7 @@ impl ModelInfo {
         };
         ModelInfo {
             batched: true,
+            max_batch: 8,
             inputs: vec![tensor("image", &[-1, 3, 224, 224])],
             outputs: vec![tensor("logits", &[-1, 1000])],
         }
@@ -380,6 +441,7 @@ impl ModelInfo {
         };
         ModelInfo {
             batched: true,
+            max_batch: 8,
             inputs: vec![tensor("image", &[-1, 3, 224, 224])],
             outputs: vec![
                 tensor("logits", &[-1, 1000]),
@@ -395,6 +457,7 @@ impl ModelInfo {
         };
         ModelInfo {
             batched: true,
+            max_batch: 8,
             inputs: vec![
                 tensor("ids", DataType::Int64, &[-1, 4]),
                 tensor("scale", DataType::Fp32, &[-1, 1]),
@@ -409,6 +472,7 @@ impl ModelInfo {
         };
         ModelInfo {
             batched: true,
+            max_batch: 8,
             inputs: vec![tensor("pixels", &[-1, 784])],
             outputs: vec![tensor("probs", &[-1, 10])],
         }
@@ -419,7 +483,7 @@ impl ModelInfo {
 mod tests {
     mod tensor_info {
         use crate::model::TensorInfo;
-        use crate::tensor::{DataType, Dim, Shape};
+        use crate::tensor::{DataType, Dim};
         use rstest::rstest;
 
         fn declared(dims: &[i64]) -> TensorInfo {
@@ -473,7 +537,7 @@ mod tests {
         #[case::fewer_dims(vec![1, 3], false)]
         #[case::more_dims(vec![1, 3, 4, 1], false)]
         fn admits_a_shape_with_the_same_fixed_dims(#[case] dims: Vec<usize>, #[case] fits: bool) {
-            assert_eq!(declared(&[-1, 3, 4]).admits(&Shape::new(dims)), fits);
+            assert_eq!(declared(&[-1, 3, 4]).admits(&dims[1..]), fits);
         }
 
         #[rstest]
@@ -482,7 +546,7 @@ mod tests {
         #[case::fixed_dim_differs(vec![1, 7, 5], false)]
         fn admits_any_size_where_the_dim_is_any(#[case] dims: Vec<usize>, #[case] fits: bool) {
             let info = with_item(vec![Dim::Any, Dim::Fixed(4)]);
-            assert_eq!(info.admits(&Shape::new(dims)), fits);
+            assert_eq!(info.admits(&dims[1..]), fits);
         }
 
         #[rstest]
@@ -497,12 +561,12 @@ mod tests {
             #[case] fits: bool,
         ) {
             let info = with_item(vec![Dim::Bounded { min: 16, max: 256 }]);
-            assert_eq!(info.admits(&Shape::new(dims)), fits);
+            assert_eq!(info.admits(&dims[1..]), fits);
         }
 
         #[test]
         fn bounded_by_turns_each_any_dim_into_its_profile_range() {
-            let info = declared(&[-1, 3, -1, -1]).bounded_by(&[1, 3, 16, 32], &[8, 3, 256, 512]);
+            let info = declared(&[-1, 3, -1, -1]).bounded_by(&[3, 16, 32], &[3, 256, 512]);
 
             assert_eq!(
                 info.item,
@@ -540,6 +604,7 @@ mod tests {
         fn a_dynamic_input_dim_is_dynamic() {
             let info = ModelInfo {
                 batched: true,
+                max_batch: 1,
                 inputs: vec![tensor("image", &[-1, 3, -1, -1])],
                 outputs: vec![tensor("logits", &[-1, 1000])],
             };
@@ -550,6 +615,7 @@ mod tests {
         fn a_dynamic_output_dim_alone_is_dynamic() {
             let info = ModelInfo {
                 batched: true,
+                max_batch: 1,
                 inputs: vec![tensor("image", &[-1, 3, 640, 640])],
                 outputs: vec![tensor("boxes", &[-1, -1, 4])],
             };
@@ -583,6 +649,7 @@ mod tests {
                 info.unwrap(),
                 ModelInfo {
                     batched: true,
+                    max_batch: 1,
                     inputs: vec![input],
                     outputs: vec![output]
                 }
@@ -603,6 +670,7 @@ mod tests {
                 info,
                 ModelInfo {
                     batched: true,
+                    max_batch: 1,
                     inputs: vec![input],
                     outputs
                 }
@@ -621,7 +689,8 @@ mod tests {
                 ModelInfo {
                     inputs,
                     outputs,
-                    batched: true
+                    batched: true,
+                    max_batch: 1,
                 }
             );
         }

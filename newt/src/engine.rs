@@ -112,7 +112,7 @@ impl Job {
         self.tensors
             .iter()
             .zip(&other.tensors)
-            .all(|(mine, theirs)| mine.shape().item() == theirs.shape().item())
+            .all(|(mine, theirs)| mine.shape().dims().get(1..) == theirs.shape().dims().get(1..))
     }
 }
 
@@ -264,14 +264,14 @@ pub fn batcher(
     mut ready_rx: mpsc::Receiver<()>,
     batch_tx: mpsc::Sender<Batch>,
     delay: std::time::Duration,
-    max_batch: usize,
+    max_batch: impl FnOnce() -> usize,
 ) {
-    let mut pending = PendingBatches::new(delay, max_batch);
+    if ready_rx.blocking_recv().is_none() {
+        return;
+    }
+    let mut pending = PendingBatches::new(delay, max_batch());
 
     loop {
-        if ready_rx.blocking_recv().is_none() {
-            return;
-        };
         if pending.is_empty() {
             match job_rx.blocking_recv() {
                 Some(job) => pending.add_job(job),
@@ -289,6 +289,9 @@ pub fn batcher(
         };
 
         if batch_tx.blocking_send(pending.take(next)).is_err() {
+            return;
+        }
+        if ready_rx.blocking_recv().is_none() {
             return;
         };
     }
@@ -372,6 +375,7 @@ fn start(
         .map(|_| Vec::with_capacity(batch.len()))
         .collect();
     let mut replies = Vec::with_capacity(batch.len());
+    let job_rows: Vec<usize> = batch.iter().map(|job| job.batch_size).collect();
     for job in batch {
         for (input, tensor) in inputs.iter_mut().zip(job.tensors) {
             input.push(tensor);
@@ -379,7 +383,7 @@ fn start(
         replies.push(job.reply);
     }
     let started = std::time::Instant::now();
-    match instance.submit(inputs) {
+    match instance.submit(inputs, job_rows) {
         Ok(()) => in_flight.push_back(InFlight {
             replies,
             started,
@@ -538,7 +542,7 @@ mod tests {
         super::gpu_worker(
             std::sync::Arc::new(std::sync::Mutex::new(input)),
             ready,
-            crate::backend::Immediate::new(|inputs: Vec<Vec<Tensor>>| {
+            crate::backend::Immediate::new(|inputs: Vec<Vec<Tensor>>, _rows: &[usize]| {
                 let inputs = only(inputs);
                 std::thread::sleep(std::time::Duration::from_millis(
                     10 + 10 * inputs.len() as u64,
@@ -567,7 +571,7 @@ mod tests {
             let (ready_tx, ready_rx) = mpsc::channel(1);
             let readiness = tokio::spawn(async move { while ready_tx.send(()).await.is_ok() {} });
             tokio::task::spawn_blocking(move || {
-                server_batcher(input, ready_rx, output, delay, size)
+                server_batcher(input, ready_rx, output, delay, move || size)
             })
             .await
             .unwrap();
@@ -588,7 +592,7 @@ mod tests {
                 let (ready, signals) = mpsc::channel(1);
                 let (output, batches) = mpsc::channel(1);
                 let task = tokio::task::spawn_blocking(move || {
-                    server_batcher(input, signals, output, delay, size)
+                    server_batcher(input, signals, output, delay, move || size)
                 });
                 Self {
                     jobs,
@@ -782,7 +786,7 @@ mod tests {
                     sizes.push(
                         batch
                             .iter()
-                            .map(|job| job.tensors[0].batch_size())
+                            .map(|job| job.tensors[0].shape().dims()[0])
                             .collect(),
                     );
                 }
@@ -825,7 +829,7 @@ mod tests {
             let batch = timeout(LIMIT, batches.recv()).await.unwrap().unwrap();
 
             assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].tensors[0].batch_size(), 8);
+            assert_eq!(batch[0].tensors[0].shape().dims()[0], 8);
             drop(tx);
             timeout(LIMIT, task).await.unwrap().unwrap();
         }
@@ -871,7 +875,7 @@ mod tests {
         fn item_dims_of(batch: &[Job]) -> Vec<Vec<usize>> {
             batch
                 .iter()
-                .map(|job| job.tensors[0].shape().item().to_vec())
+                .map(|job| job.tensors[0].shape().dims()[1..].to_vec())
                 .collect()
         }
 
@@ -1137,7 +1141,11 @@ mod tests {
         }
 
         impl RunBatch for Counting {
-            fn run(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, String> {
+            fn run(
+                &mut self,
+                inputs: Vec<Vec<Tensor>>,
+                _rows: &[usize],
+            ) -> Result<Vec<InferenceOutput>, String> {
                 let inputs = only(inputs);
                 self.calls += 1;
                 let add = self.calls as f32;
@@ -1388,7 +1396,7 @@ mod tests {
                 gpu_worker(
                     std::sync::Arc::new(std::sync::Mutex::new(input)),
                     ready,
-                    Immediate::new(|inputs: Vec<Vec<Tensor>>| {
+                    Immediate::new(|inputs: Vec<Vec<Tensor>>, _rows: &[usize]| {
                         let inputs = only(inputs);
                         calls += 1;
                         if calls == 1 {
@@ -1492,7 +1500,7 @@ mod tests {
             let batcher_dispatch = dispatch.clone();
             let task = tokio::task::spawn_blocking(move || {
                 let _guard = tracing::dispatcher::set_default(&batcher_dispatch);
-                batcher(input, signals, output, Duration::ZERO, 1)
+                batcher(input, signals, output, Duration::ZERO, || 1)
             });
             let worker = std::thread::spawn(move || {
                 let _guard = tracing::dispatcher::set_default(&dispatch);
@@ -1541,7 +1549,7 @@ mod tests {
             }
             drop(jobs);
             let task = tokio::task::spawn_blocking(move || {
-                batcher(input, signals, output, Duration::from_millis(10), 3)
+                batcher(input, signals, output, Duration::from_millis(10), || 3)
             });
             let worker = std::thread::spawn(move || fake_gpu_worker(batches, ready));
             for (value, reply) in replies {
@@ -1564,7 +1572,7 @@ mod tests {
             jobs.try_send(request).unwrap();
             drop(jobs);
             let task = tokio::task::spawn_blocking(move || {
-                batcher(input, signals, output, Duration::from_millis(10), 1)
+                batcher(input, signals, output, Duration::from_millis(10), || 1)
             });
             // No worker exists yet, so the job stays in the front queue past its deadline.
             sleep(Duration::from_millis(100)).await;
@@ -1607,7 +1615,7 @@ mod tests {
             drop(jobs);
             // A long collection delay ensures closure, not a timer, flushes the tail.
             let task = tokio::task::spawn_blocking(move || {
-                batcher(input, signals, output, Duration::from_secs(30), 3)
+                batcher(input, signals, output, Duration::from_secs(30), || 3)
             });
             let worker = std::thread::spawn(move || fake_gpu_worker(batches, ready));
 

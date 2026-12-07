@@ -1,6 +1,7 @@
-use super::{ModelInstance, split_outputs};
+use super::{ModelInstance, split_outputs, stacked_dims};
 use crate::engine::{Error, InferenceOutput};
-use crate::model::{ModelInfo, TensorInfo};
+use crate::grpc::proto::ModelConfig;
+use crate::model::{AUTOFILLED_MAX_BATCH, DeclaredTensor, ModelInfo};
 use crate::tensor::{DataType, Shape, Tensor};
 use bytes::Bytes;
 
@@ -49,24 +50,37 @@ pub struct TensorrtInstance {
 }
 
 impl TensorrtInstance {
-    pub fn load(engine_path: &str) -> Result<Self, Error> {
+    pub fn load(engine_path: &str, config: &ModelConfig) -> Result<Self, Error> {
         let bytes = std::fs::read(engine_path).map_err(|e| e.to_string())?;
         let engine = ffi::load_engine(&bytes).map_err(|e| explain_load_error(e.what()))?;
+        let max_batch = ffi::max_batch(&engine) as usize;
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
+        let mut profiles = Vec::new();
         for index in 0..ffi::io_tensor_count(&engine) {
             let desc = ffi::tensor_desc(&engine, index).map_err(|e| e.to_string())?;
             let datatype = DataType::parse(&desc.datatype)
                 .ok_or_else(|| format!("{}: unsupported datatype {}", desc.name, desc.datatype))?;
-            let tensor = TensorInfo::new(desc.name, datatype, &desc.shape)?;
+            let tensor = DeclaredTensor {
+                name: desc.name,
+                datatype,
+                dims: desc.shape,
+            };
             if desc.is_input {
-                inputs.push(tensor.bounded_by(&desc.min, &desc.max))
+                inputs.push(tensor);
+                profiles.push((desc.min, desc.max));
             } else {
-                outputs.push(tensor)
+                outputs.push(tensor);
             }
         }
-        let info = ModelInfo::from_lists(inputs, outputs)?;
-        let max_batch = ffi::max_batch(&engine) as usize;
+        let mut info =
+            ModelInfo::from_model(inputs, outputs, config, AUTOFILLED_MAX_BATCH.min(max_batch))?;
+        let batch_dims = usize::from(info.batched);
+        for (input, (min, max)) in info.inputs.iter_mut().zip(profiles) {
+            *input = input
+                .clone()
+                .bounded_by(&min[batch_dims..], &max[batch_dims..]);
+        }
         Ok(Self {
             engine,
             info,
@@ -82,7 +96,7 @@ impl TensorrtInstance {
 }
 
 impl ModelInstance for TensorrtInstance {
-    fn submit(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<(), Error> {
+    fn submit(&mut self, inputs: Vec<Vec<Tensor>>, rows: Vec<usize>) -> Result<(), Error> {
         if self.in_flight.len() == SLOTS as usize {
             return Err("both slots are in use".to_string());
         }
@@ -93,24 +107,14 @@ impl ModelInstance for TensorrtInstance {
                 inputs.len()
             ));
         }
-        let batch_sizes: Vec<usize> = inputs
-            .first()
-            .ok_or("batch has no inputs")?
-            .iter()
-            .map(|tensor| tensor.batch_size())
-            .collect();
-        let rows: usize = batch_sizes.iter().sum();
-        if rows == 0 || rows > self.max_batch {
-            return Err(format!("batch of {rows} does not fit the engine"));
+        let total: usize = rows.iter().sum();
+        if self.info.batched && (total == 0 || total > self.max_batch) {
+            return Err(format!("batch of {total} does not fit the engine"));
         }
         let slot = self.next_slot;
         for (index, tensors) in inputs.iter().enumerate() {
-            let item = tensors[0].shape().item();
-            if tensors.iter().any(|tensor| tensor.shape().item() != item) {
-                return Err("inputs have different item shapes".to_string());
-            }
-            let dims: Vec<i64> = std::iter::once(rows)
-                .chain(item.iter().copied())
+            let dims: Vec<i64> = stacked_dims(tensors)?
+                .into_iter()
                 .map(|dim| dim as i64)
                 .collect();
             ffi::set_input_shape(self.engine.pin_mut(), index, &dims).map_err(|e| e.to_string())?;
@@ -127,7 +131,7 @@ impl ModelInstance for TensorrtInstance {
             }
         }
         ffi::enqueue(self.engine.pin_mut(), slot).map_err(|e| e.to_string())?;
-        self.in_flight.push_back((slot, batch_sizes));
+        self.in_flight.push_back((slot, rows));
         self.next_slot = (slot + 1) % SLOTS;
         Ok(())
     }
@@ -162,6 +166,7 @@ impl ModelInstance for TensorrtInstance {
                 Bytes::copy_from_slice(data),
                 &shape,
                 &batch_sizes,
+                self.info.batched,
             )?) {
                 result.tensors.push(tensor);
             }
@@ -252,22 +257,30 @@ mod tests {
     }
 
     fn trt(precision: &str) -> TensorrtInstance {
-        TensorrtInstance::load(&format!("{ENGINES}/sm_75.{precision}.engine"))
-            .expect("engine load failed")
+        TensorrtInstance::load(
+            &format!("{ENGINES}/sm_75.{precision}.engine"),
+            &crate::model::batched_config(8),
+        )
+        .expect("engine load failed")
     }
 
     fn infer(
         instance: &mut TensorrtInstance,
         inputs: Vec<Tensor>,
     ) -> Result<Vec<InferenceOutput>, Error> {
-        instance.submit(vec![inputs])?;
+        let rows = inputs
+            .iter()
+            .map(|tensor| tensor.shape().dims()[0])
+            .collect();
+        instance.submit(vec![inputs], rows)?;
         instance.collect()
     }
 
     #[test]
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn model_facts_come_from_the_engine() {
-        let onnx = crate::onnx::read_model_info(MODEL_PATH, true).unwrap();
+        let onnx =
+            crate::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8)).unwrap();
         for precision in ["fp32", "fp16"] {
             assert_eq!(
                 trt(precision).info(),
@@ -278,10 +291,11 @@ mod tests {
     }
 
     fn reference() -> Vec<InferenceOutput> {
-        let info = crate::onnx::read_model_info(MODEL_PATH, true).unwrap();
+        let info =
+            crate::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8)).unwrap();
         OrtInstance::load(MODEL_PATH, info)
             .unwrap()
-            .run(vec![resnet_tensors(&images())])
+            .run(vec![resnet_tensors(&images())], &vec![1; images().len()])
             .unwrap()
     }
 
@@ -325,11 +339,11 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn errors_are_results_not_crashes() {
         assert!(
-            TensorrtInstance::load("/dev/null").is_err(),
+            TensorrtInstance::load("/dev/null", &crate::model::batched_config(8)).is_err(),
             "empty engine accepted"
         );
         assert!(
-            TensorrtInstance::load("/no/such/engine").is_err(),
+            TensorrtInstance::load("/no/such/engine", &crate::model::batched_config(8)).is_err(),
             "missing file accepted"
         );
 
@@ -377,7 +391,10 @@ mod tests {
         let mut instance = trt("fp32");
         let too_many = instance.max_batch().unwrap() + 1;
 
-        let refused = instance.submit(vec![resnet_tensors(&vec![vec![0.0; IMAGE]; too_many])]);
+        let refused = instance.submit(
+            vec![resnet_tensors(&vec![vec![0.0; IMAGE]; too_many])],
+            vec![1; too_many],
+        );
 
         assert_eq!(
             refused.unwrap_err(),
@@ -401,9 +418,14 @@ mod tests {
         let second_alone =
             infer(&mut instance, resnet_tensors(std::slice::from_ref(&second))).unwrap();
 
-        instance.submit(vec![resnet_tensors(&[first])]).unwrap();
-        instance.submit(vec![resnet_tensors(&[second])]).unwrap();
-        let third_while_both_slots_are_busy = instance.submit(vec![resnet_tensors(&[third])]);
+        instance
+            .submit(vec![resnet_tensors(&[first])], vec![1])
+            .unwrap();
+        instance
+            .submit(vec![resnet_tensors(&[second])], vec![1])
+            .unwrap();
+        let third_while_both_slots_are_busy =
+            instance.submit(vec![resnet_tensors(&[third])], vec![1]);
         let first_back = instance.collect().unwrap();
         let second_back = instance.collect().unwrap();
 
