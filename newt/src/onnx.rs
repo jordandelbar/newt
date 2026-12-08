@@ -1,5 +1,6 @@
 use crate::engine::Error;
-use crate::model::{ModelInfo, TensorInfo};
+use crate::grpc::proto::ModelConfig;
+use crate::model::{AUTOFILLED_MAX_BATCH, DeclaredTensor, ModelInfo};
 use crate::tensor::DataType;
 use pb::tensor_proto::DataType as Onnx;
 use prost::Message;
@@ -8,7 +9,7 @@ mod pb {
     tonic::include_proto!("onnx");
 }
 
-pub fn read_model_info(path: &str) -> Result<ModelInfo, Error> {
+pub fn read_model_info(path: &str, config: &ModelConfig) -> Result<ModelInfo, Error> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let model = pb::ModelProto::decode(bytes.as_slice()).map_err(|e| e.to_string())?;
     let graph = model.graph.ok_or("model has no graph")?;
@@ -21,14 +22,14 @@ pub fn read_model_info(path: &str) -> Result<ModelInfo, Error> {
         .input
         .iter()
         .filter(|v| !weights.contains(v.name.as_deref().unwrap_or("")))
-        .map(tensor_info)
+        .map(declared)
         .collect::<Result<Vec<_>, _>>()?;
     let outputs = graph
         .output
         .iter()
-        .map(tensor_info)
+        .map(declared)
         .collect::<Result<Vec<_>, _>>()?;
-    ModelInfo::from_lists(inputs, outputs)
+    ModelInfo::from_model(inputs, outputs, config, AUTOFILLED_MAX_BATCH)
 }
 
 fn datatype(elem_type: Option<i32>) -> Result<DataType, Error> {
@@ -53,7 +54,7 @@ fn datatype(elem_type: Option<i32>) -> Result<DataType, Error> {
     })
 }
 
-fn tensor_info(value: &pb::ValueInfoProto) -> Result<TensorInfo, Error> {
+fn declared(value: &pb::ValueInfoProto) -> Result<DeclaredTensor, Error> {
     let name = value.name.clone().unwrap_or_default();
     let Some(pb::type_proto::Value::TensorType(tensor)) =
         value.r#type.as_ref().and_then(|t| t.value.as_ref())
@@ -66,14 +67,18 @@ fn tensor_info(value: &pb::ValueInfoProto) -> Result<TensorInfo, Error> {
         .as_ref()
         .ok_or_else(|| format!("{name}: no shape"))?
         .dim;
-    let shape: Vec<i64> = dims
+    let dims: Vec<i64> = dims
         .iter()
         .map(|d| match &d.value {
             Some(pb::tensor_shape_proto::dimension::Value::DimValue(n)) => *n,
             _ => -1,
         })
         .collect();
-    TensorInfo::new(name, datatype, &shape)
+    Ok(DeclaredTensor {
+        name,
+        datatype,
+        dims,
+    })
 }
 
 #[cfg(test)]
@@ -89,13 +94,14 @@ mod tests {
     #[test]
     #[ignore = "requires the local ResNet model"]
     fn reads_the_signature_from_the_file() {
-        let info = read_model_info(MODEL_PATH).expect("model setup failed");
+        let info = read_model_info(MODEL_PATH, &crate::model::batched_config(8))
+            .expect("model setup failed");
         let tensor = |name: &str, shape: &[i64]| {
             TensorInfo::new(name.to_string(), crate::tensor::DataType::Fp32, shape).unwrap()
         };
         assert_eq!(info.inputs[0], tensor("image", &[-1, 3, 224, 224]));
         assert_eq!(info.outputs[0], tensor("logits", &[-1, 1000]));
-        assert_eq!(info.outputs[0].declared(), vec![-1, 1000]);
+        assert_eq!(info.outputs[0].declared(true), vec![-1, 1000]);
         assert_eq!(
             info.inputs[0].item,
             vec![
@@ -144,6 +150,8 @@ mod tests {
 
     #[test]
     fn fails_on_a_missing_file() {
-        assert!(read_model_info("/nonexistent/model.onnx").is_err());
+        assert!(
+            read_model_info("/nonexistent/model.onnx", &crate::model::batched_config(8)).is_err()
+        );
     }
 }

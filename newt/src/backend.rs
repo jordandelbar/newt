@@ -24,21 +24,32 @@ pub use tensorrt::TensorrtInstance;
 
 #[cfg(any(feature = "ort", feature = "tract"))]
 pub fn pack_inputs<T: Element>(inputs: Vec<Tensor>, buffer: &mut Vec<T>) -> Result<Shape, Error> {
-    if inputs.is_empty() {
-        return Err("inputs is empty".to_string());
-    }
-    let item = inputs[0].shape().item().to_vec();
-    if inputs.iter().any(|input| input.shape().item() != item) {
-        return Err("inputs have different item shapes".to_string());
-    }
-    let batch_size: usize = inputs.iter().map(|tensor| tensor.batch_size()).sum();
+    let dims = stacked_dims(&inputs)?;
     buffer.clear();
     for input in inputs {
         T::read(input.as_bytes(), buffer);
     }
-    let mut dims = vec![batch_size];
-    dims.extend(item);
     Ok(Shape::new(dims))
+}
+
+pub fn stacked_dims(tensors: &[Tensor]) -> Result<Vec<usize>, Error> {
+    let (&first, item) = tensors
+        .first()
+        .ok_or("inputs is empty")?
+        .shape()
+        .dims()
+        .split_first()
+        .ok_or("an input has no dimensions")?;
+    let mut stacked = first;
+    for tensor in &tensors[1..] {
+        match tensor.shape().dims().split_first() {
+            Some((&size, rest)) if rest == item => stacked += size,
+            _ => return Err("inputs have different item shapes".to_string()),
+        }
+    }
+    Ok(std::iter::once(stacked)
+        .chain(item.iter().copied())
+        .collect())
 }
 
 pub fn split_outputs(
@@ -46,14 +57,32 @@ pub fn split_outputs(
     batched_outputs: Bytes,
     output: &Shape,
     batch_sizes: &[usize],
+    batched: bool,
 ) -> Result<Vec<Tensor>, Error> {
+    if !batched {
+        if batch_sizes.len() != 1 {
+            return Err("a model without batching runs one request at a time".to_string());
+        }
+        if batched_outputs.len() != output.element_count() * datatype.size() {
+            return Err("buffer length is incorrect".to_string());
+        }
+        return Ok(vec![Tensor::from_bytes(
+            batched_outputs,
+            output.clone(),
+            datatype,
+        )]);
+    }
     if batch_sizes.is_empty() {
         return Err("batch size is zero".to_string());
     }
-    if output.batch() != batch_sizes.iter().sum::<usize>() {
+    let (&rows, item) = output
+        .dims()
+        .split_first()
+        .ok_or("output has no batch dimension")?;
+    if rows != batch_sizes.iter().sum::<usize>() {
         return Err("output batch is incorrect".to_string());
     }
-    let item_bytes = datatype.size() * output.item().iter().product::<usize>();
+    let item_bytes = datatype.size() * item.iter().product::<usize>();
     if batched_outputs.len() != batch_sizes.iter().sum::<usize>() * item_bytes {
         return Err("buffer length is incorrect".to_string());
     }
@@ -62,7 +91,7 @@ pub fn split_outputs(
     for &batch_size in batch_sizes {
         let length = batch_size * item_bytes;
         let mut dims = vec![batch_size];
-        dims.extend_from_slice(output.item());
+        dims.extend_from_slice(item);
         outputs.push(Tensor::from_bytes(
             batched_outputs.slice(offset..offset + length),
             Shape::new(dims),
@@ -75,7 +104,11 @@ pub fn split_outputs(
 
 #[cfg(any(feature = "ort", feature = "tract", test))]
 pub trait RunBatch {
-    fn run(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, Error>;
+    fn run(
+        &mut self,
+        inputs: Vec<Vec<Tensor>>,
+        rows: &[usize],
+    ) -> Result<Vec<InferenceOutput>, Error>;
 
     fn max_batch(&self) -> Option<usize> {
         None
@@ -85,16 +118,21 @@ pub trait RunBatch {
 #[cfg(any(feature = "ort", feature = "tract", test))]
 impl<F> RunBatch for F
 where
-    F: FnMut(Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, Error>,
+    F: FnMut(Vec<Vec<Tensor>>, &[usize]) -> Result<Vec<InferenceOutput>, Error>,
 {
-    fn run(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, Error> {
-        self(inputs)
+    fn run(
+        &mut self,
+        inputs: Vec<Vec<Tensor>>,
+        rows: &[usize],
+    ) -> Result<Vec<InferenceOutput>, Error> {
+        self(inputs, rows)
     }
 }
 
 pub trait ModelInstance {
-    /// `inputs[i]` holds input i of every job in the batch, in job order.
-    fn submit(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<(), Error>;
+    /// `inputs[i]` holds input i of every job in the batch, in job order, and
+    /// `rows[j]` the rows of job j.
+    fn submit(&mut self, inputs: Vec<Vec<Tensor>>, rows: Vec<usize>) -> Result<(), Error>;
 
     fn ready(&self) -> bool;
 
@@ -127,8 +165,8 @@ impl<R> Immediate<R> {
 
 #[cfg(any(feature = "ort", feature = "tract", test))]
 impl<R: RunBatch> ModelInstance for Immediate<R> {
-    fn submit(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<(), Error> {
-        let result = self.runner.run(inputs);
+    fn submit(&mut self, inputs: Vec<Vec<Tensor>>, rows: Vec<usize>) -> Result<(), Error> {
+        let result = self.runner.run(inputs, &rows);
         self.results.push_back(result);
         Ok(())
     }
@@ -149,8 +187,8 @@ impl<R: RunBatch> ModelInstance for Immediate<R> {
 }
 
 impl ModelInstance for Box<dyn ModelInstance> {
-    fn submit(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<(), Error> {
-        (**self).submit(inputs)
+    fn submit(&mut self, inputs: Vec<Vec<Tensor>>, rows: Vec<usize>) -> Result<(), Error> {
+        (**self).submit(inputs, rows)
     }
 
     fn ready(&self) -> bool {
@@ -181,7 +219,10 @@ pub fn load_instance(
             let file = entry.config.cc_model_filenames.get(&cc).ok_or_else(|| {
                 format!("no engine for compute capability {cc} in cc_model_filenames")
             })?;
-            let instance = TensorrtInstance::load(&entry.version_dir.join(file).to_string_lossy())?;
+            let instance = TensorrtInstance::load(
+                &entry.version_dir.join(file).to_string_lossy(),
+                &entry.config,
+            )?;
             let info = instance.info().clone();
             (Box::new(instance), info)
         }
@@ -189,7 +230,7 @@ pub fn load_instance(
         "onnxruntime_onnx" => {
             let path = entry.version_dir.join("model.onnx");
             let path = path.to_string_lossy();
-            let info = crate::onnx::read_model_info(&path)?;
+            let info = crate::onnx::read_model_info(&path, &entry.config)?;
             let instance = OrtInstance::load(&path, info.clone()).map_err(|e| e.to_string())?;
             (Box::new(Immediate::new(instance)), info)
         }
@@ -197,15 +238,15 @@ pub fn load_instance(
         "onnxruntime_onnx" => {
             let path = entry.version_dir.join("model.onnx");
             let path = path.to_string_lossy();
-            let info = crate::onnx::read_model_info(&path)?;
+            let info = crate::onnx::read_model_info(&path, &entry.config)?;
             let instance = TractInstance::load(&path, info.clone()).map_err(|e| e.to_string())?;
             (Box::new(Immediate::new(instance)), info)
         }
         other => return Err(format!("platform {other:?} is not supported by this build")),
     };
 
-    if let Some(max) = instance.max_batch() {
-        let wanted = entry.config.max_batch_size as usize;
+    if let Some(max) = instance.max_batch().filter(|_| info.batched) {
+        let wanted = info.max_batch;
         if wanted > max {
             return Err(format!(
                 "max_batch_size {wanted} in config.pbtxt exceeds the engine's maximum batch {max}"
@@ -234,6 +275,7 @@ mod tests {
                 f32::write(scores),
                 &Shape::new(output),
                 batch_sizes,
+                true,
             )
         }
 
@@ -250,7 +292,7 @@ mod tests {
             let outputs = split(&scores, vec![3, 1000], &[1, 1, 1]).unwrap();
             assert_eq!(outputs.len(), 3);
             for (row, tensor) in outputs.iter().enumerate() {
-                assert_eq!(tensor.batch_size(), 1);
+                assert_eq!(tensor.shape().dims()[0], 1);
                 let scores: Vec<f32> = tensor.f32s().collect();
                 assert_eq!(scores.len(), 1000);
                 for (column, &score) in scores.iter().enumerate() {

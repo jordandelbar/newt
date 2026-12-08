@@ -75,13 +75,11 @@ fn pack_one<'a, T: Element + ort::value::PrimitiveTensorElementType>(
 }
 
 impl RunBatch for OrtInstance {
-    fn run(&mut self, inputs: Vec<Vec<Tensor>>) -> Result<Vec<InferenceOutput>, Error> {
-        let batch_sizes: Vec<usize> = inputs
-            .first()
-            .ok_or("batch has no inputs")?
-            .iter()
-            .map(|tensor| tensor.batch_size())
-            .collect();
+    fn run(
+        &mut self,
+        inputs: Vec<Vec<Tensor>>,
+        rows: &[usize],
+    ) -> Result<Vec<InferenceOutput>, Error> {
         if inputs.len() != self.info.inputs.len() {
             return Err(format!(
                 "expected {} inputs, got {}",
@@ -102,7 +100,7 @@ impl RunBatch for OrtInstance {
             .run(values)
             .map_err(|error| error.to_string())?;
 
-        let mut results: Vec<InferenceOutput> = (0..batch_sizes.len())
+        let mut results: Vec<InferenceOutput> = (0..rows.len())
             .map(|_| InferenceOutput {
                 tensors: Vec::new(),
             })
@@ -115,7 +113,8 @@ impl RunBatch for OrtInstance {
 
             let (shape, bytes) =
                 with_element!(output_info.datatype, U => output_bytes::<U>(output_tensor))?;
-            let slices = split_outputs(output_info.datatype, bytes, &shape, &batch_sizes)?;
+            let slices =
+                split_outputs(output_info.datatype, bytes, &shape, rows, self.info.batched)?;
 
             for (result, tensor) in results.iter_mut().zip(slices) {
                 result.tensors.push(tensor)
@@ -186,19 +185,19 @@ mod tests {
         fn ort_backend_batches_like_single_images_and_survives_bad_input() {
             let mut instance = OrtInstance::load(
                 MODEL_PATH,
-                crate::onnx::read_model_info(MODEL_PATH).unwrap(),
+                crate::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8)).unwrap(),
             )
             .expect("model setup failed");
             let first = vec![0.0; IMAGE];
             let second = fixed_image();
             let first_alone = instance
-                .run(vec![resnet_tensors(std::slice::from_ref(&first))])
+                .run(vec![resnet_tensors(std::slice::from_ref(&first))], &[1])
                 .unwrap();
             let second_alone = instance
-                .run(vec![resnet_tensors(std::slice::from_ref(&second))])
+                .run(vec![resnet_tensors(std::slice::from_ref(&second))], &[1])
                 .unwrap();
             let together = instance
-                .run(vec![resnet_tensors(&[first, second.clone()])])
+                .run(vec![resnet_tensors(&[first, second.clone()])], &[1, 1])
                 .unwrap();
             assert_eq!(together.len(), 2);
             for (row, alone) in together
@@ -217,11 +216,11 @@ mod tests {
             }
             assert!(
                 instance
-                    .run(vec![tensors(&[vec![0.0; IMAGE - 1]])])
+                    .run(vec![tensors(&[vec![0.0; IMAGE - 1]])], &[1])
                     .is_err(),
                 "short image accepted"
             );
-            let again = instance.run(vec![resnet_tensors(&[second])]).unwrap();
+            let again = instance.run(vec![resnet_tensors(&[second])], &[1]).unwrap();
             assert!(
                 again[0].tensors[0]
                     .f32s()

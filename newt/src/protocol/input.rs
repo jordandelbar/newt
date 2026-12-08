@@ -29,16 +29,27 @@ impl Model {
         items: Vec<T>,
         mut to_tensor: impl FnMut(&TensorInfo, T, Shape) -> Result<Tensor, InferError>,
     ) -> Result<(Vec<Tensor>, usize), InferError> {
-        let declared = &self.ready_info()?.inputs;
+        let info = self.ready_info()?;
+        let declared = &info.inputs;
         let ordered = order_input(&self.name, declared, items, |item| item.name())?;
-        let batch_size = check_batch(
-            &self.name,
-            ordered.iter().map(|item| (item.name(), item.shape())),
-            self.max_batch,
-        )?;
+        let batch_size = if info.batched {
+            check_batch(
+                &self.name,
+                ordered.iter().map(|item| (item.name(), item.shape())),
+                info.max_batch,
+            )?
+        } else {
+            1
+        };
         let mut tensors = Vec::with_capacity(ordered.len());
         for (expected, item) in declared.iter().zip(ordered) {
-            let shape = check_input(&self.name, expected, item.datatype(), item.shape())?;
+            let shape = check_input(
+                &self.name,
+                expected,
+                item.datatype(),
+                item.shape(),
+                info.batched,
+            )?;
             tensors.push(to_tensor(expected, item, shape)?);
         }
         Ok((tensors, batch_size))
@@ -143,6 +154,7 @@ fn check_input(
     expected: &TensorInfo,
     datatype: &str,
     request: &[i64],
+    batched: bool,
 ) -> Result<Shape, InferError> {
     let name = &expected.name;
     if DataType::parse(datatype) != Some(expected.datatype) {
@@ -171,16 +183,21 @@ fn check_input(
             dims(request)
         )));
     }
-    if !expected.admits(&shape) {
-        if let Some(out) = expected.out_of_profile(&shape) {
+    let batch_dims = usize::from(batched);
+    let item = shape.dims().get(batch_dims..).unwrap_or_default();
+    if !expected.admits(item) {
+        if let Some(out) = expected.out_of_profile(item) {
             return Err(bad(format!(
                 "input '{name}' for model '{model}' has dimension {} = {}, outside the engine profile [{}, {}]",
-                out.dim, out.size, out.min, out.max
+                out.dim + batch_dims,
+                out.size,
+                out.min,
+                out.max
             )));
         }
         return Err(bad(format!(
             "unexpected shape for input '{name}' for model '{model}'. Expected {}, got {}. NOTE: ...",
-            dims(&expected.declared()),
+            dims(&expected.declared(batched)),
             dims(request)
         )));
     }
@@ -337,7 +354,7 @@ mod tests {
         #[case] expected: Vec<usize>,
     ) {
         assert_eq!(
-            check_input("m", &spec(pattern), "FP32", shape).unwrap(),
+            check_input("m", &spec(pattern), "FP32", shape, true).unwrap(),
             Shape::new(expected)
         );
     }
@@ -348,7 +365,7 @@ mod tests {
     #[case::too_few_dims(&[-1, 3, -1, -1], &[1, 3, 5])]
     #[case::too_many_dims(&[-1, 4], &[1, 4, 1])]
     fn rejects_a_shape_outside_the_pattern(#[case] pattern: &[i64], #[case] shape: &[i64]) {
-        let message = bad_request(check_input("m", &spec(pattern), "FP32", shape));
+        let message = bad_request(check_input("m", &spec(pattern), "FP32", shape, true));
         let triton = format!(
             "unexpected shape for input 'x' for model 'm'. Expected {}, got {}. NOTE:",
             dims(pattern),
@@ -368,7 +385,7 @@ mod tests {
     #[test]
     fn a_dim_inside_the_profile_is_accepted() {
         assert_eq!(
-            check_input("m", &profile(16, 256), "FP32", &[2, 3, 256]).unwrap(),
+            check_input("m", &profile(16, 256), "FP32", &[2, 3, 256], true).unwrap(),
             Shape::new(vec![2, 3, 256])
         );
     }
@@ -382,7 +399,7 @@ mod tests {
         #[case] size: usize,
     ) {
         assert_eq!(
-            bad_request(check_input("m", &profile(16, 256), "FP32", shape)),
+            bad_request(check_input("m", &profile(16, 256), "FP32", shape, true)),
             format!(
                 "input 'x' for model 'm' has dimension 2 = {size}, outside the engine profile [16, 256]"
             )
@@ -394,7 +411,7 @@ mod tests {
     #[case::wrong_fixed_dim(&[1, 4, 20])]
     #[case::wrong_fixed_dim_and_outside_the_profile(&[1, 4, 300])]
     fn a_rank_or_fixed_dim_error_keeps_tritons_message_on_a_bounded_input(#[case] shape: &[i64]) {
-        let message = bad_request(check_input("m", &profile(16, 256), "FP32", shape));
+        let message = bad_request(check_input("m", &profile(16, 256), "FP32", shape, true));
         let triton = format!(
             "unexpected shape for input 'x' for model 'm'. Expected [-1,3,-1], got {}. NOTE:",
             dims(shape)
@@ -408,7 +425,7 @@ mod tests {
     #[case::negative_in_a_fixed_dim(&[-1, 4], &[1, -4])]
     fn rejects_a_negative_dimension(#[case] pattern: &[i64], #[case] shape: &[i64]) {
         assert_eq!(
-            bad_request(check_input("m", &spec(pattern), "FP32", shape)),
+            bad_request(check_input("m", &spec(pattern), "FP32", shape, true)),
             format!(
                 "input 'x' for model 'm' has a negative dimension in shape {}",
                 dims(shape)
@@ -421,7 +438,13 @@ mod tests {
     #[case::byte_size_wraps(&[1, 3, 1 << 62, 1])]
     fn rejects_a_shape_whose_size_overflows(#[case] shape: &[i64]) {
         assert_eq!(
-            bad_request(check_input("m", &spec(&[-1, 3, -1, -1]), "FP32", shape)),
+            bad_request(check_input(
+                "m",
+                &spec(&[-1, 3, -1, -1]),
+                "FP32",
+                shape,
+                true
+            )),
             format!(
                 "input 'x' for model 'm' has shape {}, which is too large",
                 dims(shape)

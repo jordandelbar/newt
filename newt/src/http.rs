@@ -12,7 +12,7 @@ mod request;
 mod response;
 
 use request::WireRequest;
-use response::{Encoding, ErrorBody, ModelMetadata, ServerMetadata, TensorMetadata};
+use response::{Encoding, ErrorBody, ModelMetadata, ServerMetadata};
 
 trait JsonElement: Element {
     type Json: DeserializeOwned + Serialize;
@@ -162,8 +162,16 @@ pub(crate) async fn model_metadata(
         name: model.name.clone(),
         versions: vec![model.version.to_string()],
         platform: model.platform.to_string(),
-        inputs: info.inputs.iter().map(TensorMetadata::from).collect(),
-        outputs: info.outputs.iter().map(TensorMetadata::from).collect(),
+        inputs: info
+            .inputs
+            .iter()
+            .map(|spec| (spec, info.batched).into())
+            .collect(),
+        outputs: info
+            .outputs
+            .iter()
+            .map(|spec| (spec, info.batched).into())
+            .collect(),
     }))
 }
 
@@ -519,7 +527,7 @@ mod tests {
             let (expected, reply) = (pixels.clone(), probs.clone());
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensors[0].batch_size(), 2);
+                assert_eq!(job.tensors[0].shape().dims()[0], 2);
                 assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput {
@@ -852,7 +860,7 @@ mod tests {
             let (expected, reply) = (pixels.clone(), probs.clone());
             let worker = tokio::spawn(async move {
                 let job = jobs.recv().await.unwrap();
-                assert_eq!(job.tensors[0].batch_size(), 2);
+                assert_eq!(job.tensors[0].shape().dims()[0], 2);
                 assert_eq!(job.tensors[0].f32s().collect::<Vec<_>>(), expected);
                 job.reply
                     .send(Ok(crate::engine::InferenceOutput {
