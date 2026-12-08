@@ -155,12 +155,12 @@ struct PendingBatch {
 }
 
 impl PendingBatch {
-    fn new(job: Job, delay: Duration, max_batch: usize) -> Self {
+    fn new(job: Job, delay: Option<Duration>, max_batch: usize) -> Self {
         let rows = job.batch_size;
         Self {
-            deadline: job.admission_timestamp + delay,
+            deadline: job.admission_timestamp + delay.unwrap_or(Duration::ZERO),
             rows,
-            sealed: rows >= max_batch,
+            sealed: delay.is_none() || rows >= max_batch,
             jobs: vec![job],
         }
     }
@@ -190,12 +190,12 @@ impl PendingBatch {
 
 struct PendingBatches {
     batches: Vec<PendingBatch>,
-    delay: Duration,
+    delay: Option<Duration>,
     max_batch: usize,
 }
 
 impl PendingBatches {
-    fn new(delay: Duration, max_batch: usize) -> Self {
+    fn new(delay: Option<Duration>, max_batch: usize) -> Self {
         Self {
             batches: Vec::new(),
             delay,
@@ -263,7 +263,7 @@ pub fn batcher(
     mut job_rx: mpsc::Receiver<Job>,
     mut ready_rx: mpsc::Receiver<()>,
     batch_tx: mpsc::Sender<Batch>,
-    delay: std::time::Duration,
+    delay: Option<std::time::Duration>,
     max_batch: impl FnOnce() -> usize,
 ) {
     if ready_rx.blocking_recv().is_none() {
@@ -565,9 +565,10 @@ mod tests {
         async fn batcher(
             input: mpsc::Receiver<Job>,
             output: mpsc::Sender<Vec<Job>>,
-            delay: Duration,
+            delay: impl Into<Option<Duration>>,
             size: usize,
         ) {
+            let delay = delay.into();
             let (ready_tx, ready_rx) = mpsc::channel(1);
             let readiness = tokio::spawn(async move { while ready_tx.send(()).await.is_ok() {} });
             tokio::task::spawn_blocking(move || {
@@ -587,7 +588,8 @@ mod tests {
         }
 
         impl Harness {
-            fn new(capacity: usize, size: usize, delay: Duration) -> Self {
+            fn new(capacity: usize, size: usize, delay: impl Into<Option<Duration>>) -> Self {
+                let delay = delay.into();
                 let (jobs, input) = mpsc::channel(capacity);
                 let (ready, signals) = mpsc::channel(1);
                 let (output, batches) = mpsc::channel(1);
@@ -1033,6 +1035,35 @@ mod tests {
             assert!(timeout(QUIET, h.batches.recv()).await.is_err());
             assert_eq!(h.jobs.capacity(), 0, "jobs were taken without readiness");
             h.stop().await;
+        }
+
+        async fn batch_sizes_after_a_busy_worker(delay: Option<Duration>) -> Vec<usize> {
+            let mut h = Harness::new(8, 8, delay);
+            h.ready.send(()).await.unwrap();
+            h.jobs.send(job(0.0).0).await.unwrap();
+            let mut sizes = vec![h.next().await.len()];
+            for value in 1..4 {
+                h.jobs.send(job(value as f32).0).await.unwrap();
+            }
+            while sizes.iter().sum::<usize>() < 4 {
+                h.ready.send(()).await.unwrap();
+                sizes.push(h.next().await.len());
+            }
+            h.stop().await;
+            sizes
+        }
+
+        #[tokio::test]
+        async fn without_dynamic_batching_queued_jobs_run_one_per_batch() {
+            assert_eq!(batch_sizes_after_a_busy_worker(None).await, [1, 1, 1, 1]);
+        }
+
+        #[tokio::test]
+        async fn dynamic_batching_with_zero_delay_merges_queued_jobs() {
+            assert_eq!(
+                batch_sizes_after_a_busy_worker(Some(Duration::ZERO)).await,
+                [1, 3]
+            );
         }
 
         #[tokio::test]
@@ -1500,7 +1531,7 @@ mod tests {
             let batcher_dispatch = dispatch.clone();
             let task = tokio::task::spawn_blocking(move || {
                 let _guard = tracing::dispatcher::set_default(&batcher_dispatch);
-                batcher(input, signals, output, Duration::ZERO, || 1)
+                batcher(input, signals, output, Some(Duration::ZERO), || 1)
             });
             let worker = std::thread::spawn(move || {
                 let _guard = tracing::dispatcher::set_default(&dispatch);
@@ -1549,7 +1580,13 @@ mod tests {
             }
             drop(jobs);
             let task = tokio::task::spawn_blocking(move || {
-                batcher(input, signals, output, Duration::from_millis(10), || 3)
+                batcher(
+                    input,
+                    signals,
+                    output,
+                    Some(Duration::from_millis(10)),
+                    || 3,
+                )
             });
             let worker = std::thread::spawn(move || fake_gpu_worker(batches, ready));
             for (value, reply) in replies {
@@ -1572,7 +1609,13 @@ mod tests {
             jobs.try_send(request).unwrap();
             drop(jobs);
             let task = tokio::task::spawn_blocking(move || {
-                batcher(input, signals, output, Duration::from_millis(10), || 1)
+                batcher(
+                    input,
+                    signals,
+                    output,
+                    Some(Duration::from_millis(10)),
+                    || 1,
+                )
             });
             // No worker exists yet, so the job stays in the front queue past its deadline.
             sleep(Duration::from_millis(100)).await;
@@ -1615,7 +1658,7 @@ mod tests {
             drop(jobs);
             // A long collection delay ensures closure, not a timer, flushes the tail.
             let task = tokio::task::spawn_blocking(move || {
-                batcher(input, signals, output, Duration::from_secs(30), || 3)
+                batcher(input, signals, output, Some(Duration::from_secs(30)), || 3)
             });
             let worker = std::thread::spawn(move || fake_gpu_worker(batches, ready));
 

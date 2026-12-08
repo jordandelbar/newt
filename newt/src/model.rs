@@ -49,10 +49,10 @@ impl Model {
     pub fn start(entry: ModelEntry) -> (Model, Pipeline) {
         let config = &entry.config;
         let delay = match &config.scheduling_choice {
-            Some(SchedulingChoice::DynamicBatching(d)) => {
-                std::time::Duration::from_micros(d.max_queue_delay_microseconds)
-            }
-            _ => std::time::Duration::ZERO,
+            Some(SchedulingChoice::DynamicBatching(d)) => Some(std::time::Duration::from_micros(
+                d.max_queue_delay_microseconds,
+            )),
+            _ => None,
         };
         let instances = config.instance_group.first().map_or(1, |g| g.count.max(1)) as usize;
 
