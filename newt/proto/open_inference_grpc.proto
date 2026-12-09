@@ -15,6 +15,8 @@
 syntax = "proto3";
 package inference;
 
+import "model_config.proto";
+
 // Inference Server GRPC endpoints.
 service GRPCInferenceService
 {
@@ -42,6 +44,9 @@ service GRPCInferenceService
   // indicated by the google.rpc.Status returned for the request. The OK code
   // indicates success and other codes indicate failure.
   rpc ModelInfer(ModelInferRequest) returns (ModelInferResponse) {}
+
+  // Triton extension: the configuration the model runs with.
+  rpc ModelConfig(ModelConfigRequest) returns (ModelConfigResponse) {}
 }
 
 message ServerLiveRequest {}
@@ -332,4 +337,21 @@ message InferTensorContents
   // expected by the tensor's shape. The contents must be the flattened,
   // one-dimensional, row-major order of the tensor elements.
   repeated bytes bytes_contents = 8;
+}
+
+// Triton extension (grpc_service.proto in triton-inference-server/common).
+message ModelConfigRequest
+{
+  // The name of the model.
+  string name = 1;
+
+  // The version of the model. If not given the server will choose a version
+  // based on the model and internal policy.
+  string version = 2;
+}
+
+message ModelConfigResponse
+{
+  // The model configuration.
+  ModelConfig config = 1;
 }
