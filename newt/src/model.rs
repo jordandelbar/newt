@@ -48,12 +48,7 @@ impl Model {
 
     pub fn start(entry: ModelEntry) -> (Model, Pipeline) {
         let config = &entry.config;
-        let delay = match &config.scheduling_choice {
-            Some(SchedulingChoice::DynamicBatching(d)) => Some(std::time::Duration::from_micros(
-                d.max_queue_delay_microseconds,
-            )),
-            _ => None,
-        };
+        let delay = batching_delay(config);
         let instances = config.instance_group.first().map_or(1, |g| g.count.max(1)) as usize;
 
         let (queue, job_rx) = JobQueue::new(queue_capacity(config));
@@ -104,6 +99,21 @@ fn queue_policy(config: &ModelConfig) -> ModelQueuePolicy {
     match &config.scheduling_choice {
         Some(SchedulingChoice::DynamicBatching(d)) => d.default_queue_policy.unwrap_or_default(),
         _ => ModelQueuePolicy::default(),
+    }
+}
+
+fn batching_delay(config: &ModelConfig) -> Option<Duration> {
+    match &config.scheduling_choice {
+        Some(SchedulingChoice::DynamicBatching(d)) => {
+            Some(Duration::from_micros(d.max_queue_delay_microseconds))
+        }
+        _ => match config.platform.as_str() {
+            "tensorrt_plan" => Some(Duration::ZERO),
+            "onnxruntime_onnx" if config.input.is_empty() || config.output.is_empty() => {
+                Some(Duration::ZERO)
+            }
+            _ => None,
+        },
     }
 }
 
@@ -719,6 +729,56 @@ mod tests {
             let info = ModelInfo::from_lists(inputs, outputs);
 
             assert_eq!(info.unwrap_err(), expected_error);
+        }
+    }
+
+    mod batching_delay {
+        use std::time::Duration;
+
+        use crate::grpc::proto::model_config::SchedulingChoice;
+        use crate::grpc::proto::{ModelConfig, ModelDynamicBatching, ModelInput, ModelOutput};
+        use crate::model::batching_delay;
+        use rstest::rstest;
+
+        const ONNX: &str = "onnxruntime_onnx";
+        const TENSORRT: &str = "tensorrt_plan";
+
+        fn config(platform: &str, inputs: usize, outputs: usize) -> ModelConfig {
+            ModelConfig {
+                platform: platform.to_string(),
+                max_batch_size: 8,
+                input: vec![ModelInput::default(); inputs],
+                output: vec![ModelOutput::default(); outputs],
+                ..Default::default()
+            }
+        }
+
+        #[rstest]
+        #[case::onnx_lists_nothing(config(ONNX, 0, 0), Some(Duration::ZERO))]
+        #[case::onnx_lists_inputs_only(config(ONNX, 1, 0), Some(Duration::ZERO))]
+        #[case::onnx_lists_inputs_and_outputs(config(ONNX, 1, 1), None)]
+        #[case::tensorrt_lists_inputs_and_outputs(config(TENSORRT, 1, 1), Some(Duration::ZERO))]
+        #[case::another_platform(config("ensemble", 0, 0), None)]
+        fn without_a_scheduler_follows_what_triton_fills_in(
+            #[case] config: ModelConfig,
+            #[case] expected: Option<Duration>,
+        ) {
+            assert_eq!(batching_delay(&config), expected);
+        }
+
+        #[rstest]
+        fn dynamic_batching_sets_the_delay_on_any_platform(
+            #[values(ONNX, TENSORRT, "ensemble")] platform: &str,
+        ) {
+            let config = ModelConfig {
+                scheduling_choice: Some(SchedulingChoice::DynamicBatching(ModelDynamicBatching {
+                    max_queue_delay_microseconds: 2000,
+                    ..Default::default()
+                })),
+                ..config(platform, 1, 1)
+            };
+
+            assert_eq!(batching_delay(&config), Some(Duration::from_micros(2000)));
         }
     }
 
