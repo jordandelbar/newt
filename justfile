@@ -11,4 +11,4 @@ coverage:
   cargo llvm-cov report
 
 docs:
-  mdbook serve docs --open
+  mdbook serve docs --port 4000 --open

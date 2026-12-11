@@ -13,7 +13,17 @@ model_repository/
         └── model.onnx
 ```
 
-A `config.pbtxt` for that model:
+This quickstart uses MobileNetV2, a small image classifier from the
+[ONNX Model Zoo](https://github.com/onnx/models) (Apache-2.0, 14 MB). Download it into
+that layout:
+
+```sh
+mkdir -p model_repository/mobilenet/1
+curl -L -o model_repository/mobilenet/1/model.onnx \
+  https://github.com/onnx/models/raw/4c46cd00fbdb7cd30b6c1c17ab54f2e1f4f7b177/validated/vision/classification/mobilenet/model/mobilenetv2-12.onnx
+```
+
+Then save this as `model_repository/mobilenet/config.pbtxt`:
 
 ```protobuf
 {{#include ../examples/config.pbtxt}}
@@ -72,3 +82,38 @@ Then ask for the model's metadata:
 ```sh
 {{#include ../examples/requests.sh:metadata}}
 ```
+
+## Classify an image
+
+Download the client script, a photo and the names of the 1000 classes the model knows:
+
+```sh
+curl -LO https://raw.githubusercontent.com/jordandelbar/newt/main/docs/examples/predict.py
+curl -LO https://raw.githubusercontent.com/jordandelbar/newt/main/docs/src/newt.jpg
+curl -LO https://github.com/onnx/models/raw/4c46cd00fbdb7cd30b6c1c17ab54f2e1f4f7b177/validated/vision/classification/synset.txt
+```
+
+![A smooth newt swimming at the surface of a pond](newt.jpg)
+
+The script resizes the photo, sends it to newt and prints the three most likely
+classes. It needs numpy and Pillow:
+
+```sh
+pip install numpy pillow
+python predict.py newt.jpg
+```
+
+```text
+ 63.3%  common newt, Triturus vulgaris
+ 10.6%  eft
+  7.3%  alligator lizard
+```
+
+The request itself is plain JSON, one input with its name, type, shape and values:
+
+```python
+{{#include ../examples/predict.py:request}}
+```
+
+Photo: *Lissotriton vulgaris (Smooth newt), Arnhem, the Netherlands*, by
+Bj.schoenmakers, [CC0](https://commons.wikimedia.org/wiki/File:Lissotriton_vulgaris_(Smooth_newt),_Arnhem,_the_Netherlands.jpg).
