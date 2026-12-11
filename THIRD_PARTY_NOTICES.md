@@ -8,6 +8,7 @@ Their original license headers are kept in the files.
 
 Triton Inference Server model configuration schema, from
 https://github.com/triton-inference-server/common (protobuf/model_config.proto).
+Both Triton files are copied unchanged from commit 53b818bb1799.
 BSD 3-Clause License:
 
 ```
@@ -40,12 +41,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Copyright (c) 2018, TensorFlow Authors. All rights reserved.
 ```
 
-## newt/proto/open_inference_grpc.proto
+## newt/proto/grpc_service.proto
 
-KServe Open Inference Protocol (v2) gRPC definition, from
-https://github.com/kserve/open-inference-protocol.
-Copyright 2023 The KServe Authors. Licensed under the Apache License,
-Version 2.0 (see LICENSE-APACHE).
+Triton Inference Server gRPC service definition, a superset of the KServe Open
+Inference Protocol (v2), from https://github.com/triton-inference-server/common
+(protobuf/grpc_service.proto). Copyright 2020-2024, NVIDIA CORPORATION &
+AFFILIATES. Same BSD 3-Clause License as `model_config.proto` above.
 
 ## newt/proto/onnx.proto
 

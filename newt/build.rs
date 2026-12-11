@@ -1,6 +1,8 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
     tonic_prost_build::configure()
+        // Triton's service has RPCs newt does not serve: they answer Unimplemented.
+        .generate_default_stubs(true)
         .codec_path("crate::grpc::InferCodec")
         .bytes(".inference.ModelInferRequest.raw_input_contents")
         .bytes(".inference.ModelInferResponse.raw_output_contents")
@@ -9,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &[
                 "proto/model_config.proto",
                 "proto/onnx.proto",
-                "proto/open_inference_grpc.proto",
+                "proto/grpc_service.proto",
             ],
             &["proto"],
         )?;

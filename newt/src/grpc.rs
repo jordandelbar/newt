@@ -93,7 +93,6 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
                 .iter()
                 .map(|spec| (spec, info.batched).into())
                 .collect(),
-            properties: Default::default(),
         }))
     }
 
@@ -457,6 +456,19 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_rpc_newt_does_not_serve_is_unimplemented() {
+        use crate::grpc::proto::ModelStatisticsRequest;
+        use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
+
+        let status = service(vec![])
+            .model_statistics(tonic::Request::new(ModelStatisticsRequest::default()))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+    }
+
     mod model_config {
         use super::service;
         use crate::grpc::proto::ModelConfigRequest;
@@ -534,7 +546,6 @@ mod tests {
                         datatype: "FP32".to_string(),
                         shape: vec![-1, 10],
                     }],
-                    properties: Default::default(),
                 }
             );
         }
