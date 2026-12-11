@@ -1,0 +1,12 @@
+services:
+  newt:
+    image: ghcr.io/jordandelbar/newt:main-ort-cpu
+    ports:
+      - "3000:3000"  # HTTP
+      - "8001:8001"  # gRPC
+    environment:
+      # newt listens on 127.0.0.1 by default, which is unreachable from outside the container
+      HTTP_ADDR: 0.0.0.0:3000
+      GRPC_ADDR: 0.0.0.0:8001
+    volumes:
+      - ./model_repository:/app/server/model_repository:ro

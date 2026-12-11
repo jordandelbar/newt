@@ -1,0 +1,10 @@
+[book]
+title = "Newt"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/jordandelbar/newt"
+default-theme = "light"
+preferred-dark-theme = "navy"
+additional-css = ["theme/newt.css"]
+additional-js = ["theme/newt.js"]

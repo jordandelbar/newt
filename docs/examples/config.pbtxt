@@ -1,0 +1,7 @@
+name: "mobilenet"
+platform: "onnxruntime_onnx"
+max_batch_size: 8
+dynamic_batching {
+  max_queue_delay_microseconds: 2000
+  default_queue_policy { max_queue_size: 64 }
+}

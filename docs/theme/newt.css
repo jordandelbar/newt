@@ -1,0 +1,101 @@
+/* Colors from the newt logo, shared with src/batching-animation.html. */
+@import url("https://fonts.googleapis.com/css2?family=Spectral:wght@500&family=Inter:wght@400;600&display=swap");
+
+.light {
+    --bg: #fff;
+    --fg: #111;
+    --panel: #f5f5f4;
+    --sidebar-bg: #f5f5f4;
+    --sidebar-fg: #111;
+    --sidebar-active: #b84400;
+    --sidebar-spacer: #e2e2e2;
+    --sidebar-header-border-color: #c4c4c4;
+    --icons: #5f6470;
+    --icons-hover: #111;
+    --links: #b84400;
+    --inline-code-color: #111;
+    --theme-popup-bg: #fff;
+    --theme-popup-border: #e2e2e2;
+    --theme-hover: #f5f5f4;
+    --quote-bg: #f5f5f4;
+    --quote-border: #b84400;
+    --table-border-color: #e2e2e2;
+    --table-header-bg: #f5f5f4;
+    --table-alternate-bg: #fff;
+}
+
+.navy {
+    --bg: #0b0b0b;
+    --fg: #ececec;
+    --panel: #151515;
+    --sidebar-bg: #242424;  /* light enough for the black mascot to show */
+    --sidebar-fg: #ececec;
+    --sidebar-active: #f0883e;
+    --sidebar-spacer: #3a3a3a;
+    --sidebar-header-border-color: #4a4a4a;
+    --icons: #9a9a9a;
+    --icons-hover: #ececec;
+    --links: #f0883e;
+    --inline-code-color: #ececec;
+    --theme-popup-bg: #151515;
+    --theme-popup-border: #262626;
+    --theme-hover: #262626;
+    --quote-bg: #151515;
+    --quote-border: #f0883e;
+    --table-border-color: #262626;
+    --table-header-bg: #151515;
+    --table-alternate-bg: #0b0b0b;
+}
+
+html { font-family: Inter, system-ui, sans-serif; }
+.content h1, .content h2, .content h3 { font-family: Spectral, Georgia, serif; font-weight: 500; }
+.content pre > code, .hljs { background: var(--panel); border-radius: 10px; }
+.sidebar-scrollbox::before {
+    content: "";
+    display: block;
+    width: 72px;
+    height: 48px;
+    margin: 8px 0 20px;
+    background: image-set(url("../mascot@1x.png") 1x, url("../mascot@2x.png") 2x) center / contain no-repeat;
+}
+
+/* Theme picker: Auto, Light and Dark only (Dark is mdBook's navy, renamed in theme/newt.js) */
+#mdbook-theme-rust, #mdbook-theme-coal, #mdbook-theme-ayu { display: none; }
+
+/* The batching page is a bit wider than the others for the animation, but capped so it does not grow on big screens. */
+.content main:has(#batching) { max-width: 1100px; padding-inline: 50px; } /* padding keeps the page arrows off the animation */
+
+/* The glossary's entries are short, so its headings sit closer together. */
+.content main:has(#glossary) h2 { margin-block: 1.2em 0.2em; font: 700 1.1em Inter, system-ui, sans-serif; }
+
+/* mdBook's 750px column is narrow on wide screens; ~90 characters still reads well. */
+:root { --content-max-width: 900px; }
+/* Long config field names wrap inside tables instead of forcing a horizontal scroll. */
+.content table { width: 100%; }
+.content table code { overflow-wrap: anywhere; }
+
+/* Version dropdown (menu bar) and the banner on non-latest versions, see theme/newt.js. */
+#newt-version {
+    font: 600 13px Inter, system-ui, sans-serif;
+    color: var(--fg);
+    background: var(--bg);
+    border: 1px solid var(--sidebar-spacer);
+    border-radius: 6px;
+    padding: 2px 6px;
+    margin-inline-end: 10px;
+    vertical-align: middle;
+    cursor: pointer;
+}
+.newt-version-banner {
+    background: var(--quote-bg);
+    border-inline-start: 4px solid var(--links);
+    border-radius: 6px;
+    padding: 10px 14px;
+}
+
+/* A rule linked from the batching tour is highlighted when you land on it. */
+.content li:has(> span[id^="rule-"]:target) {
+    background: var(--quote-bg);
+    box-shadow: -10px 0 0 var(--quote-bg), 10px 0 0 var(--quote-bg);
+    border-radius: 4px;
+}

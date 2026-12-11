@@ -43,3 +43,6 @@ lefthook-local.yml
 
 # Core dumps
 core.[0-9]*
+
+# mdbook output
+/docs/book
