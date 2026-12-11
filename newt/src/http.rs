@@ -106,6 +106,11 @@ pub(crate) fn app(state: AppState, max_request_bytes: usize) -> axum::Router {
         .route("/v2/health/live", get(live))
         .route("/v2/health/ready", get(ready))
         .route("/v2/models/{name}", get(model_metadata))
+        .route("/v2/models/{name}/config", get(model_config))
+        .route(
+            "/v2/models/{name}/versions/{version}/config",
+            get(model_config),
+        )
         .route("/v2/models/{name}/versions/{version}", get(model_metadata))
         .route("/v2/models/{name}/ready", get(model_ready))
         .route(
@@ -187,9 +192,18 @@ pub(crate) async fn model_ready(
     }
 }
 
+pub(crate) async fn model_config(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(path): axum::extract::Path<ModelPath>,
+) -> Result<axum::Json<serde_json::Value>, InferError> {
+    let model = state.models.find(&path.name, &path.version)?;
+    let info = model.ready_info()?;
+    let config = crate::repository::effective_config(&model.config, info);
+    Ok(axum::Json(crate::repository::to_json(&config)))
+}
+
 struct InferRequest {
     id: Option<String>,
-    /// One tensor per model input, in declared order.
     inputs: Vec<Tensor>,
     batch_size: usize,
     selected: Vec<usize>,
@@ -373,6 +387,69 @@ mod tests {
                 json(response).await["error"],
                 "Request for unknown model: 'mobilenet' is not found"
             );
+        }
+    }
+
+    mod model_config {
+        use super::{get, json};
+        use crate::AppState;
+        use crate::model::{Load, Model, ModelInfo};
+        use axum::http::StatusCode;
+        use rstest::rstest;
+
+        #[rstest]
+        #[case::latest("/v2/models/resnet/config")]
+        #[case::versioned("/v2/models/resnet/versions/1/config")]
+        #[tokio::test]
+        async fn reports_what_the_model_runs_with(#[case] path: &str) {
+            let (model, _jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let state = AppState::with(vec![model]);
+
+            let response = get(state, path).await;
+
+            assert_eq!(response.status(), StatusCode::OK);
+            let config = json(response).await;
+            assert_eq!(config["name"], "resnet");
+            assert_eq!(config["max_batch_size"], 8);
+            assert_eq!(config["input"][0]["name"], "image");
+            assert_eq!(config["input"][0]["data_type"], "TYPE_FP32");
+            assert_eq!(config["input"][0]["dims"], serde_json::json!([3, 224, 224]));
+            // The stub's config lists no inputs or outputs: ONNX batches dynamically.
+            assert_eq!(
+                config["dynamic_batching"]["max_queue_delay_microseconds"],
+                0
+            );
+        }
+
+        #[rstest]
+        #[case::loading(
+            Load::Loading,
+            "/v2/models/resnet/config",
+            StatusCode::SERVICE_UNAVAILABLE
+        )]
+        #[case::unknown_model(
+            Load::Loaded(ModelInfo::resnet()),
+            "/v2/models/mobilenet/config",
+            StatusCode::NOT_FOUND
+        )]
+        #[case::unknown_version(
+            Load::Loaded(ModelInfo::resnet()),
+            "/v2/models/resnet/versions/7/config",
+            StatusCode::NOT_FOUND
+        )]
+        #[tokio::test]
+        async fn errors_match_the_metadata_endpoint(
+            #[case] load: Load,
+            #[case] path: &str,
+            #[case] expected_status: StatusCode,
+        ) {
+            let (model, _jobs) = Model::stub("resnet", load);
+            let state = AppState::with(vec![model]);
+
+            let response = get(state, path).await;
+
+            assert_eq!(response.status(), expected_status);
+            assert!(json(response).await["error"].is_string());
         }
     }
 

@@ -5,9 +5,13 @@ use prost_reflect::{DescriptorPool, DynamicMessage};
 use crate::engine::Error;
 use crate::grpc::proto::ModelConfig;
 
+mod effective;
 mod support;
 
-static DESCRIPTOR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inference_descriptor.bin"));
+pub(crate) use effective::{effective_config, to_json};
+
+pub(crate) static DESCRIPTOR: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/inference_descriptor.bin"));
 
 pub struct Repository {
     root: PathBuf,

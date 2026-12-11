@@ -56,6 +56,20 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
         }))
     }
 
+    async fn model_config(
+        &self,
+        request: tonic::Request<proto::ModelConfigRequest>,
+    ) -> Result<tonic::Response<proto::ModelConfigResponse>, tonic::Status> {
+        let model = self
+            .state
+            .models
+            .find(&request.get_ref().name, &request.get_ref().version)?;
+        let info = model.ready_info()?;
+        Ok(tonic::Response::new(proto::ModelConfigResponse {
+            config: Some(crate::repository::effective_config(&model.config, info)),
+        }))
+    }
+
     async fn model_metadata(
         &self,
         request: tonic::Request<proto::ModelMetadataRequest>,
@@ -440,6 +454,46 @@ mod tests {
                     extensions: vec!["binary_tensor_data".to_string()],
                 }
             );
+        }
+    }
+
+    mod model_config {
+        use super::service;
+        use crate::grpc::proto::ModelConfigRequest;
+        use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
+        use crate::model::{Load, Model, ModelInfo};
+        use crate::repository::effective_config;
+        use tonic::{Code, Request};
+
+        fn request(name: &str) -> Request<ModelConfigRequest> {
+            Request::new(ModelConfigRequest {
+                name: name.to_string(),
+                version: String::new(),
+            })
+        }
+
+        #[tokio::test]
+        async fn sends_the_same_config_as_http() {
+            let (model, _jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let expected = effective_config(&model.config, &ModelInfo::resnet());
+            let service = service(vec![model]);
+
+            let response = service.model_config(request("resnet")).await.unwrap();
+
+            assert_eq!(response.into_inner().config, Some(expected));
+        }
+
+        #[tokio::test]
+        async fn an_unknown_model_is_not_found() {
+            let (model, _jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
+            let service = service(vec![model]);
+
+            let status = service
+                .model_config(request("mobilenet"))
+                .await
+                .unwrap_err();
+
+            assert_eq!(status.code(), Code::NotFound);
         }
     }
 

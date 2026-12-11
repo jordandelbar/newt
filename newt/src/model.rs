@@ -32,6 +32,7 @@ pub struct Model {
     pub version: u64,
     pub platform: String,
     pub timeout: Option<Duration>,
+    pub config: std::sync::Arc<ModelConfig>,
 }
 
 impl Model {
@@ -71,6 +72,7 @@ impl Model {
             version: entry.version,
             platform: config.platform.clone(),
             timeout,
+            config: std::sync::Arc::new(config.clone()),
         };
         let batch_rx = std::sync::Arc::new(std::sync::Mutex::new(batch_rx));
         let entry = std::sync::Arc::new(entry);
@@ -95,14 +97,14 @@ impl Model {
     }
 }
 
-fn queue_policy(config: &ModelConfig) -> ModelQueuePolicy {
+pub(crate) fn queue_policy(config: &ModelConfig) -> ModelQueuePolicy {
     match &config.scheduling_choice {
         Some(SchedulingChoice::DynamicBatching(d)) => d.default_queue_policy.unwrap_or_default(),
         _ => ModelQueuePolicy::default(),
     }
 }
 
-fn batching_delay(config: &ModelConfig) -> Option<Duration> {
+pub(crate) fn batching_delay(config: &ModelConfig) -> Option<Duration> {
     match &config.scheduling_choice {
         Some(SchedulingChoice::DynamicBatching(d)) => {
             Some(Duration::from_micros(d.max_queue_delay_microseconds))
@@ -357,6 +359,11 @@ impl Model {
             version: 1,
             platform: "onnxruntime_onnx".to_string(),
             timeout: Some(Duration::from_millis(500)),
+            config: std::sync::Arc::new(ModelConfig {
+                name: name.to_string(),
+                platform: "onnxruntime_onnx".to_string(),
+                ..Default::default()
+            }),
         };
         (model, jobs)
     }
