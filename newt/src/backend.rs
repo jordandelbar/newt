@@ -1,6 +1,6 @@
 use crate::engine::{Error, InferenceOutput};
 use crate::model::ModelInfo;
-use crate::tensor::{DataType, Element, Shape, Tensor};
+use crate::tensor::{DataType, Shape, Tensor};
 use bytes::Bytes;
 
 #[cfg(any(feature = "ort", feature = "tract"))]
@@ -26,7 +26,10 @@ pub use tract::TractInstance;
 pub use tensorrt::TensorrtInstance;
 
 #[cfg(any(feature = "ort", feature = "tract"))]
-pub fn pack_inputs<T: Element>(inputs: Vec<Tensor>, buffer: &mut Vec<T>) -> Result<Shape, Error> {
+pub fn pack_inputs<T: crate::tensor::Element>(
+    inputs: Vec<Tensor>,
+    buffer: &mut Vec<T>,
+) -> Result<Shape, Error> {
     let dims = stacked_dims(&inputs)?;
     buffer.clear();
     for input in inputs {
