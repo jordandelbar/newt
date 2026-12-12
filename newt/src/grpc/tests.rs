@@ -1,8 +1,11 @@
-use super::Service;
-use super::proto::model_infer_request::InferInputTensor;
-use super::proto::{ModelInferRequest, ModelMetadataRequest, ModelReadyRequest};
-use crate::AppState;
-use crate::model::Model;
+use super::{
+    Service,
+    proto::{
+        ModelInferRequest, ModelMetadataRequest, ModelReadyRequest,
+        model_infer_request::InferInputTensor,
+    },
+};
+use crate::{AppState, model::Model};
 
 const IMAGE: usize = 3 * 224 * 224;
 
@@ -49,12 +52,14 @@ fn metadata_request(name: &str) -> ModelMetadataRequest {
 }
 
 mod server_live {
-    use super::service;
-    use crate::grpc::proto::ServerLiveRequest;
-    use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::model::Model;
-    use crate::test_util::Load;
     use tonic::Request;
+
+    use super::service;
+    use crate::{
+        grpc::proto::{ServerLiveRequest, grpc_inference_service_server::GrpcInferenceService},
+        model::Model,
+        test_util::Load,
+    };
 
     #[tokio::test]
     async fn is_live_while_the_model_is_still_loading() {
@@ -70,13 +75,15 @@ mod server_live {
 }
 
 mod server_ready {
-    use super::service;
-    use crate::grpc::proto::ServerReadyRequest;
-    use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use rstest::rstest;
     use tonic::Request;
+
+    use super::service;
+    use crate::{
+        grpc::proto::{ServerReadyRequest, grpc_inference_service_server::GrpcInferenceService},
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     #[rstest]
     // Deliberate: an empty repository has nothing left to load, so it is ready.
@@ -105,12 +112,15 @@ mod server_ready {
 }
 
 mod model_ready {
-    use super::{ready_request, service};
-    use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use rstest::rstest;
     use tonic::{Code, Request};
+
+    use super::{ready_request, service};
+    use crate::{
+        grpc::proto::grpc_inference_service_server::GrpcInferenceService,
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     #[rstest]
     #[case::loaded(Load::Loaded(ModelInfo::resnet()), true)]
@@ -147,10 +157,13 @@ mod model_ready {
 }
 
 mod server_metadata {
-    use super::service;
-    use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::grpc::proto::{ServerMetadataRequest, ServerMetadataResponse};
     use tonic::Request;
+
+    use super::service;
+    use crate::grpc::proto::{
+        ServerMetadataRequest, ServerMetadataResponse,
+        grpc_inference_service_server::GrpcInferenceService,
+    };
 
     #[tokio::test]
     async fn names_the_server_and_advertises_binary_tensor_data() {
@@ -173,8 +186,9 @@ mod server_metadata {
 
 #[tokio::test]
 async fn an_rpc_newt_does_not_serve_is_unimplemented() {
-    use crate::grpc::proto::ModelStatisticsRequest;
-    use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
+    use crate::grpc::proto::{
+        ModelStatisticsRequest, grpc_inference_service_server::GrpcInferenceService,
+    };
 
     let status = service(vec![])
         .model_statistics(tonic::Request::new(ModelStatisticsRequest::default()))
@@ -185,13 +199,15 @@ async fn an_rpc_newt_does_not_serve_is_unimplemented() {
 }
 
 mod model_config {
-    use super::service;
-    use crate::grpc::proto::ModelConfigRequest;
-    use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::model::{Model, ModelInfo};
-    use crate::repository::effective_config;
-    use crate::test_util::Load;
     use tonic::{Code, Request};
+
+    use super::service;
+    use crate::{
+        grpc::proto::{ModelConfigRequest, grpc_inference_service_server::GrpcInferenceService},
+        model::{Model, ModelInfo},
+        repository::effective_config,
+        test_util::Load,
+    };
 
     fn request(name: &str) -> Request<ModelConfigRequest> {
         Request::new(ModelConfigRequest {
@@ -226,14 +242,18 @@ mod model_config {
 }
 
 mod model_metadata {
-    use super::{metadata_request, service};
-    use crate::grpc::proto::ModelMetadataResponse;
-    use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::grpc::proto::model_metadata_response::TensorMetadata;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use rstest::rstest;
     use tonic::{Code, Request};
+
+    use super::{metadata_request, service};
+    use crate::{
+        grpc::proto::{
+            ModelMetadataResponse, grpc_inference_service_server::GrpcInferenceService,
+            model_metadata_response::TensorMetadata,
+        },
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     #[tokio::test]
     async fn describes_the_signature_the_model_loaded_with() {
@@ -307,15 +327,20 @@ mod model_metadata {
 }
 
 mod model_infer {
-    use super::{IMAGE, le_bytes, service, tensor, valid_request};
-    use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::grpc::proto::model_infer_request::InferRequestedOutputTensor;
-    use crate::grpc::proto::model_infer_response::InferOutputTensor;
-    use crate::grpc::proto::{ModelInferRequest, ModelInferResponse};
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::{Load, Worker};
     use rstest::rstest;
     use tonic::{Code, Request};
+
+    use super::{IMAGE, le_bytes, service, tensor, valid_request};
+    use crate::{
+        grpc::proto::{
+            ModelInferRequest, ModelInferResponse,
+            grpc_inference_service_server::GrpcInferenceService,
+            model_infer_request::InferRequestedOutputTensor,
+            model_infer_response::InferOutputTensor,
+        },
+        model::{Model, ModelInfo},
+        test_util::{Load, Worker},
+    };
 
     #[tokio::test]
     async fn decodes_raw_input_and_returns_raw_output() {
@@ -698,14 +723,19 @@ mod model_infer {
 
 /// The service must follow the loaded signature, not ResNet's constants.
 mod another_signature {
-    use super::{IMAGE, le_bytes, service, tensor};
-    use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::grpc::proto::model_infer_response::InferOutputTensor;
-    use crate::grpc::proto::{ModelInferRequest, ModelInferResponse};
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use rstest::rstest;
     use tonic::{Code, Request};
+
+    use super::{IMAGE, le_bytes, service, tensor};
+    use crate::{
+        grpc::proto::{
+            ModelInferRequest, ModelInferResponse,
+            grpc_inference_service_server::GrpcInferenceService,
+            model_infer_response::InferOutputTensor,
+        },
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     #[tokio::test]
     async fn infer_uses_the_model_tensors() {

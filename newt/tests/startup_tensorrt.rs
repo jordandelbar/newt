@@ -1,7 +1,6 @@
 #![cfg(feature = "tensorrt")]
 
-use std::net::TcpListener;
-use std::process::Command;
+use std::{net::TcpListener, process::Command};
 
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../model_repository");
 

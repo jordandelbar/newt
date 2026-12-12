@@ -31,10 +31,10 @@ pub(crate) fn select_outputs(
 
 #[cfg(test)]
 mod tests {
-    use super::select_outputs;
-    use crate::engine::InferError;
-    use crate::model::ModelInfo;
     use rstest::rstest;
+
+    use super::select_outputs;
+    use crate::{engine::InferError, model::ModelInfo};
 
     #[rstest]
     #[case::empty_means_all_sorted_by_name(&[], vec![2, 0, 1])]

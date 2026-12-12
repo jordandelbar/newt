@@ -1,28 +1,34 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
-use crate::grpc::{Service, proto::grpc_inference_service_server::GrpcInferenceServiceServer};
-use crate::http::app;
-use crate::registry::Models;
-use crate::{AppState, Config};
+use axum::serve::ListenerExt;
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tonic::transport::{Server as GrpcServer, server::TcpIncoming};
+
+use crate::{
+    AppState, Config,
+    grpc::{Service, proto::grpc_inference_service_server::GrpcInferenceServiceServer},
+    http::app,
+    registry::Models,
+};
 
 pub struct Server {
     http_addr: SocketAddr,
     grpc_addr: SocketAddr,
-    shutdown: tokio::sync::watch::Sender<bool>,
-    serving: tokio::task::JoinHandle<()>,
+    shutdown: watch::Sender<bool>,
+    serving: JoinHandle<()>,
 }
 
 impl Server {
     pub async fn start(config: Config) -> Result<Server, String> {
-        let models = std::sync::Arc::new(Models::new(config.repository));
+        let models = Arc::new(Models::new(config.repository));
         let state = AppState {
             models: models.clone(),
         };
 
-        let http = tokio::net::TcpListener::bind(config.http_addr)
+        let http = TcpListener::bind(config.http_addr)
             .await
             .map_err(|e| format!("{}: {e}", config.http_addr))?;
-        let grpc = tokio::net::TcpListener::bind(config.grpc_addr)
+        let grpc = TcpListener::bind(config.grpc_addr)
             .await
             .map_err(|e| format!("{}: {e}", config.grpc_addr))?;
         let http_addr = http.local_addr().map_err(|e| e.to_string())?;
@@ -30,24 +36,24 @@ impl Server {
         start_models(&models, config.exit_on_error).await?;
         tracing::info!(http = %http_addr, grpc = %grpc_addr, "listening");
 
-        let (shutdown, signal) = tokio::sync::watch::channel(false);
-        let stopped = |mut signal: tokio::sync::watch::Receiver<bool>| async move {
+        let (shutdown, signal) = watch::channel(false);
+        let stopped = |mut signal: watch::Receiver<bool>| async move {
             let _ = signal.wait_for(|stop| *stop).await;
         };
         let http = axum::serve(
-            axum::serve::ListenerExt::tap_io(http, |tcp| {
+            ListenerExt::tap_io(http, |tcp| {
                 let _ = tcp.set_nodelay(true);
             }),
             app(state.clone(), config.http_max_request_bytes),
         )
         .with_graceful_shutdown(stopped(signal.clone()));
-        let grpc = tonic::transport::Server::builder()
+        let grpc = GrpcServer::builder()
             .add_service(
                 GrpcInferenceServiceServer::new(Service { state })
                     .max_decoding_message_size(config.grpc_max_request_bytes),
             )
             .serve_with_incoming_shutdown(
-                tonic::transport::server::TcpIncoming::from(grpc).with_nodelay(Some(true)),
+                TcpIncoming::from(grpc).with_nodelay(Some(true)),
                 stopped(signal),
             );
 

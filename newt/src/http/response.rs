@@ -1,16 +1,15 @@
 use std::io;
 
-use axum::response::IntoResponse;
-use serde::ser::SerializeSeq;
+use axum::response::{IntoResponse, Response};
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 use serde_json::ser::{CompactFormatter, Formatter};
 
+use super::JsonElement;
 use crate::{
     engine::{InferError, InferenceOutput},
     model::{Model, TensorInfo},
     tensor::{Element, Tensor, with_element},
 };
-
-use super::JsonElement;
 
 #[derive(serde::Serialize)]
 pub(crate) struct ServerMetadata {
@@ -72,8 +71,8 @@ pub(super) struct InferOutputTensor {
 
 pub(super) struct JsonData(Tensor);
 
-impl serde::Serialize for JsonData {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for JsonData {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         with_element!(self.0.datatype(), T => {
             let mut values: Vec<T> = Vec::new();
             T::read(self.0.as_bytes(), &mut values);
@@ -106,7 +105,7 @@ impl Formatter for NonFiniteFormatter {
     }
 }
 
-fn to_json_bytes<T: serde::Serialize>(value: &T) -> serde_json::Result<Vec<u8>> {
+fn to_json_bytes<T: Serialize>(value: &T) -> serde_json::Result<Vec<u8>> {
     let mut serializer = serde_json::Serializer::with_formatter(Vec::new(), NonFiniteFormatter);
     value.serialize(&mut serializer)?;
     Ok(serializer.into_inner())
@@ -123,17 +122,17 @@ pub(crate) enum InferResponse {
 }
 
 impl IntoResponse for InferResponse {
-    fn into_response(self) -> axum::response::Response {
+    fn into_response(self) -> Response {
         match self {
             InferResponse::Json(body) => match to_json_bytes(&body) {
                 Ok(json) => ([("content-type", "application/json")], json).into_response(),
-                Err(e) => crate::engine::InferError::Worker(e.to_string()).into_response(),
+                Err(e) => InferError::Worker(e.to_string()).into_response(),
             },
             InferResponse::Binary(body, bytes) => {
                 let mut out = match to_json_bytes(&body) {
                     Ok(json) => json,
                     Err(e) => {
-                        return crate::engine::InferError::Worker(e.to_string()).into_response();
+                        return InferError::Worker(e.to_string()).into_response();
                     }
                 };
                 let header_len = out.len();
@@ -218,8 +217,9 @@ impl InferResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{INFINITY, NAN, NEG_INFINITY, to_json_bytes};
     use serde_json::json;
+
+    use super::{INFINITY, NAN, NEG_INFINITY, to_json_bytes};
 
     fn text(value: impl serde::Serialize) -> String {
         String::from_utf8(to_json_bytes(&value).unwrap()).unwrap()

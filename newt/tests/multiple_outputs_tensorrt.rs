@@ -2,6 +2,12 @@
 
 mod common;
 
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::OnceLock,
+};
+
 use common::{
     fresh_repo, from_le_bytes, http, le_bytes, model_dir, onnx_multi_output_model, start,
 };
@@ -11,9 +17,6 @@ use newt::proto::{
     model_infer_request::{InferInputTensor, InferRequestedOutputTensor},
 };
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 
 // Engines are tied to a GPU and a TensorRT version, so the test builds its own. fp32 keeps
 // the expected values exact.

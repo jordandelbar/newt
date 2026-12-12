@@ -1,6 +1,4 @@
-use axum::body::Body;
-use axum::http::Request;
-use axum::response::Response;
+use axum::{body::Body, http::Request, response::Response};
 use tower::ServiceExt;
 
 async fn send(state: crate::AppState, request: Request<Body>) -> Response {
@@ -52,12 +50,15 @@ fn binary_request(path: &str, head: &serde_json::Value, raw: &[u8]) -> Request<B
 }
 
 mod model_ready {
-    use super::{get, json};
-    use crate::AppState;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
+
+    use super::{get, json};
+    use crate::{
+        AppState,
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     #[rstest]
     #[case::loaded(Load::Loaded(ModelInfo::resnet()), StatusCode::OK)]
@@ -89,12 +90,15 @@ mod model_ready {
 }
 
 mod model_config {
-    use super::{get, json};
-    use crate::AppState;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
+
+    use super::{get, json};
+    use crate::{
+        AppState,
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     #[rstest]
     #[case::latest("/v2/models/resnet/config")]
@@ -153,12 +157,15 @@ mod model_config {
 }
 
 mod model_metadata {
-    use super::{get, json};
-    use crate::AppState;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
+
+    use super::{get, json};
+    use crate::{
+        AppState,
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     #[tokio::test]
     async fn describes_the_signature_the_model_loaded_with() {
@@ -220,14 +227,17 @@ mod model_metadata {
 }
 
 mod model_infer {
-    use super::{get, json, post};
-    use crate::AppState;
-    use crate::model::{Model, ModelInfo};
-    use crate::tensor::{DataType, Shape, Tensor};
-    use crate::test_util::{Load, Worker};
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::json;
+
+    use super::{get, json, post};
+    use crate::{
+        AppState,
+        model::{Model, ModelInfo},
+        tensor::{DataType, Shape, Tensor},
+        test_util::{Load, Worker},
+    };
 
     const IMAGE: usize = 3 * 224 * 224;
 
@@ -571,15 +581,20 @@ mod model_infer {
 }
 
 mod binary_input {
-    use super::{binary_request, json, le_bytes, send};
-    use crate::AppState;
-    use crate::model::{Model, ModelInfo};
-    use crate::tensor::{DataType, Shape, Tensor};
-    use crate::test_util::Load;
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
     use rstest::rstest;
     use serde_json::{Value, json};
+
+    use super::{binary_request, json, le_bytes, send};
+    use crate::{
+        AppState,
+        model::{Model, ModelInfo},
+        tensor::{DataType, Shape, Tensor},
+        test_util::Load,
+    };
 
     const IMAGE: usize = 3 * 224 * 224;
 
@@ -789,13 +804,16 @@ mod binary_input {
 }
 
 mod binary_output {
-    use super::{bytes, from_le_bytes, json, post};
-    use crate::AppState;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::{Value, json};
+
+    use super::{bytes, from_le_bytes, json, post};
+    use crate::{
+        AppState,
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     const IMAGE: usize = 3 * 224 * 224;
 
@@ -900,13 +918,16 @@ mod binary_output {
 }
 
 mod multi_model {
-    use super::{get, json, post};
-    use crate::AppState;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::json;
+
+    use super::{get, json, post};
+    use crate::{
+        AppState,
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     const IMAGE: usize = 3 * 224 * 224;
 
@@ -988,13 +1009,16 @@ mod multi_model {
 
 /// The handler must follow the loaded signature, not ResNet's constants.
 mod another_signature {
-    use super::{binary_request, bytes, from_le_bytes, json, le_bytes, post, send};
-    use crate::AppState;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::json;
+
+    use super::{binary_request, bytes, from_le_bytes, json, le_bytes, post, send};
+    use crate::{
+        AppState,
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     #[tokio::test]
     async fn json_infer_uses_the_model_tensors() {
@@ -1079,15 +1103,18 @@ mod another_signature {
 }
 
 mod datatypes {
-    use super::{json, post};
-    use crate::AppState;
-    use crate::engine::InferenceOutput;
-    use crate::model::{Model, ModelInfo, TensorInfo};
-    use crate::tensor::{DataType, Shape, Tensor};
-    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::{Value, json};
+
+    use super::{json, post};
+    use crate::{
+        AppState,
+        engine::InferenceOutput,
+        model::{Model, ModelInfo, TensorInfo},
+        tensor::{DataType, Shape, Tensor},
+        test_util::Load,
+    };
 
     fn model(input: DataType, output: DataType) -> ModelInfo {
         let tensor =
@@ -1380,13 +1407,16 @@ mod datatypes {
 }
 
 mod versioned_routes {
-    use super::{get, json, post};
-    use crate::AppState;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::json;
+
+    use super::{get, json, post};
+    use crate::{
+        AppState,
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     const IMAGE: usize = 3 * 224 * 224;
 
@@ -1458,11 +1488,10 @@ mod versioned_routes {
 }
 
 mod live {
-    use super::get;
-    use crate::AppState;
-    use crate::model::Model;
-    use crate::test_util::Load;
     use axum::http::StatusCode;
+
+    use super::get;
+    use crate::{AppState, model::Model, test_util::Load};
 
     #[tokio::test]
     async fn is_200_while_the_model_is_still_loading() {
@@ -1476,12 +1505,15 @@ mod live {
 }
 
 mod ready {
-    use super::get;
-    use crate::AppState;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
+
+    use super::get;
+    use crate::{
+        AppState,
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     #[rstest]
     // Deliberate: an empty repository has nothing left to load, so it is ready.
@@ -1517,9 +1549,10 @@ mod ready {
 }
 
 mod server_metadata {
+    use axum::http::StatusCode;
+
     use super::{get, json};
     use crate::AppState;
-    use axum::http::StatusCode;
 
     #[tokio::test]
     async fn names_the_server_and_advertises_binary_tensor_data() {
@@ -1540,13 +1573,16 @@ mod server_metadata {
 }
 
 mod multiple_outputs {
-    use super::{bytes, from_le_bytes, json, post};
-    use crate::AppState;
-    use crate::model::{Model, ModelInfo};
-    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::{Value, json};
+
+    use super::{bytes, from_le_bytes, json, post};
+    use crate::{
+        AppState,
+        model::{Model, ModelInfo},
+        test_util::Load,
+    };
 
     const IMAGE: usize = 3 * 224 * 224;
 

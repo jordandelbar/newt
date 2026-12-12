@@ -1,9 +1,10 @@
-use std::collections::HashMap;
-use std::sync::RwLock;
+use std::{collections::HashMap, sync::RwLock};
 
-use crate::engine::InferError;
-use crate::model::{Model, Pipeline};
-use crate::repository::Repository;
+use crate::{
+    engine::InferError,
+    model::{Model, Pipeline},
+    repository::Repository,
+};
 
 #[derive(serde::Serialize)]
 pub(crate) struct IndexEntry {
@@ -191,9 +192,7 @@ impl Models {
 #[cfg(test)]
 mod tests {
     use super::Models;
-    use crate::engine::InferError;
-    use crate::model::Model;
-    use crate::test_util::Load;
+    use crate::{engine::InferError, model::Model, test_util::Load};
 
     fn models() -> Models {
         let (resnet, _jobs) = Model::stub("resnet", Load::Loading);

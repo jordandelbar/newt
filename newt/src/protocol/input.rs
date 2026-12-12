@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 
-use crate::engine::InferError;
-use crate::model::{Model, TensorInfo};
-use crate::tensor::{DataType, Shape, Tensor};
 use bytes::Bytes;
+
+use crate::{
+    engine::InferError,
+    model::{Model, TensorInfo},
+    tensor::{DataType, Shape, Tensor},
+};
 
 pub(crate) trait RequestInput {
     fn name(&self) -> &str;
@@ -237,12 +240,15 @@ pub(crate) fn check_json_input(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_batch, check_input, check_json_input, check_raw_input, dims, order_input};
-    use crate::engine::InferError;
-    use crate::model::TensorInfo;
-    use crate::tensor::{DataType, Dim, Shape};
     use bytes::Bytes;
     use rstest::rstest;
+
+    use super::{check_batch, check_input, check_json_input, check_raw_input, dims, order_input};
+    use crate::{
+        engine::InferError,
+        model::TensorInfo,
+        tensor::{DataType, Dim, Shape},
+    };
 
     fn declared(names: &[&str]) -> Vec<TensorInfo> {
         names

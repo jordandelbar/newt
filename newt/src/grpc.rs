@@ -1,8 +1,19 @@
-use crate::engine::{InferError, submit};
-use crate::model::{Model, TensorInfo};
-use crate::protocol::{RequestInput, check_raw_input, select_outputs};
-use crate::tensor::Tensor;
-use crate::{AppState, EXTENSIONS, SERVER_NAME, SERVER_VERSION};
+use std::marker::PhantomData;
+
+use prost::Message;
+use tonic::{
+    Request, Response, Status,
+    codec::{Codec, EncodeBuf, Encoder},
+};
+
+use crate::{
+    AppState, EXTENSIONS, SERVER_NAME, SERVER_VERSION,
+    engine::{InferError, submit},
+    model::{Model, TensorInfo},
+    protocol::{RequestInput, check_raw_input, select_outputs},
+    repository::effective_config,
+    tensor::Tensor,
+};
 
 pub mod proto {
     tonic::include_proto!("inference");
@@ -16,40 +27,38 @@ pub struct Service {
 impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
     async fn server_live(
         &self,
-        _request: tonic::Request<proto::ServerLiveRequest>,
-    ) -> Result<tonic::Response<proto::ServerLiveResponse>, tonic::Status> {
-        Ok(tonic::Response::new(proto::ServerLiveResponse {
-            live: true,
-        }))
+        _request: Request<proto::ServerLiveRequest>,
+    ) -> Result<Response<proto::ServerLiveResponse>, Status> {
+        Ok(Response::new(proto::ServerLiveResponse { live: true }))
     }
 
     async fn server_ready(
         &self,
-        _request: tonic::Request<proto::ServerReadyRequest>,
-    ) -> Result<tonic::Response<proto::ServerReadyResponse>, tonic::Status> {
-        Ok(tonic::Response::new(proto::ServerReadyResponse {
+        _request: Request<proto::ServerReadyRequest>,
+    ) -> Result<Response<proto::ServerReadyResponse>, Status> {
+        Ok(Response::new(proto::ServerReadyResponse {
             ready: self.state.models.all_ready(),
         }))
     }
 
     async fn model_ready(
         &self,
-        request: tonic::Request<proto::ModelReadyRequest>,
-    ) -> Result<tonic::Response<proto::ModelReadyResponse>, tonic::Status> {
+        request: Request<proto::ModelReadyRequest>,
+    ) -> Result<Response<proto::ModelReadyResponse>, Status> {
         let model = self
             .state
             .models
             .find(&request.get_ref().name, &request.get_ref().version)?;
-        Ok(tonic::Response::new(proto::ModelReadyResponse {
+        Ok(Response::new(proto::ModelReadyResponse {
             ready: model.ready_info().is_ok(),
         }))
     }
 
     async fn server_metadata(
         &self,
-        _request: tonic::Request<proto::ServerMetadataRequest>,
-    ) -> Result<tonic::Response<proto::ServerMetadataResponse>, tonic::Status> {
-        Ok(tonic::Response::new(proto::ServerMetadataResponse {
+        _request: Request<proto::ServerMetadataRequest>,
+    ) -> Result<Response<proto::ServerMetadataResponse>, Status> {
+        Ok(Response::new(proto::ServerMetadataResponse {
             name: SERVER_NAME.to_string(),
             version: SERVER_VERSION.to_string(),
             extensions: EXTENSIONS.iter().map(|e| e.to_string()).collect(),
@@ -58,32 +67,28 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
 
     async fn model_config(
         &self,
-        request: tonic::Request<proto::ModelConfigRequest>,
-    ) -> Result<tonic::Response<proto::ModelConfigResponse>, tonic::Status> {
+        request: Request<proto::ModelConfigRequest>,
+    ) -> Result<Response<proto::ModelConfigResponse>, Status> {
         let model = self
             .state
             .models
             .find(&request.get_ref().name, &request.get_ref().version)?;
         let info = model.ready_info()?;
-        Ok(tonic::Response::new(proto::ModelConfigResponse {
-            config: Some(crate::repository::effective_config(
-                &model.config,
-                &model.settings,
-                info,
-            )),
+        Ok(Response::new(proto::ModelConfigResponse {
+            config: Some(effective_config(&model.config, &model.settings, info)),
         }))
     }
 
     async fn model_metadata(
         &self,
-        request: tonic::Request<proto::ModelMetadataRequest>,
-    ) -> Result<tonic::Response<proto::ModelMetadataResponse>, tonic::Status> {
+        request: Request<proto::ModelMetadataRequest>,
+    ) -> Result<Response<proto::ModelMetadataResponse>, Status> {
         let model = self
             .state
             .models
             .find(&request.get_ref().name, &request.get_ref().version)?;
         let info = model.ready_info()?;
-        Ok(tonic::Response::new(proto::ModelMetadataResponse {
+        Ok(Response::new(proto::ModelMetadataResponse {
             name: model.name.clone(),
             versions: vec![model.version.to_string()],
             platform: model.platform.clone(),
@@ -102,8 +107,8 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
 
     async fn model_infer(
         &self,
-        request: tonic::Request<proto::ModelInferRequest>,
-    ) -> Result<tonic::Response<proto::ModelInferResponse>, tonic::Status> {
+        request: Request<proto::ModelInferRequest>,
+    ) -> Result<Response<proto::ModelInferResponse>, Status> {
         let request = request.into_inner();
         let name = request.model_name.clone();
         use tracing::Instrument as _;
@@ -111,7 +116,7 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
         self.infer(request)
             .instrument(span.clone())
             .await
-            .map(tonic::Response::new)
+            .map(Response::new)
             .map_err(|error| {
                 span.in_scope(|| error.log(&name));
                 error.into()
@@ -176,20 +181,20 @@ impl Service {
     }
 }
 
-impl From<InferError> for tonic::Status {
+impl From<InferError> for Status {
     fn from(error: InferError) -> Self {
         let message = error.to_string();
         match error {
-            InferError::BadRequest(_) => tonic::Status::invalid_argument(message),
+            InferError::BadRequest(_) => Status::invalid_argument(message),
             InferError::UnknownModel(_) | InferError::UnknownModelVersion { .. } => {
-                tonic::Status::not_found(message)
+                Status::not_found(message)
             }
-            InferError::QueueFull => tonic::Status::unavailable(message),
-            InferError::WorkerUnavailable => tonic::Status::unavailable(message),
-            InferError::Timeout => tonic::Status::deadline_exceeded(message),
-            InferError::Worker(_) => tonic::Status::internal(message),
+            InferError::QueueFull => Status::unavailable(message),
+            InferError::WorkerUnavailable => Status::unavailable(message),
+            InferError::Timeout => Status::deadline_exceeded(message),
+            InferError::Worker(_) => Status::internal(message),
             InferError::ModelNotReady(_) | InferError::ModelFailed { .. } => {
-                tonic::Status::unavailable(message)
+                Status::unavailable(message)
             }
         }
     }
@@ -246,38 +251,34 @@ fn decode(
 }
 
 #[derive(Default)]
-pub struct InferCodec<T, U>(std::marker::PhantomData<(T, U)>);
+pub struct InferCodec<T, U>(PhantomData<(T, U)>);
 
-impl<T, U> tonic::codec::Codec for InferCodec<T, U>
+impl<T, U> Codec for InferCodec<T, U>
 where
-    T: prost::Message + Send + 'static,
-    U: prost::Message + Default + Send + 'static,
+    T: Message + Send + 'static,
+    U: Message + Default + Send + 'static,
 {
     type Encode = T;
     type Decode = U;
     type Encoder = SizedEncoder<T>;
-    type Decoder = <tonic_prost::ProstCodec<T, U> as tonic::codec::Codec>::Decoder;
+    type Decoder = <tonic_prost::ProstCodec<T, U> as Codec>::Decoder;
 
     fn encoder(&mut self) -> Self::Encoder {
-        SizedEncoder(std::marker::PhantomData)
+        SizedEncoder(PhantomData)
     }
 
     fn decoder(&mut self) -> Self::Decoder {
-        tonic::codec::Codec::decoder(&mut tonic_prost::ProstCodec::<T, U>::default())
+        Codec::decoder(&mut tonic_prost::ProstCodec::<T, U>::default())
     }
 }
 
-pub struct SizedEncoder<T>(std::marker::PhantomData<T>);
+pub struct SizedEncoder<T>(PhantomData<T>);
 
-impl<T: prost::Message> tonic::codec::Encoder for SizedEncoder<T> {
+impl<T: Message> Encoder for SizedEncoder<T> {
     type Item = T;
-    type Error = tonic::Status;
+    type Error = Status;
 
-    fn encode(
-        &mut self,
-        item: Self::Item,
-        buf: &mut tonic::codec::EncodeBuf<'_>,
-    ) -> Result<(), Self::Error> {
+    fn encode(&mut self, item: Self::Item, buf: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
         buf.reserve(item.encoded_len());
         item.encode(buf)
             .expect("Message only errors if not enough space");

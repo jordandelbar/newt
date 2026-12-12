@@ -1,9 +1,14 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use tokio::sync::{
-    OwnedSemaphorePermit, Semaphore, mpsc,
-    oneshot::{self, Sender},
+use tokio::{
+    sync::{
+        OwnedSemaphorePermit, Semaphore, mpsc,
+        oneshot::{self, Sender},
+    },
+    time,
 };
 
 use crate::tensor::Tensor;
@@ -81,8 +86,8 @@ pub struct Job {
     pub reply: Sender<Result<InferenceOutput, Error>>,
     pub tensors: Vec<Tensor>,
     pub batch_size: usize,
-    pub deadline: Option<std::time::Instant>,
-    pub admission_timestamp: std::time::Instant,
+    pub deadline: Option<Instant>,
+    pub admission_timestamp: Instant,
     pub request_span: tracing::Span,
     pub phase: tracing::Span,
     pub(crate) permit: Option<OwnedSemaphorePermit>,
@@ -93,9 +98,9 @@ impl Job {
         reply_tx: oneshot::Sender<Result<InferenceOutput, Error>>,
         tensors: Vec<Tensor>,
         batch_size: usize,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<Instant>,
     ) -> Self {
-        let admission_timestamp = std::time::Instant::now();
+        let admission_timestamp = Instant::now();
         let request_span = tracing::Span::current();
         let phase = tracing::info_span!(parent: &request_span, "queue_wait");
         Self {
@@ -155,14 +160,14 @@ pub(crate) async fn submit(
     batch_size: usize,
     timeout: Option<Duration>,
 ) -> Result<InferenceOutput, InferError> {
-    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    let deadline = timeout.map(|t| Instant::now() + t);
     let (sender, receiver) = oneshot::channel();
     let job = Job::new(sender, tensors, batch_size, deadline);
 
     queue.send(job)?;
 
     let reply = match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline.into(), receiver)
+        Some(deadline) => time::timeout_at(deadline.into(), receiver)
             .await
             .map_err(|_| InferError::Timeout)?,
         None => receiver.await,

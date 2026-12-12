@@ -1,9 +1,12 @@
-use super::{ModelInstance, split_outputs, stacked_dims};
-use crate::engine::{Error, InferenceOutput};
-use crate::grpc::proto::ModelConfig;
-use crate::model::{AUTOFILLED_MAX_BATCH, DeclaredTensor, ModelInfo};
-use crate::tensor::{DataType, Shape, Tensor};
 use bytes::Bytes;
+
+use super::{ModelInstance, split_outputs, stacked_dims};
+use crate::{
+    engine::{Error, InferenceOutput},
+    grpc::proto::ModelConfig,
+    model::{AUTOFILLED_MAX_BATCH, DeclaredTensor, ModelInfo},
+    tensor::{DataType, Shape, Tensor},
+};
 
 #[cfg(target_endian = "big")]
 compile_error!("the TensorRT backend assumes a little-endian host");
@@ -199,8 +202,10 @@ fn explain_load_error(message: &str) -> Error {
 #[cfg(all(test, feature = "ort-cuda"))]
 mod tests {
     use super::*;
-    use crate::backend::{OrtInstance, RunBatch};
-    use crate::test_util::{resnet_tensors, tensors};
+    use crate::{
+        backend::{OrtInstance, RunBatch},
+        test_util::{resnet_tensors, tensors},
+    };
 
     const IMAGE: usize = 3 * 224 * 224;
     const MODEL_PATH: &str = concat!(
