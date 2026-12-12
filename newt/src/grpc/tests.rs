@@ -52,7 +52,8 @@ mod server_live {
     use super::service;
     use crate::grpc::proto::ServerLiveRequest;
     use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::model::{Load, Model};
+    use crate::model::Model;
+    use crate::test_util::Load;
     use tonic::Request;
 
     #[tokio::test]
@@ -72,7 +73,8 @@ mod server_ready {
     use super::service;
     use crate::grpc::proto::ServerReadyRequest;
     use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use rstest::rstest;
     use tonic::Request;
 
@@ -105,7 +107,8 @@ mod server_ready {
 mod model_ready {
     use super::{ready_request, service};
     use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use rstest::rstest;
     use tonic::{Code, Request};
 
@@ -185,8 +188,9 @@ mod model_config {
     use super::service;
     use crate::grpc::proto::ModelConfigRequest;
     use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
     use crate::repository::effective_config;
+    use crate::test_util::Load;
     use tonic::{Code, Request};
 
     fn request(name: &str) -> Request<ModelConfigRequest> {
@@ -226,7 +230,8 @@ mod model_metadata {
     use crate::grpc::proto::ModelMetadataResponse;
     use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
     use crate::grpc::proto::model_metadata_response::TensorMetadata;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use rstest::rstest;
     use tonic::{Code, Request};
 
@@ -307,7 +312,8 @@ mod model_infer {
     use crate::grpc::proto::model_infer_request::InferRequestedOutputTensor;
     use crate::grpc::proto::model_infer_response::InferOutputTensor;
     use crate::grpc::proto::{ModelInferRequest, ModelInferResponse};
-    use crate::model::{Load, Model, ModelInfo, Worker};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::{Load, Worker};
     use rstest::rstest;
     use tonic::{Code, Request};
 
@@ -696,7 +702,8 @@ mod another_signature {
     use crate::grpc::proto::grpc_inference_service_server::GrpcInferenceService;
     use crate::grpc::proto::model_infer_response::InferOutputTensor;
     use crate::grpc::proto::{ModelInferRequest, ModelInferResponse};
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use rstest::rstest;
     use tonic::{Code, Request};
 

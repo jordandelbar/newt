@@ -200,7 +200,7 @@ fn explain_load_error(message: &str) -> Error {
 mod tests {
     use super::*;
     use crate::backend::{OrtInstance, RunBatch};
-    use crate::tensor::{resnet_tensors, tensors};
+    use crate::test_util::{resnet_tensors, tensors};
 
     const IMAGE: usize = 3 * 224 * 224;
     const MODEL_PATH: &str = concat!(
@@ -259,7 +259,7 @@ mod tests {
     fn trt(precision: &str) -> TensorrtInstance {
         TensorrtInstance::load(
             &format!("{ENGINES}/sm_75.{precision}.engine"),
-            &crate::model::batched_config(8),
+            &crate::test_util::batched_config(8),
         )
         .expect("engine load failed")
     }
@@ -280,7 +280,7 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn model_facts_come_from_the_engine() {
         let onnx =
-            crate::backend::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8))
+            crate::backend::onnx::read_model_info(MODEL_PATH, &crate::test_util::batched_config(8))
                 .unwrap();
         for precision in ["fp32", "fp16"] {
             assert_eq!(
@@ -293,7 +293,7 @@ mod tests {
 
     fn reference() -> Vec<InferenceOutput> {
         let info =
-            crate::backend::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8))
+            crate::backend::onnx::read_model_info(MODEL_PATH, &crate::test_util::batched_config(8))
                 .unwrap();
         OrtInstance::load(MODEL_PATH, info)
             .unwrap()
@@ -341,11 +341,12 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn errors_are_results_not_crashes() {
         assert!(
-            TensorrtInstance::load("/dev/null", &crate::model::batched_config(8)).is_err(),
+            TensorrtInstance::load("/dev/null", &crate::test_util::batched_config(8)).is_err(),
             "empty engine accepted"
         );
         assert!(
-            TensorrtInstance::load("/no/such/engine", &crate::model::batched_config(8)).is_err(),
+            TensorrtInstance::load("/no/such/engine", &crate::test_util::batched_config(8))
+                .is_err(),
             "missing file accepted"
         );
 

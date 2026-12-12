@@ -54,7 +54,8 @@ fn binary_request(path: &str, head: &serde_json::Value, raw: &[u8]) -> Request<B
 mod model_ready {
     use super::{get, json};
     use crate::AppState;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
 
@@ -90,7 +91,8 @@ mod model_ready {
 mod model_config {
     use super::{get, json};
     use crate::AppState;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
 
@@ -153,7 +155,8 @@ mod model_config {
 mod model_metadata {
     use super::{get, json};
     use crate::AppState;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
 
@@ -219,8 +222,9 @@ mod model_metadata {
 mod model_infer {
     use super::{get, json, post};
     use crate::AppState;
-    use crate::model::{Load, Model, ModelInfo, Worker};
+    use crate::model::{Model, ModelInfo};
     use crate::tensor::{DataType, Shape, Tensor};
+    use crate::test_util::{Load, Worker};
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::json;
@@ -569,8 +573,9 @@ mod model_infer {
 mod binary_input {
     use super::{binary_request, json, le_bytes, send};
     use crate::AppState;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
     use crate::tensor::{DataType, Shape, Tensor};
+    use crate::test_util::Load;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use rstest::rstest;
@@ -786,7 +791,8 @@ mod binary_input {
 mod binary_output {
     use super::{bytes, from_le_bytes, json, post};
     use crate::AppState;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::{Value, json};
@@ -896,7 +902,8 @@ mod binary_output {
 mod multi_model {
     use super::{get, json, post};
     use crate::AppState;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::json;
@@ -983,7 +990,8 @@ mod multi_model {
 mod another_signature {
     use super::{binary_request, bytes, from_le_bytes, json, le_bytes, post, send};
     use crate::AppState;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::json;
@@ -1074,8 +1082,9 @@ mod datatypes {
     use super::{json, post};
     use crate::AppState;
     use crate::engine::InferenceOutput;
-    use crate::model::{Load, Model, ModelInfo, TensorInfo};
+    use crate::model::{Model, ModelInfo, TensorInfo};
     use crate::tensor::{DataType, Shape, Tensor};
+    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::{Value, json};
@@ -1373,7 +1382,8 @@ mod datatypes {
 mod versioned_routes {
     use super::{get, json, post};
     use crate::AppState;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::json;
@@ -1450,7 +1460,8 @@ mod versioned_routes {
 mod live {
     use super::get;
     use crate::AppState;
-    use crate::model::{Load, Model};
+    use crate::model::Model;
+    use crate::test_util::Load;
     use axum::http::StatusCode;
 
     #[tokio::test]
@@ -1467,7 +1478,8 @@ mod live {
 mod ready {
     use super::get;
     use crate::AppState;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
 
@@ -1530,7 +1542,8 @@ mod server_metadata {
 mod multiple_outputs {
     use super::{bytes, from_le_bytes, json, post};
     use crate::AppState;
-    use crate::model::{Load, Model, ModelInfo};
+    use crate::model::{Model, ModelInfo};
+    use crate::test_util::Load;
     use axum::http::StatusCode;
     use rstest::rstest;
     use serde_json::{Value, json};

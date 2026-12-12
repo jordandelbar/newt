@@ -151,7 +151,7 @@ impl RunBatch for TractInstance {
 mod tests {
     use super::*;
     use crate::backend::RunBatch;
-    use crate::tensor::{resnet_tensors, tensors};
+    use crate::test_util::{resnet_tensors, tensors};
 
     const IMAGE: usize = 3 * 224 * 224;
     const MODEL_PATH: &str = concat!(
@@ -189,7 +189,7 @@ mod tests {
     fn tract_backend_batches_like_single_images_and_survives_bad_input() {
         let mut instance = TractInstance::load(
             MODEL_PATH,
-            crate::backend::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8))
+            crate::backend::onnx::read_model_info(MODEL_PATH, &crate::test_util::batched_config(8))
                 .unwrap(),
         )
         .expect("model setup failed");

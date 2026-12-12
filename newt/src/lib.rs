@@ -9,6 +9,8 @@ mod registry;
 mod repository;
 mod server;
 mod tensor;
+#[cfg(test)]
+mod test_util;
 
 mod grpc;
 

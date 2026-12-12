@@ -128,7 +128,7 @@ impl RunBatch for OrtInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::{resnet_tensors, tensors};
+    use crate::test_util::{resnet_tensors, tensors};
 
     #[cfg(feature = "ort-cuda")]
     mod arena {
@@ -185,8 +185,11 @@ mod tests {
         fn ort_backend_batches_like_single_images_and_survives_bad_input() {
             let mut instance = OrtInstance::load(
                 MODEL_PATH,
-                crate::backend::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8))
-                    .unwrap(),
+                crate::backend::onnx::read_model_info(
+                    MODEL_PATH,
+                    &crate::test_util::batched_config(8),
+                )
+                .unwrap(),
             )
             .expect("model setup failed");
             let first = vec![0.0; IMAGE];
