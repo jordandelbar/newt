@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use crate::grpc::{Service, proto::grpc_inference_service_server::GrpcInferenceServiceServer};
 use crate::http::app;
-use crate::models::Models;
+use crate::registry::Models;
 use crate::{AppState, Config};
 
 pub struct Server {

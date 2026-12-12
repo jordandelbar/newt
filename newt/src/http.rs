@@ -267,7 +267,7 @@ async fn infer(
 
 pub(crate) async fn repository_index(
     axum::extract::State(state): axum::extract::State<AppState>,
-) -> Result<axum::Json<Vec<crate::models::IndexEntry>>, InferError> {
+) -> Result<axum::Json<Vec<crate::registry::IndexEntry>>, InferError> {
     state
         .models
         .index()
