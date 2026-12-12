@@ -16,7 +16,7 @@ pub struct Metrics {
     pub compute: Histogram,
     pub batch_size: Histogram,
     pub requests: Family<Vec<(String, String)>, Counter>,
-    pub skipped_jobs: Family<Vec<(String, String)>, Counter>,
+    pub skipped_requests: Family<Vec<(String, String)>, Counter>,
 }
 
 pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
@@ -25,7 +25,7 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let compute = Histogram::new(exponential_buckets(0.001, 2.0, 8));
     let batch_size = Histogram::new(exponential_buckets(1.0, 2.0, 6));
     let requests = Family::<Vec<(String, String)>, Counter>::default();
-    let skipped_jobs = Family::<Vec<(String, String)>, Counter>::default();
+    let skipped_requests = Family::<Vec<(String, String)>, Counter>::default();
     registry.register(
         "queue_duration_seconds",
         "Time from admission to batch start",
@@ -43,9 +43,9 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     );
     registry.register("requests", "HTTP requests by status code", requests.clone());
     registry.register(
-        "skipped_jobs",
-        "Number of skipped jobs",
-        skipped_jobs.clone(),
+        "skipped_requests",
+        "Requests skipped because the client was already gone",
+        skipped_requests.clone(),
     );
     Metrics {
         registry,
@@ -53,7 +53,7 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         compute,
         batch_size,
         requests,
-        skipped_jobs,
+        skipped_requests,
     }
 });
 

@@ -423,7 +423,7 @@ fn parked_job() -> Job {
         batch_size: 1,
         deadline: Some(now + std::time::Duration::from_secs(30)),
         admission_timestamp: now,
-        request: tracing::Span::none(),
+        request_span: tracing::Span::none(),
         phase: tracing::Span::none(),
         permit: None,
     }
