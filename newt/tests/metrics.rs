@@ -42,7 +42,7 @@ fn delta(before: &str, after: &str, series: &str) -> f64 {
 async fn metrics_endpoint_serves_prometheus_text() {
     let _guard = LOCK.lock().await;
     let server = start().await;
-    // Send one request first: labelled families (requests, skipped_jobs) only appear once
+    // Send one request first: labelled families (requests, skipped_requests) only appear once
     // they have a label set.
     let infer = http(
         &server,

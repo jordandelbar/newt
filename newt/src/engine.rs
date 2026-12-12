@@ -77,7 +77,7 @@ pub struct Job {
     pub batch_size: usize,
     pub deadline: Option<std::time::Instant>,
     pub admission_timestamp: std::time::Instant,
-    pub request: tracing::Span,
+    pub request_span: tracing::Span,
     pub phase: tracing::Span,
     pub(crate) permit: Option<OwnedSemaphorePermit>,
 }
@@ -90,22 +90,22 @@ impl Job {
         deadline: Option<std::time::Instant>,
     ) -> Self {
         let admission_timestamp = std::time::Instant::now();
-        let request = tracing::Span::current();
-        let phase = tracing::info_span!(parent: &request, "queue_wait");
+        let request_span = tracing::Span::current();
+        let phase = tracing::info_span!(parent: &request_span, "queue_wait");
         Self {
             reply: reply_tx,
             tensors,
             batch_size,
             deadline,
             admission_timestamp,
-            request,
+            request_span,
             phase,
             permit: None,
         }
     }
 
     fn start_batch(&mut self) {
-        self.phase = tracing::info_span!(parent: &self.request, "batch");
+        self.phase = tracing::info_span!(parent: &self.request_span, "batch");
     }
 
     fn same_item_dims(&self, other: &Job) -> bool {
@@ -369,7 +369,7 @@ fn start(
     METRICS.batch_size.observe(rows as f64);
     let compute = batch
         .iter()
-        .map(|job| tracing::info_span!(parent: &job.request, "compute", batch_size = rows))
+        .map(|job| tracing::info_span!(parent: &job.request_span, "compute", batch_size = rows))
         .collect();
     let mut inputs: Vec<Vec<Tensor>> = (0..batch[0].tensors.len())
         .map(|_| Vec::with_capacity(batch.len()))
@@ -427,7 +427,7 @@ fn live_jobs(batch: Batch) -> Batch {
         .filter_map(|job| {
             if job.reply.is_closed() {
                 METRICS
-                    .skipped_jobs
+                    .skipped_requests
                     .get_or_create(&vec![("reason".to_string(), "cancelled".to_string())])
                     .inc();
                 return None;
@@ -437,7 +437,7 @@ fn live_jobs(batch: Batch) -> Batch {
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
                 METRICS
-                    .skipped_jobs
+                    .skipped_requests
                     .get_or_create(&vec![("reason".to_string(), "expired".to_string())])
                     .inc();
                 let _ = job.reply.send(Err("deadline expired".to_string()));
@@ -498,7 +498,7 @@ mod tests {
                 reply,
                 deadline: Some(std::time::Instant::now() + Duration::from_secs(30)),
                 admission_timestamp: std::time::Instant::now(),
-                request: tracing::Span::none(),
+                request_span: tracing::Span::none(),
                 phase: tracing::Span::none(),
                 permit: None,
             },
