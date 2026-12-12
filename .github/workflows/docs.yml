@@ -1,0 +1,65 @@
+name: docs
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths: ["docs/**", ".github/workflows/docs.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: docs
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - name: Build the book
+        run: nix shell --inputs-from . nixpkgs#mdbook -c mdbook build docs
+      - name: Publish to gh-pages
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          case "$REF" in
+            refs/tags/v*) version=$(echo "${REF_NAME#v}" | cut -d. -f1,2) ;;
+            *) version=main ;;
+          esac
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch origin gh-pages; then
+            git worktree add site FETCH_HEAD
+            git -C site switch -c gh-pages
+          else
+            git worktree add --orphan -b gh-pages site
+          fi
+
+          rm -rf "site/$version"
+          cp -r docs/book "site/$version"
+
+          # main first (once it is published), then releases newest first.
+          [ -f site/versions.json ] || echo '[]' > site/versions.json
+          has_main=$([ -d site/main ] && echo true || echo false)
+          jq --arg v "$version" --argjson has_main "$has_main" '
+            ([.[], $v] | map(select(. != "main")) | unique
+              | sort_by(split(".") | map(tonumber)) | reverse) as $releases
+            | (if $has_main then ["main"] else [] end) + $releases' site/versions.json > site/versions.tmp
+          mv site/versions.tmp site/versions.json
+
+          # The site root opens the latest release, or main before the first one.
+          latest=$(jq -r 'map(select(. != "main")) | .[0] // "main"' site/versions.json)
+          printf '<!DOCTYPE html>\n<meta http-equiv="refresh" content="0; url=%s/">\n' "$latest" > site/index.html
+          touch site/.nojekyll
+
+          git -C site add -A
+          git -C site commit -m "docs: publish $version from ${GITHUB_SHA::7}" || exit 0
+          git -C site push origin gh-pages

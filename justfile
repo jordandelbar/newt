@@ -9,3 +9,6 @@ coverage:
   cargo llvm-cov --workspace --locked --html
   cargo llvm-cov report --lcov --output-path target/llvm-cov/lcov.info
   cargo llvm-cov report
+
+docs:
+  mdbook serve docs --port 4000 --open

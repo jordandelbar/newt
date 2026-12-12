@@ -28,6 +28,7 @@
             pkg-config
             jujutsu
             just
+            mdbook
             lefthook
             commitlint
             actionlint

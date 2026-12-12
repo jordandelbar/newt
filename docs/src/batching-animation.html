@@ -1,0 +1,1857 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>How newt batches requests</title>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link
+            href="https://fonts.googleapis.com/css2?family=Spectral:wght@500&family=Inter:wght@400;600&display=swap"
+            rel="stylesheet"
+        />
+        <style>
+            :root {
+                color-scheme: light dark;
+                --bg: light-dark(#fff, #0b0b0b);
+                --ink: light-dark(#111, #ececec);
+                --mute: light-dark(#5f6470, #9a9a9a);
+                --line: light-dark(#e2e2e2, #262626);
+                --panel: light-dark(#f5f5f4, #151515);
+                --acc: light-dark(#b84400, #f0883e);
+                --on-acc: light-dark(#fff, #000);
+                --b: light-dark(#2f6fd6, #6aa0ff);
+                --c: light-dark(#b8329e, #d460bd);
+                --ok: light-dark(#128a4f, #3ccf87);
+                --bad: light-dark(#d1242f, #ff6b6b);
+            }
+            :root[data-theme="light"] {
+                color-scheme: light;
+            }
+            :root[data-theme="dark"] {
+                color-scheme: dark;
+            }
+            * {
+                box-sizing: border-box;
+                min-width: 0;
+            }
+            body {
+                margin: 0;
+                background: var(--bg);
+                color: var(--ink);
+                font:
+                    16px/1.55 Inter,
+                    system-ui,
+                    sans-serif;
+                overflow-x: clip;
+            }
+            .band {
+                padding: clamp(28px, 4vw, 56px) max(5vw, 16px);
+                max-width: 1240px;
+                margin: 0 auto;
+            }
+            h1,
+            h2 {
+                font-family: Spectral, Georgia, serif;
+                font-weight: 500;
+                line-height: 1.05;
+                text-wrap: balance;
+                margin: 0 0 0.4em;
+            }
+            h1 {
+                font-size: clamp(32px, 5vw, 48px);
+            }
+            h2 {
+                font-size: 28px;
+                margin-top: 1.6em;
+            }
+            .lede {
+                font-size: 17px;
+                max-width: 68ch;
+                color: var(--mute);
+                margin: 0;
+            }
+            #tabs {
+                font:
+                    600 15px Inter,
+                    sans-serif;
+                color: var(--ink);
+                background: var(--bg);
+                border: 1px solid var(--line);
+                border-radius: 8px;
+                padding: 4px 8px;
+                min-height: 32px;
+                margin: 0 0 8px -9px;
+                cursor: pointer;
+            }
+            .code {
+                font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            }
+            #sTitle {
+                min-height: 1lh;
+            }
+            #sText {
+                min-height: 3lh;
+            }
+            #sText code {
+                font:
+                    0.9em ui-monospace,
+                    SFMono-Regular,
+                    Menlo,
+                    monospace;
+                background: var(--bg);
+                padding: 1px 5px;
+                border-radius: 5px;
+            }
+            #sText a {
+                color: light-dark(#b84400, #f0883e); /* same as the book's links */
+            }
+            button:focus-visible,
+            input:focus-visible {
+                outline: 3px solid var(--acc);
+                outline-offset: 2px;
+            }
+            .stage {
+                margin-top: 8px;
+            }
+            .fig {
+                background: var(--panel);
+                border-radius: 14px;
+                padding: 8px;
+            }
+            .fig svg {
+                display: block;
+                width: 100%;
+                height: auto;
+            }
+            /* Too narrow to read the diagram: ask for landscape. Width, not orientation:
+               inside the book's tall iframe, orientation is always portrait. */
+            @media (max-width: 560px) {
+                .fig {
+                    position: relative;
+                }
+                .fig svg {
+                    opacity: 0.25;
+                }
+                .fig::before {
+                    content: "Turn your phone sideways to watch the animation.";
+                    position: absolute;
+                    inset: 0;
+                    display: grid;
+                    place-items: center;
+                    padding: 16px;
+                    text-align: center;
+                    font: 600 15px Inter, system-ui, sans-serif;
+                    color: var(--ink);
+                    z-index: 1;
+                }
+            }
+            .ctl {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 8px;
+                align-items: center;
+                padding: 8px 6px 4px;
+            }
+            .btn {
+                font:
+                    600 13px Inter,
+                    sans-serif;
+                min-height: 32px;
+                padding: 0 12px;
+                border-radius: 8px;
+                border: 1px solid var(--line);
+                background: var(--bg);
+                color: var(--ink);
+                cursor: pointer;
+            }
+            .btn.pri {
+                background: var(--acc);
+                border-color: var(--acc);
+                color: var(--on-acc);
+            }
+            .ctl {
+                flex-direction: column;
+                align-items: stretch;
+                gap: 10px;
+            }
+            .clock {
+                margin-left: auto;
+                font:
+                    600 15px Inter,
+                    sans-serif;
+                font-variant-numeric: tabular-nums;
+                white-space: nowrap;
+            }
+            .note {
+                background: var(--panel);
+                border-radius: 14px;
+                padding: 16px;
+            }
+            .note h3 {
+                margin: 0 0 6px;
+                font-size: 17px;
+            }
+            .note p {
+                margin: 0 0 8px;
+                font-size: 15px;
+            }
+            #chapter {
+                margin: 20px 0 16px;
+            }
+            .rule {
+                border-left: 3px solid var(--acc);
+                padding-left: 10px;
+            }
+            .rule:empty {
+                display: none;
+            }
+            code {
+                font:
+                    13px ui-monospace,
+                    SFMono-Regular,
+                    Menlo,
+                    monospace;
+                overflow-wrap: anywhere;
+            }
+            .small {
+                font-size: 13px;
+                color: var(--mute);
+            }
+            svg [data-id] {
+                cursor: pointer;
+            }
+            .nav {
+                display: flex;
+                gap: 8px;
+                margin-top: 6px;
+            }
+            #next:disabled {
+                opacity: 0.35;
+                cursor: default;
+            }
+            svg text {
+                font-family: Inter, sans-serif;
+                fill: var(--ink);
+            }
+            svg .m {
+                fill: var(--mute);
+            }
+            input[type="range"] {
+                accent-color: var(--acc);
+            }
+            .embedded .band {
+                padding: 0;
+                max-width: none;
+            }
+            .embedded .band > h1,
+            .embedded .lede {
+                display: none;
+            }
+            .embedded #chapter {
+                margin-top: 0;
+            }
+        </style>
+        <script>
+            if (window.top !== window.self)
+                document.documentElement.classList.add("embedded");
+        </script>
+    </head>
+    <body>
+        <div class="band">
+            <h1>How newt batches requests</h1>
+            <p class="lede">
+                Each model gets one batcher thread. It groups queued requests
+                into batches and hands a batch over only when a GPU worker asks
+                for one. Pick a chapter and watch the tokens move: each step
+                explains what just happened.
+            </p>
+
+            <div class="note" id="chapter">
+                <select id="tabs" aria-label="Chapter"></select>
+                <h3 id="sTitle"></h3>
+                <p id="sText"></p>
+                <p class="rule" id="sRule"></p>
+                <div class="nav">
+                    <button class="btn" id="back" hidden>Back</button
+                    ><button class="btn pri" id="next" hidden>Next</button>
+                </div>
+            </div>
+
+            <div class="stage">
+                <div class="fig">
+                    <svg
+                        id="svg"
+                        viewBox="0 36 1000 414"
+                        role="img"
+                        aria-label="Animated pipeline: clients, queue, batcher, next batch, GPU workers, answers"
+                    ></svg>
+                    <div class="ctl">
+                        <span class="clock" id="clock">t = 0.00 ms</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <script>
+            {
+                const S = {
+                    big: {
+                        name: "Big picture",
+                        cfg: {},
+                        arr: [[0.5], [1.1], [1.5], [1.8], [3], [3.6]],
+                        text: "One model: a [queue](glossary.html#queue), a batcher that forms [batches](glossary.html#batch), and one GPU [worker](glossary.html#worker). Clients send it requests. Each chapter pauses at the moments worth explaining.",
+                        rule: "",
+                        ev: [
+                            {
+                                on: (e) => e.ref === "gpu_worker",
+                                title: "The worker asks first",
+                                text: "Before any request arrives, the worker signals that it can take a batch. The batcher does nothing until then.",
+                            },
+                            {
+                                on: (e) => e.text.includes("admitted"),
+                                title: "A request enters the queue",
+                                text: "Newt accepts the request and puts it in the queue, which uses one of its places. The client now waits for its answer. The request's [delay](glossary.html#delay) starts now.",
+                            },
+                            {
+                                on: (e) => e.ref === "PendingBatch::new",
+                                title: "The batcher opens a batch",
+                                text: "The batcher takes the request from the queue. No open batch has this [shape](glossary.html#shape), so it starts a new one. The batch's delay counts from when its first request arrived.",
+                            },
+                            {
+                                on: (e) => e.ref === "PendingBatch::push",
+                                title: "Same shape, so it joins",
+                                text: "The next request has the same shape, so it joins the open batch. Had it pushed the batch past `max_batch_size` [rows](glossary.html#row), it would have started a new one.",
+                            },
+                            {
+                                on: (e) => e.ref === "pick",
+                                title: "Full, so it leaves now",
+                                text: "A full batch does not wait for its delay ([rule 2](batching.html#rule-2)). It moves on to the worker, and its requests free their places in the queue.",
+                            },
+                            {
+                                on: (e) => e.ref === "start",
+                                title: "The worker runs the batch",
+                                text: "The worker skips requests whose client already gave up, stacks the rest into one input and runs the model once.",
+                            },
+                            {
+                                on: (e) =>
+                                    e.text.includes("admitted") &&
+                                    st.phase === "wait" &&
+                                    st.workers[0].flight.length > 0,
+                                title: "Meanwhile, requests wait in the queue",
+                                text: "While the worker is busy, new requests stay in the queue. Nothing is grouped until the worker asks for another batch, but each request's delay is already running.",
+                            },
+                            {
+                                on: (e) => e.ref === "finish_oldest",
+                                title: "Each client gets its own answer",
+                                text: "The output is split back by rows and each client gets its own part. Then the worker asks for more. Until now the batcher was blocked waiting for that signal, without looking at the queue. It now takes #5 and #6 into one batch, due at 7 ms: 4 ms after #5 arrived.",
+                            },
+                            {
+                                on: (e) =>
+                                    e.ref === "pick" &&
+                                    e.text.includes("ran out"),
+                                title: "Quiet traffic: the delay decides",
+                                text: "#5 and #6 do not fill the batch, so it waits for its delay. Between checks, newt sleeps 50 µs or until the oldest batch is due, whichever comes first: a batch due at 6.97 ms gets a check at 6.95 ms, then a 20 µs sleep. A batch is never late: this one leaves half full at 7 ms ([rule 1](batching.html#rule-1)).",
+                            },
+                            {
+                                on: (e) =>
+                                    e.ref === "finish_oldest" &&
+                                    e.text.includes("#6"),
+                                title: "Back to the clients",
+                                text: "#5 and #6 get their answers too. That is the whole loop: each chapter after this one zooms in on one rule.",
+                            },
+                        ],
+                    },
+                    full: {
+                        name: "Batch fills up",
+                        cfg: {},
+                        arr: [
+                            [0.5],
+                            [0.9],
+                            [1.3],
+                            [1.6],
+                            [9],
+                            [9.3],
+                            [9.5],
+                            [9.8],
+                        ],
+                        text: "Four requests arrive well inside the 4 ms delay.",
+                        rule: "",
+                        ev: [
+                            {
+                                on: (e) => e.ref === "pick",
+                                title: "Full at 4 rows: it leaves right away",
+                                text: "The fourth request fills the batch, so it leaves without waiting for the delay ([rule 2](batching.html#rule-2)).",
+                            },
+                        ],
+                    },
+                    delay: {
+                        name: "Quiet traffic",
+                        cfg: {},
+                        arr: [[0.5], [2], [10]],
+                        text: "Only a few requests show up, far apart.",
+                        rule: "",
+                        ev: [
+                            {
+                                on: (e) =>
+                                    e.ref === "pick" &&
+                                    e.text.includes("ran out"),
+                                title: "Half full, but time is up",
+                                text: "The batch leaves 4 ms after its first request arrived, with 2 of its 4 rows filled ([rule 1](batching.html#rule-1)).",
+                            },
+                            {
+                                on: (e) =>
+                                    e.ref === "pick" &&
+                                    e.text.includes("ran out"),
+                                title: "A lone request waits too",
+                                text: "This request is alone and still waits the full delay. On a quiet model, batching only adds latency: that is the trade-off the delay makes.",
+                            },
+                        ],
+                    },
+                    load: {
+                        name: "Under load",
+                        cfg: { base: 6 },
+                        arr: Array.from({ length: 20 }, (_, i) => [
+                            0.5 + i * 0.7,
+                        ]),
+                        text: "The GPU is slower than the arrivals.",
+                        rule: "",
+                        ev: [
+                            {
+                                on: (e) =>
+                                    e.text.includes("admitted") &&
+                                    st.phase === "wait" &&
+                                    st.queue.length >= 3,
+                                title: "They wait in the queue",
+                                text: "The worker is busy, so requests pile up in the queue rather than in batches.",
+                            },
+                            {
+                                on: (e) => e.ref === "pick",
+                                title: "One pass, one full batch",
+                                text: "The worker asked, so the batcher took the whole queue at once. These requests already waited longer than the delay, so the batch leaves immediately ([rule 1](batching.html#rule-1)). Under load, batches fill on their own and the delay costs nothing.",
+                            },
+                        ],
+                    },
+                    shapes: {
+                        name: "Mixed shapes",
+                        cfg: { base: 1.5 },
+                        arr: [
+                            [0.3, 4, "A"],
+                            [0.8, 1, "A"],
+                            [1.2, 1, "B"],
+                            [1.6, 1, "A"],
+                            [2.2, 1, "B"],
+                            [2.8, 1, "A"],
+                        ],
+                        text: "These requests come in two different [shapes](glossary.html#shape). Requests share a batch only when their shapes match.",
+                        rule: "",
+                        ev: [
+                            {
+                                on: (e) => e.ref === "pick",
+                                title: "A full batch first",
+                                text: "#1 has 4 rows, a full batch by itself, so it leaves at once. The worker is busy with it while the next requests wait in the queue.",
+                            },
+                            {
+                                on: (e) =>
+                                    e.ref === "PendingBatch::new" &&
+                                    st.pending.length === 2,
+                                title: "One batch per shape",
+                                text: "The worker asked, so the batcher takes the queue. #2 opened a batch, and #3 has the other shape, so it opens a second one. Each next request joins the batch of its own shape.",
+                            },
+                            {
+                                on: (e) =>
+                                    e.ref === "pick" && st.pending.length === 1,
+                                title: "Two batches waiting: the oldest goes",
+                                text: "#2, #4 and #6 share one batch, #3 and #5 the other. Neither is full or out of time, but newt has one more rule: when more than one batch is waiting, the oldest leaves at once, so the idle worker gets work right away ([rule 3](batching.html#rule-3)).",
+                            },
+                            {
+                                on: (e) =>
+                                    e.ref === "pick" && st.pending.length === 0,
+                                title: "Then the other shape",
+                                text: "When the worker asks again, the batch of #3 and #5 leaves. Requests of different shapes never share a batch.",
+                            },
+                        ],
+                    },
+                    overflow: {
+                        name: "Several rows per request",
+                        cfg: {},
+                        arr: [
+                            [0.5, 3],
+                            [1.2, 2],
+                            [1.8, 2],
+                            [9, 1],
+                            [9.4, 4],
+                            [12, 5],
+                        ],
+                        text: "Requests carry several [rows](glossary.html#row) each, and [`max_batch_size`](configuration.html#max_batch_size) is 4. Rows count, not requests.",
+                        rule: "",
+                        ev: [
+                            {
+                                on: (e) => e.ref === "add_job",
+                                title: "3 + 2 > 4: a new batch",
+                                text: "The 2-row request does not fit next to the 3 rows already there, so it starts a new batch. A request is never split across batches.",
+                            },
+                            {
+                                on: (e) => e.ref === "add_job",
+                                title: "A full batch on its own",
+                                text: "A 4-row request does not fit next to the waiting 1-row request, so it forms a full batch by itself.",
+                            },
+                            {
+                                on: (e) => e.ref === "validate",
+                                title: "Too many rows: refused",
+                                text: "This request carries 5 rows, more than `max_batch_size` allows. Newt refuses it before it reaches the queue, and the client gets a 400: `inference request batch-size must be <= 4`.",
+                            },
+                        ],
+                    },
+                    unbatched: {
+                        name: "No dynamic_batching",
+                        cfg: { dyn: false },
+                        arr: [[0.5], [0.7], [0.9], [1.1], [1.3]],
+                        text: "An ONNX Runtime model whose config sets `max_batch_size: 4` and lists its [inputs and outputs](configuration.html#inputs-and-outputs), but has no `dynamic_batching` block.",
+                        rule: "",
+                        ev: [
+                            {
+                                on: (e) =>
+                                    e.ref === "pick" && st.pending.length >= 2,
+                                title: "One request per batch",
+                                text: "Each request becomes its own batch and runs alone, even with four waiting. The queue has no size limit either: `max_queue_size` only exists inside `dynamic_batching`.",
+                            },
+                        ],
+                    },
+                    zero: {
+                        name: "Zero delay",
+                        cfg: { dyn: false, io: false, base: 6 },
+                        arr: Array.from({ length: 14 }, (_, i) => [
+                            0.5 + i * 0.45,
+                        ]),
+                        text: "A TensorRT model, or an ONNX Runtime model whose config leaves out its [inputs or outputs](configuration.html#inputs-and-outputs), with no `dynamic_batching` block: the [delay](glossary.html#delay) is 0. A delay of 0 still batches.",
+                        rule: "",
+                        ev: [
+                            {
+                                on: (e) => e.ref === "pick",
+                                title: "Idle GPU: the first request runs alone",
+                                text: "With a delay of 0 nothing waits, so a request that reaches an idle GPU runs alone.",
+                            },
+                            {
+                                on: (e) => e.ref === "pick",
+                                title: "Busy GPU: what piled up runs together",
+                                text: "Requests that queued while the GPU was busy go out together in one batch. A delay of 0 batches what is already there; it never waits for more.",
+                            },
+                        ],
+                    },
+                    timeouts: {
+                        name: "Full queue, timeouts",
+                        cfg: {
+                            maxQueue: 4,
+                            maxBatch: 2,
+                            timeoutUs: 8000,
+                            base: 6,
+                        },
+                        arr: [
+                            [0.3],
+                            [0.4],
+                            [0.5],
+                            [0.6],
+                            [0.7],
+                            [0.8],
+                            [0.9],
+                            [1],
+                        ],
+                        text: "[`max_queue_size: 4`](configuration.html#supported-fields), `max_batch_size: 2`, an 8 ms [timeout](glossary.html#timeout) and a burst of 8 requests.",
+                        rule: "",
+                        ev: [
+                            {
+                                on: (e) => e.text.includes("QueueFull"),
+                                title: "Queue full: 503",
+                                text: "All four places in the queue are taken, so the client gets a 503 right away. The request never enters the queue.",
+                            },
+                            {
+                                on: (e) => e.text.includes("keeps computing"),
+                                title: "Timeout while running: 504",
+                                text: "The client stops waiting at its timeout and gets a 504, but its request is already on the GPU. The work is wasted and the answer goes nowhere.",
+                            },
+                            {
+                                on: (e) => e.ref === "live_jobs",
+                                title: "Skipped before running",
+                                text: "These clients gave up while their requests were still waiting. The requests kept their place until now, and the worker skips them instead of running them.",
+                            },
+                        ],
+                    },
+                    pipeline: {
+                        name: "TensorRT pipelining",
+                        cfg: { platform: "tensorrt_plan", base: 4 },
+                        arr: Array.from({ length: 22 }, (_, i) => [
+                            0.5 + i * 0.6,
+                        ]),
+                        text: "A TensorRT model: the worker runs two batches at a time.",
+                        rule: "",
+                        ev: [
+                            {
+                                on: (e) =>
+                                    e.ref === "gpu_worker" &&
+                                    st.workers[0].flight.length === 1,
+                                title: "Asking again while busy",
+                                text: "Right after starting a batch, the worker asks for another, because it has room for two.",
+                            },
+                            {
+                                on: (e) =>
+                                    e.ref === "start" &&
+                                    st.workers[0].flight.length === 2,
+                                title: "Two batches on the worker",
+                                text: "The next batch is full, so it goes straight to the worker and loads while the first one runs. It starts the moment the first one ends, so the GPU never waits, and answers come back in order.",
+                            },
+                        ],
+                    },
+                    instances: {
+                        name: "Two instances",
+                        cfg: { count: 2, base: 6 },
+                        arr: Array.from({ length: 22 }, (_, i) => [
+                            0.5 + i * 0.6,
+                        ]),
+                        text: "[`instance_group`](configuration.html#supported-fields) with `count: 2`: two [workers](glossary.html#worker) share one batcher.",
+                        rule: "",
+                        ev: [
+                            {
+                                on: (e) =>
+                                    e.ref === "start" &&
+                                    e.text.startsWith("worker 2"),
+                                title: "Whoever asked takes it",
+                                text: "Worker 2 asked, so it takes this batch while worker 1 is still busy. There is still one batcher, with the same rules.",
+                            },
+                        ],
+                    },
+                };
+                for (const s of Object.values(S))
+                    if (s.ev)
+                        s.steps = [
+                            { title: s.name, text: s.text, rule: s.rule },
+                            ...s.ev,
+                        ];
+                const CHAPTERS = Object.keys(S);
+
+                const $ = (id) => document.getElementById(id);
+                const svg = $("svg"),
+                    RM = matchMedia("(prefers-reduced-motion: reduce)").matches;
+                let sc,
+                    cfg,
+                    st,
+                    last = 0,
+                    drawn = "";
+
+                const STATION = {
+                    "JobQueue::send": "q",
+                    submit: "c",
+                    "PendingBatch::new": "b",
+                    "PendingBatch::push": "b",
+                    add_job: "b",
+                    pick: "b",
+                    gpu_worker: "w",
+                    start: "w",
+                    finish_oldest: "w",
+                    live_jobs: "w",
+                };
+                // events drive the tour (each step waits for one) and flash the box they happen in
+                const logEv = (text, ref) => {
+                    const e = { t: st.t, text, ref };
+                    st.flash[STATION[ref]] = performance.now();
+                    const nx = S[sc].steps?.[st.step + 1];
+                    // the last step does not pause: the chapter drains until every client has its answer (see tick)
+                    if (nx && !st.hold && nx.on(e)) {
+                        st.step++;
+                        if (st.step === S[sc].steps.length - 1) st.drain = true;
+                        else st.hold = true;
+                    }
+                };
+
+                function load(key) {
+                    sc = S[key] ? key : "big";
+                    const s = S[sc];
+                    const { base = 3, perRow = 0.5, ...k } = s.cfg;
+                    knobs = { ...KN, ...k };
+                    gpu = { base, perRow };
+                    $("tabs").value = sc;
+                    run();
+                }
+
+                // knobs -> what newt derives from them (model.rs batching_delay, queue_capacity, request_timeout; backend depth)
+                const KN = {
+                    platform: "onnxruntime_onnx",
+                    maxBatch: 4,
+                    io: true,
+                    dyn: true,
+                    delayUs: 4000,
+                    maxQueue: 12,
+                    timeoutUs: 0,
+                    count: 1,
+                };
+                let knobs, gpu;
+                function derive(k) {
+                    const trt = k.platform === "tensorrt_plan";
+                    return {
+                        maxBatch: k.maxBatch || 4,
+                        delay: k.dyn
+                            ? k.delayUs / 1000
+                            : trt || !k.io
+                              ? 0
+                              : null,
+                        cap: k.dyn && k.maxQueue > 0 ? k.maxQueue : Infinity,
+                        timeout:
+                            k.dyn && k.timeoutUs > 0
+                                ? k.timeoutUs / 1000
+                                : null,
+                        workers: Math.min(2, Math.max(1, k.count)),
+                        depth: trt ? 2 : 1,
+                        engine: trt
+                            ? "TensorRT, 2 batches at a time"
+                            : "ONNX Runtime, 1 batch at a time",
+                    };
+                }
+                const capL = () =>
+                    cfg.cap === Infinity ? "unlimited" : cfg.cap;
+                function applyCfg() {
+                    cfg = { ...derive(knobs), ...gpu };
+                }
+                function run() {
+                    const s = S[sc];
+                    applyCfg();
+                    st = {
+                        t: 0,
+                        n: 0,
+                        bid: 0,
+                        ai: 0,
+                        jobs: [],
+                        queue: [],
+                        pending: [],
+                        used: 0,
+                        phase: "wait",
+                        ready: null,
+                        dots: [],
+                        slot: null,
+                        flash: {},
+                        step: 0,
+                        shown: -1,
+                        hold: !!s.steps,
+                        workers: Array.from({ length: cfg.workers }, () => ({
+                            req: false,
+                            flight: [],
+                            lastEnd: 0,
+                        })),
+                    };
+                    $("sTitle").textContent = "Overview";
+                    $("sText").innerHTML = md(s.text);
+                    $("sRule").textContent = s.rule;
+                    $("next").hidden = !s.steps;
+                    $("back").hidden = true;
+                    drawStatic();
+                }
+
+                // ---- simulation: mirrors engine.rs ----
+                function admit(rows = 1, shape = "A") {
+                    const j = {
+                        id: ++st.n,
+                        rows,
+                        shape,
+                        adm: st.t,
+                        dl: cfg.timeout ? st.t + cfg.timeout : null,
+                        s: "queue",
+                        dead: false,
+                        res: null,
+                        x: 10,
+                        y: CB() + 5 * 21,
+                        w: 40,
+                        h: Math.min(rows, cfg.maxBatch + 1) * RH() - 2,
+                        op: 1,
+                        cop: 1,
+                    };
+                    st.jobs.push(j);
+                    // checked first, like newt's request validation (protocol/input.rs)
+                    if (cfg.maxBatch > 1 && rows > cfg.maxBatch) {
+                        j.s = "rejected";
+                        j.res = "big";
+                        j.resT = st.t;
+                        logEv(
+                            `#${j.id} rejected: ${rows} rows, batch-size must be <= ${cfg.maxBatch}`,
+                            "validate",
+                        );
+                        return;
+                    }
+                    if (st.used >= cfg.cap) {
+                        j.s = "rejected";
+                        j.res = "full";
+                        j.resT = st.t;
+                        logEv(
+                            `#${j.id} rejected: QueueFull, all ${capL()} permits taken`,
+                            "JobQueue::send",
+                        );
+                        return;
+                    }
+                    st.used++;
+                    st.queue.push(j);
+                    logEv(
+                        `#${j.id} admitted${rows > 1 ? ` (${rows} rows)` : ""}, permit ${st.used}/${capL()}`,
+                        "JobQueue::send",
+                    );
+                }
+
+                function addJob(j) {
+                    j.s = "pending";
+                    j.b = null;
+                    const open = st.pending.find(
+                        (b) => !b.sealed && b.shape === j.shape,
+                    );
+                    if (open) {
+                        if (open.rows + j.rows <= cfg.maxBatch) {
+                            j.b = open.id;
+                            open.jobs.push(j);
+                            open.rows += j.rows;
+                            open.sealed = open.rows >= cfg.maxBatch;
+                            logEv(
+                                `#${j.id} joins batch ${open.id}: ${open.rows}/${cfg.maxBatch} rows${open.sealed ? ", sealed" : ""}`,
+                                "PendingBatch::push",
+                            );
+                            return;
+                        }
+                        open.sealed = true;
+                        logEv(
+                            `#${j.id} (${j.rows} rows) does not fit batch ${open.id} (${open.rows}/${cfg.maxBatch}): sealed`,
+                            "add_job",
+                        );
+                    }
+                    const b = {
+                        id: ++st.bid,
+                        jobs: [j],
+                        rows: j.rows,
+                        shape: j.shape,
+                        dl: j.adm + (cfg.delay ?? 0),
+                        sealed: cfg.delay == null || j.rows >= cfg.maxBatch,
+                    };
+                    st.pending.push(b);
+                    j.b = b.id;
+                    logEv(
+                        `#${j.id} starts batch ${b.id}${b.sealed ? ", sealed at birth" : `, ships by t=${b.dl.toFixed(2)}`}`,
+                        "PendingBatch::new",
+                    );
+                }
+
+                function pick() {
+                    const P = st.pending;
+                    if (!P.length) return null;
+                    const byDl = (a, b) => P[a].dl - P[b].dl,
+                        idx = P.map((_, i) => i);
+                    const oldest = idx.sort(byDl)[0];
+                    if (st.t >= P[oldest].dl)
+                        return [
+                            oldest,
+                            cfg.delay == null
+                                ? "no dynamic_batching, nothing waits"
+                                : cfg.delay === 0
+                                  ? "zero delay: ship what is already here"
+                                  : "its max_queue_delay ran out",
+                        ];
+                    const sealed = idx.filter((i) => P[i].sealed).sort(byDl)[0];
+                    if (sealed != null) return [sealed, "it is sealed"];
+                    return P.length > 1
+                        ? [
+                              oldest,
+                              `${P.length} batches pending, oldest goes now`,
+                          ]
+                        : null;
+                }
+
+                function tick(dt) {
+                    st.t = Math.round((st.t + dt) * 1e6) / 1e6; // whole ns: float drift made every check land one tick late
+                    const arr = S[sc].arr;
+                    while (
+                        st.ai < arr.length &&
+                        arr[st.ai][0] <= st.t &&
+                        !st.hold &&
+                        !st.drain
+                    ) {
+                        const [, r, s] = arr[st.ai++];
+                        admit(r, s);
+                    }
+                    if (st.hold) return;
+                    // draining: no new requests; pause half a ms after the last one is answered
+                    if (st.drain) {
+                        if (
+                            st.jobs.some((j) =>
+                                [
+                                    "queue",
+                                    "pending",
+                                    "channel",
+                                    "flight",
+                                ].includes(j.s),
+                            )
+                        )
+                            st.doneAt = null;
+                        else if (st.t - (st.doneAt ??= st.t) >= 0.5) {
+                            st.hold = true;
+                            return;
+                        }
+                    }
+                    for (const j of st.jobs)
+                        if (
+                            j.dl &&
+                            !j.dead &&
+                            st.t >= j.dl &&
+                            ["queue", "pending", "channel", "flight"].includes(
+                                j.s,
+                            )
+                        ) {
+                            j.dead = true;
+                            j.res = "timeout";
+                            j.resT = st.t;
+                            logEv(
+                                `#${j.id} client gives up: Timeout. The job ${j.s === "flight" ? "keeps computing" : "stays queued"}`,
+                                "submit",
+                            );
+                        }
+                    for (let i = 0; i < st.workers.length; i++) {
+                        const w = st.workers[i];
+                        if (
+                            !w.req &&
+                            w.flight.length < cfg.depth &&
+                            !st.ready
+                        ) {
+                            st.ready = { w: i };
+                            w.req = true;
+                            st.dots.push({ x: wx(i) });
+                            logEv(
+                                `worker ${i + 1} asks for a batch: ready ()`,
+                                "gpu_worker",
+                            );
+                            if (st.hold) return;
+                        }
+                        if (w.req && st.slot) {
+                            const b = st.slot;
+                            st.slot = null;
+                            w.req = false;
+                            start(w, i, b);
+                            if (st.hold) return;
+                        }
+                        if (w.flight[0] && st.t >= w.flight[0].end) {
+                            const f = w.flight.shift(),
+                                ok = f.jobs.filter((j) => !j.dead),
+                                lost = f.jobs.filter((j) => j.dead);
+                            f.jobs.forEach((j) => {
+                                j.s = "done";
+                                if (!j.dead) {
+                                    j.res = "ok";
+                                    j.resT = st.t;
+                                }
+                            });
+                            logEv(
+                                `worker ${i + 1} done: ${ok.length ? "replies to " + ok.map((j) => "#" + j.id).join(" ") : ""}${lost.length ? `${ok.length ? "; " : ""}reply to ${lost.map((j) => "#" + j.id).join(" ")} lost, receiver dropped` : ""}`,
+                                "finish_oldest",
+                            );
+                            if (st.hold) return;
+                        }
+                    }
+                    if (st.phase === "wait" && st.ready) {
+                        st.ready = null;
+                        st.phase = "collect";
+                    }
+                    if (st.phase === "collect") {
+                        while (st.queue.length && !st.hold)
+                            addJob(st.queue.shift());
+                        if (st.hold) return;
+                        const p = pick();
+                        if (p && !st.slot) {
+                            const b = st.pending.splice(p[0], 1)[0];
+                            st.used -= b.jobs.length;
+                            b.jobs.forEach((j) => (j.s = "channel"));
+                            st.slot = b;
+                            st.phase = "wait";
+                            logEv(
+                                `batch ${b.id} (${b.rows} rows) ships: ${p[1]}`,
+                                "pick",
+                            );
+                        }
+                    }
+                }
+
+                function start(w, i, b) {
+                    const live = b.jobs.filter((j) => {
+                        if (j.dead) {
+                            j.s = "dropped";
+                            logEv(
+                                `#${j.id} skipped: client already gone (cancelled)`,
+                                "live_jobs",
+                            );
+                            return false;
+                        }
+                        return true;
+                    });
+                    if (!live.length) return;
+                    const rows = live.reduce((a, j) => a + j.rows, 0),
+                        s0 = Math.max(st.t, w.lastEnd);
+                    const end = s0 + cfg.base + cfg.perRow * rows;
+                    w.lastEnd = end;
+                    live.forEach((j) => {
+                        j.s = "flight";
+                        j.w = i;
+                    });
+                    w.flight.push({ jobs: live, rows, s0, end, sub: st.t });
+                    logEv(`worker ${i + 1} submits ${rows} rows`, "start");
+                }
+
+                // ---- layout ----
+                // Boxes fit the tallest batch: boxTop() is where the batcher (and a single worker) start.
+                // Boxes are sized for at least 4 rows, so chapters with a smaller max_batch_size keep the same layout.
+                const BOXROWS = () => Math.max(4, cfg.maxBatch);
+                const boxTop = () =>
+                    374 - (BOXROWS() * Math.min(22, 200 / BOXROWS()) + 4) - 62;
+                const WY = (i) => {
+                    if (cfg.workers === 1) return [boxTop(), 426 - boxTop()];
+                    const H = (326 - 20 * (cfg.workers - 1)) / cfg.workers;
+                    return [100 + i * (H + 20), H];
+                };
+                // Left edges of the boxes, 30 apart: queue 126 to 322, batcher 250 wide, Next 86, workers 220.
+                const BX = 352,
+                    NX = 632,
+                    WX = 748;
+                const wx = (i) => (i === 0 ? WX + 110 : WX + 240); // where a worker's signal joins the top line
+                // First batch slot in a worker, so the slots sit centered in the 220-wide box.
+                const SX = () => WX + (220 - 46 - (cfg.depth - 1) * 62) / 2;
+                // The dashed "I can take a batch" line runs just above the highest box.
+                // The queue's bottom lines up with the batcher's and the worker's.
+                const QY = 426 - 190;
+                const LY = () => Math.min(boxTop(), WY(0)[0]) - 36;
+                // Client cards: one column, the same in every chapter, from below the box titles down to
+                // the boxes' bottom line (CAP rows). Cards sit in arrival order among those still shown;
+                // past CAP, they pile up on the last row and move up as older ones fade out.
+                const CB = () => QY + 56,
+                    CAP = 6;
+                function cardSpots() {
+                    const m = new Map();
+                    st.jobs
+                        .filter((o) => o.cop > 0.03)
+                        .sort((a, b) => a.id - b.id)
+                        .forEach((o, r) =>
+                            m.set(o, [
+                                8 + Math.min(4, Math.max(0, r - CAP + 1)) * 3,
+                                CB() + Math.min(r, CAP - 1) * 21,
+                            ]),
+                        );
+                    return m;
+                }
+                const PX = (k) =>
+                    BX +
+                    16 +
+                    Math.min(k, 3) * 56 +
+                    Math.max(0, Math.min(k - 3, 8)) * 2; // ponytail: past 4 columns, batches pile up
+                const RH = () =>
+                    Math.min(
+                        22,
+                        200 / cfg.maxBatch,
+                        cfg.workers === 1 ? 22 : (WY(0)[1] - 90) / cfg.maxBatch,
+                    );
+
+                function stack(list, x, base, out) {
+                    let y = base;
+                    const rh = RH();
+                    for (const j of list) {
+                        const h = Math.min(j.rows, cfg.maxBatch + 1) * rh - 2;
+                        y -= h + 2;
+                        out.set(j, [x, y, 40, h]);
+                    }
+                }
+
+                function targets() {
+                    const T = new Map();
+                    // queue: lines of 4, same token size as in the batcher and the workers
+                    const lines = [],
+                        rows = (j) => Math.min(j.rows, cfg.maxBatch + 1);
+                    st.queue.forEach((j, i) =>
+                        (lines[Math.floor(i / 4)] ||= []).push(j),
+                    );
+                    const tall = (l) => Math.max(...l.map(rows)),
+                        need = lines.reduce(
+                            (a, l) => a + tall(l) * RH() + 4,
+                            0,
+                        );
+                    const qh = Math.min(RH(), (RH() * 114) / (need || 1)); // ponytail: tokens shrink only when the queue would overflow its box
+                    let base = QY + 182;
+                    for (const l of lines) {
+                        l.forEach((j, c) => {
+                            const h = rows(j) * qh - 2;
+                            T.set(j, [312 - (c + 1) * 44, base - h, 40, h]);
+                        });
+                        base -= tall(l) * qh + 4;
+                    }
+                    st.pending.forEach((b, k) =>
+                        stack(b.jobs, PX(k) + 3, 372, T),
+                    );
+                    if (st.slot) stack(st.slot.jobs, NX + 23, 372, T);
+                    st.workers.forEach((w, i) => {
+                        const [y0, H] = WY(i);
+                        w.flight.forEach((f, s) =>
+                            stack(f.jobs, SX() + 3 + s * 62, y0 + H - 36, T),
+                        );
+                    });
+                    return T;
+                }
+
+                const rowLines = (j, red) => {
+                    if (j.rows < 2 || j.h / j.rows < 4) return "";
+                    let s = "";
+                    for (let r = 1; r < j.rows; r++) {
+                        const y = (j.y + (r * j.h) / j.rows).toFixed(1);
+                        s += el("line", {
+                            x1: (j.x + 3).toFixed(1),
+                            x2: (j.x + j.w - 3).toFixed(1),
+                            y1: y,
+                            y2: y,
+                            stroke: red ? "var(--bad)" : "var(--bg)",
+                            "stroke-width": 1.5,
+                            opacity: 0.8,
+                        });
+                    }
+                    return s;
+                };
+                const el = (t, a, txt = "") =>
+                    `<${t} ${Object.entries(a)
+                        .map(([k, v]) => `${k}="${v}"`)
+                        .join(" ")}>${txt}</${t}>`;
+
+                function drawStatic() {
+                    let h = `<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="var(--mute)"/></marker><filter id="sh" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000" flood-opacity=".12"/></filter></defs>`;
+                    const box = (x, y, w, hh, t, sub) =>
+                        el("rect", {
+                            x,
+                            y,
+                            width: w,
+                            height: hh,
+                            rx: 14,
+                            fill: "var(--bg)",
+                            filter: "url(#sh)",
+                        }) +
+                        el(
+                            "text",
+                            {
+                                x: x + 12,
+                                y: y + 22,
+                                "font-size": 15,
+                                "font-weight": 600,
+                            },
+                            t,
+                        ) +
+                        (sub
+                            ? el(
+                                  "text",
+                                  {
+                                      x: x + 12,
+                                      y: y + 39,
+                                      "font-size": 12,
+                                      class: "m",
+                                  },
+                                  sub,
+                              )
+                            : "");
+                    svg.setAttribute(
+                        "viewBox",
+                        `0 ${Math.min(CB() - 52, LY() - 26)} 1000 ${452 - Math.min(CB() - 52, LY() - 26)}`,
+                    );
+                    h +=
+                        el(
+                            "text",
+                            {
+                                x: 20,
+                                y: CB() - 26,
+                                "font-size": 15,
+                                "font-weight": 600,
+                            },
+                            "Clients",
+                        ) +
+                        el(
+                            "text",
+                            { x: 20, y: CB() - 9, "font-size": 12, class: "m" },
+                            "HTTP / gRPC",
+                        );
+                    h += box(
+                        126,
+                        QY,
+                        196,
+                        190,
+                        "Queue",
+                        `<tspan class="code">max_queue_size</tspan>: ${capL()}`,
+                    );
+                    h += box(
+                        BX,
+                        boxTop(),
+                        250,
+                        426 - boxTop(),
+                        "Batcher",
+                        `<tspan class="code">max_batch_size</tspan>: ${cfg.maxBatch}, delay ${cfg.delay == null ? "none" : cfg.delay + " ms"}`,
+                    );
+                    {
+                        const csh = cfg.maxBatch * RH() + 4,
+                            top = 374 - (BOXROWS() * RH() + 4) - 54;
+                        h += box(NX, top, 86, 426 - top, "Next", "batch");
+                        h += el("rect", {
+                            x: NX + 20,
+                            y: 374 - csh,
+                            width: 46,
+                            height: csh,
+                            rx: 6,
+                            fill: "none",
+                            stroke: "var(--line)",
+                            "stroke-dasharray": "4 4",
+                        });
+                    }
+                    for (let i = 0; i < cfg.workers; i++) {
+                        const [y0, H] = WY(i);
+                        h += box(
+                            WX,
+                            y0,
+                            220,
+                            H,
+                            `GPU worker ${i + 1}`,
+                            cfg.engine,
+                        );
+                        for (let s = 0; s < cfg.depth; s++) {
+                            const sh = cfg.maxBatch * RH() + 4;
+                            h += el("rect", {
+                                x: SX(),
+                                y: y0 + H - 38 - sh,
+                                width: 46,
+                                height: sh,
+                                rx: 6,
+                                fill: "none",
+                                stroke: "var(--line)",
+                                "stroke-dasharray": "4 4",
+                                transform: `translate(${s * 62},0)`,
+                            });
+                        }
+                    }
+                    const ln = (x1, y1, x2, y2, d) =>
+                        el("line", {
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            stroke: "var(--mute)",
+                            "stroke-width": 1.5,
+                            "marker-end": "url(#ar)",
+                            ...(d ? { "stroke-dasharray": "5 5" } : {}),
+                        });
+                    {
+                        const ay = (Math.max(QY, boxTop()) + 426) / 2;
+                        h += ln(322, ay, BX - 4, ay);
+                    }
+                    h += ln(BX + 250, 300, NX - 1, 300);
+                    // Next feeds every worker: one arrow, or a fork with one branch per worker
+                    if (cfg.workers === 1) h += ln(NX + 86, 300, WX - 1, 300);
+                    else
+                        for (let i = 0; i < cfg.workers; i++) {
+                            const [y0, H] = WY(i);
+                            h += el("path", {
+                                d: `M${NX + 86},300 H${WX - 16} V${y0 + H / 2} H${WX - 1}`,
+                                fill: "none",
+                                stroke: "var(--mute)",
+                                "stroke-width": 1.5,
+                                "marker-end": "url(#ar)",
+                            });
+                        }
+                    h += el("path", {
+                        d: `M${WX + 110},${WY(0)[0] - 2} V${LY()} H${BX + 125} V${boxTop() - 4}`,
+                        fill: "none",
+                        stroke: "var(--mute)",
+                        "stroke-width": 1.5,
+                        "stroke-dasharray": "5 5",
+                        "marker-end": "url(#ar)",
+                    });
+                    // every other worker signals on the same line: in newt they all share one ready channel
+                    for (let i = 1; i < cfg.workers; i++) {
+                        const [y0, H] = WY(i);
+                        h += el("path", {
+                            d: `M${WX + 220},${y0 + 30} H${WX + 240} V${LY()} H${WX + 110}`,
+                            fill: "none",
+                            stroke: "var(--mute)",
+                            "stroke-width": 1.5,
+                            "stroke-dasharray": "5 5",
+                        });
+                    }
+                    h += el(
+                        "text",
+                        {
+                            x: BX + 150,
+                            y: LY() - 10,
+                            "font-size": 12,
+                            fill: "var(--mute)",
+                            style: "fill:var(--mute)",
+                        },
+                        '"I can take a batch"',
+                    );
+                    // keep the boxes when nothing in them changed (Back, Restart, most chapter switches)
+                    if (h !== drawn) {
+                        if (drawn) morph(h);
+                        else svg.innerHTML = h + '<g id="dyn"></g>';
+                        drawn = h;
+                    }
+                }
+
+                function render(k) {
+                    const T = targets(),
+                        col = (j) =>
+                            j.shape === "A" ? "var(--acc)" : "var(--b)";
+                    let h = "";
+                    // permits
+                    if (cfg.cap !== Infinity) {
+                        h +=
+                            el("rect", {
+                                x: 138,
+                                y: QY + 51,
+                                width: 170,
+                                height: 10,
+                                rx: 5,
+                                fill: "var(--line)",
+                            }) +
+                            el("rect", {
+                                x: 138,
+                                y: QY + 51,
+                                width: (
+                                    170 * Math.min(1, st.used / cfg.cap)
+                                ).toFixed(1),
+                                height: 10,
+                                rx: 5,
+                                fill:
+                                    st.used >= cfg.cap
+                                        ? "var(--bad)"
+                                        : "var(--acc)",
+                            });
+                        h += el(
+                            "text",
+                            {
+                                x: 308,
+                                y: QY + 39,
+                                "font-size": 12,
+                                "font-weight": 600,
+                                "text-anchor": "end",
+                            },
+                            `${st.used}/${cfg.cap}`,
+                        );
+                    }
+                    // pending batch frames and deadline bars
+                    const rh = RH(),
+                        sh = cfg.maxBatch * rh + 4;
+                    st.pending.forEach((b, i) => {
+                        const x = PX(i),
+                            pile = i >= 3 && i < st.pending.length - 1;
+                        h += el("rect", {
+                            x,
+                            y: 374 - sh,
+                            width: 46,
+                            height: sh,
+                            rx: 6,
+                            fill: "none",
+                            stroke: b.sealed ? "var(--ink)" : "var(--line)",
+                            "stroke-width": b.sealed ? 2 : 1.5,
+                        });
+                        const f = cfg.delay
+                            ? Math.min(
+                                  1,
+                                  Math.max(
+                                      0,
+                                      (st.t - (b.dl - cfg.delay)) / cfg.delay,
+                                  ),
+                              )
+                            : 1;
+                        h +=
+                            el("rect", {
+                                x,
+                                y: 382,
+                                width: 46,
+                                height: 5,
+                                rx: 2,
+                                fill: "var(--line)",
+                            }) +
+                            el("rect", {
+                                x,
+                                y: 382,
+                                width: 46 * f,
+                                height: 5,
+                                rx: 2,
+                                fill: "var(--acc)",
+                            });
+                        h += el(
+                            "text",
+                            {
+                                x: x + 23,
+                                y: 402,
+                                "font-size": 11,
+                                "text-anchor": "middle",
+                                class: "m",
+                            },
+                            pile
+                                ? ""
+                                : i >= 3 && st.pending.length > 4
+                                  ? `+${st.pending.length - 3} more`
+                                  : b.sealed
+                                    ? "sealed"
+                                    : `${b.rows}/${cfg.maxBatch}`,
+                        );
+                    });
+                    const bs =
+                        st.phase === "wait"
+                            ? "waiting for a worker"
+                            : st.pending.length
+                              ? "forming batches"
+                              : "idle";
+                    h += el(
+                        "text",
+                        { x: BX + 12, y: 416, "font-size": 12, class: "m" },
+                        bs,
+                    );
+                    st.dots = st.dots.filter(
+                        (d) => (d.x += (BX + 125 - d.x) * k) > BX + 130,
+                    );
+                    for (const d of st.dots)
+                        h += el("circle", {
+                            cx: d.x,
+                            cy: LY(),
+                            r: 7,
+                            fill: "var(--acc)",
+                        });
+                    if (st.ready && !st.dots.length)
+                        h += el("circle", {
+                            cx: BX + 125,
+                            cy: LY(),
+                            r: 7,
+                            fill: "var(--acc)",
+                        });
+                    st.workers.forEach((w, i) => {
+                        const [y0, H] = WY(i);
+                        w.flight.forEach((f, s) => {
+                            const p = Math.min(
+                                1,
+                                Math.max(0, (st.t - f.s0) / (f.end - f.s0)),
+                            );
+                            h +=
+                                el("rect", {
+                                    x: SX() + s * 62,
+                                    y: y0 + H - 31,
+                                    width: 46,
+                                    height: 5,
+                                    rx: 2,
+                                    fill: "var(--line)",
+                                }) +
+                                el("rect", {
+                                    x: SX() + s * 62,
+                                    y: y0 + H - 31,
+                                    width: 46 * p,
+                                    height: 5,
+                                    rx: 2,
+                                    fill: "var(--ok)",
+                                });
+                        });
+                        const ws = w.flight.length
+                            ? `running ${w.flight.map((f) => f.rows).join(" + ")} rows`
+                            : w.req
+                              ? "asked for a batch"
+                              : "idle";
+                        h += el(
+                            "text",
+                            {
+                                x: WX + 12,
+                                y: y0 + H - 10,
+                                "font-size": 12,
+                                class: "m",
+                            },
+                            ws,
+                        );
+                    });
+                    // tokens
+                    st.jobs = st.jobs.filter(
+                        (j) =>
+                            (j.op > 0.03 && j.s !== "rejected") || j.cop > 0.03,
+                    );
+                    // client cards: each caller awaiting its oneshot
+                    const spots = cardSpots();
+                    for (const j of st.jobs) {
+                        if (j.cop <= 0.03) continue;
+                        if (
+                            j.res &&
+                            st.t > j.resT + 2.5 &&
+                            (j.res !== "timeout" ||
+                                ["done", "dropped"].includes(j.s))
+                        )
+                            j.cop -= k * 0.25;
+                        const sp = spots.get(j);
+                        j.cx ??= sp[0];
+                        j.cy ??= sp[1];
+                        j.cx += (sp[0] - j.cx) * k;
+                        j.cy += (sp[1] - j.cy) * k;
+                        const x = j.cx,
+                            y = j.cy,
+                            c =
+                                j.res === "ok"
+                                    ? "var(--ok)"
+                                    : j.res
+                                      ? "var(--bad)"
+                                      : "var(--line)";
+                        const label =
+                            j.res === "ok"
+                                ? `OK ${(j.resT - j.adm).toFixed(1)} ms`
+                                : j.res === "timeout"
+                                  ? "Timeout"
+                                  : j.res === "full"
+                                    ? "QueueFull"
+                                    : j.res === "big"
+                                      ? "Refused"
+                                    : `waiting ${(st.t - j.adm).toFixed(1)}`;
+                        h +=
+                            `<g data-id="${j.id}" opacity="${Math.max(0, j.cop).toFixed(2)}">` +
+                            el("rect", {
+                                x,
+                                y,
+                                width: 108,
+                                height: 18,
+                                rx: 4,
+                                fill: "var(--bg)",
+                                stroke: c,
+                                "stroke-width": 1.5,
+                            }) +
+                            el(
+                                "text",
+                                {
+                                    x: x + 6,
+                                    y: y + 13,
+                                    "font-size": 11,
+                                    "font-weight": 600,
+                                },
+                                "#" + j.id + (j.rows > 1 ? ` ×${j.rows}` : ""),
+                            ) +
+                            el(
+                                "text",
+                                {
+                                    x: x + (j.rows > 1 ? 52 : 34),
+                                    y: y + 13,
+                                    "font-size": 11,
+                                    ...(j.res
+                                        ? { style: `fill:${c}` }
+                                        : { class: "m" }),
+                                },
+                                label,
+                            );
+                        if (j.dl && !j.res) {
+                            const f = Math.min(
+                                1,
+                                (st.t - j.adm) / (j.dl - j.adm),
+                            );
+                            h += el("rect", {
+                                x,
+                                y: y + 16,
+                                width: (108 * f).toFixed(1),
+                                height: 2,
+                                fill: f > 0.75 ? "var(--bad)" : "var(--acc)",
+                            });
+                        }
+                        h += "</g>";
+                        // the oneshot thread from caller to job
+                        if (
+                            j.op > 0.03 &&
+                            ["queue", "pending", "channel", "flight"].includes(
+                                j.s,
+                            )
+                        ) {
+                            const x1 = x + 108,
+                                y1 = y + 9,
+                                x2 = j.x,
+                                y2 = j.y + Math.min(j.h, 18) / 2;
+                            h += el("path", {
+                                d: `M${x1},${y1} C${x1 + 60},${y1} ${x2 - 60},${y2.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`,
+                                fill: "none",
+                                stroke: j.dead ? "var(--bad)" : "var(--mute)",
+                                "stroke-width": 1,
+                                opacity: j.dead ? 0.9 : 0.3,
+                                ...(j.dead
+                                    ? { "stroke-dasharray": "3 4" }
+                                    : {}),
+                            });
+                        }
+                    }
+                    for (const j of st.jobs) {
+                        if (j.s === "rejected" || j.op <= 0.03) continue;
+                        let t = T.get(j);
+                        const home = j.s === "done" && !j.dead;
+                        if (!t)
+                            t = home
+                                ? [j.cx ?? 8, j.cy ?? CB(), 30, 18]
+                                : j.s === "dropped" || j.s === "done"
+                                  ? [j.x, 470, j.w, j.h]
+                                  : [j.x, j.y, j.w, j.h];
+                        j.x += (t[0] - j.x) * k;
+                        j.y += (t[1] - j.y) * k;
+                        j.w += (t[2] - j.w) * k;
+                        j.h += (t[3] - j.h) * k;
+                        if (
+                            j.s === "dropped" ||
+                            (j.s === "done" &&
+                                (j.dead || Math.abs(j.x - (j.cx ?? 8)) < 6))
+                        )
+                            j.op -= k * 0.25;
+                        if (j.s === "queue" && cfg.delay)
+                            h +=
+                                el("rect", {
+                                    x: j.x.toFixed(1),
+                                    y: (j.y + j.h + 1).toFixed(1),
+                                    width: 40,
+                                    height: 2.5,
+                                    rx: 1,
+                                    fill: "var(--line)",
+                                }) +
+                                el("rect", {
+                                    x: j.x.toFixed(1),
+                                    y: (j.y + j.h + 1).toFixed(1),
+                                    width: (
+                                        40 *
+                                        Math.min(1, (st.t - j.adm) / cfg.delay)
+                                    ).toFixed(1),
+                                    height: 2.5,
+                                    rx: 1,
+                                    fill:
+                                        st.t - j.adm >= cfg.delay
+                                            ? "var(--ok)"
+                                            : "var(--ink)",
+                                });
+                        const red =
+                                j.s === "rejected" ||
+                                j.s === "dropped" ||
+                                j.dead,
+                            fill =
+                                j.s === "done" && !j.dead
+                                    ? "var(--ok)"
+                                    : red
+                                      ? "none"
+                                      : col(j);
+                        h +=
+                            `<g data-id="${j.id}" opacity="${Math.max(0, j.op).toFixed(2)}">` +
+                            el("rect", {
+                                x: j.x.toFixed(1),
+                                y: j.y.toFixed(1),
+                                width: j.w.toFixed(1),
+                                height: Math.max(4, j.h).toFixed(1),
+                                rx: 4,
+                                fill,
+                                stroke: red ? "var(--bad)" : "none",
+                                "stroke-width": 2,
+                            }) +
+                            rowLines(j, red) +
+                            (j.h > 11
+                                ? el(
+                                      "text",
+                                      {
+                                          x: (j.x + j.w / 2).toFixed(1),
+                                          y: (
+                                              j.y +
+                                              Math.min(j.h / j.rows, 22) / 2 +
+                                              4
+                                          ).toFixed(1),
+                                          "font-size": 11,
+                                          "font-weight": 600,
+                                          "text-anchor": "middle",
+                                          style: `fill:${red ? "var(--bad)" : "var(--on-acc)"}`,
+                                      },
+                                      "#" + j.id,
+                                  )
+                                : "") +
+                            (j.rows > 1 && j.h >= 30
+                                ? el(
+                                      "text",
+                                      {
+                                          x: (j.x + j.w / 2).toFixed(1),
+                                          y: (j.y + j.h - 5).toFixed(1),
+                                          "font-size": 10,
+                                          "font-weight": 600,
+                                          "text-anchor": "middle",
+                                          style: `fill:${red ? "var(--bad)" : "var(--on-acc)"}`,
+                                      },
+                                      "×" + j.rows,
+                                  )
+                                : "") +
+                            "</g>";
+                    }
+                    const now = performance.now(),
+                        FR = {
+                            c: [4, CB() - 44, 118, 470 - CB()],
+                            q: [126, QY, 196, 190],
+                            b: [BX, boxTop(), 250, 426 - boxTop()],
+                            w: [
+                                WX,
+                                WY(0)[0],
+                                220,
+                                cfg.workers === 1 ? WY(0)[1] : 326,
+                            ],
+                        };
+                    for (const [key, r] of Object.entries(FR)) {
+                        const a = 1 - (now - (st.flash[key] ?? -1e9)) / 900;
+                        if (a > 0)
+                            h += el("rect", {
+                                x: r[0],
+                                y: r[1],
+                                width: r[2],
+                                height: r[3],
+                                rx: 14,
+                                fill: "none",
+                                stroke: "var(--acc)",
+                                "stroke-width": 2.5,
+                                opacity: a.toFixed(2),
+                            });
+                    }
+                    if (st.shown !== st.step && S[sc].steps) showStep();
+                    {
+                        const off = !st.hold && !st.drain;
+                        if ($("next").disabled !== off)
+                            $("next").disabled = off;
+                    }
+                    $("dyn").innerHTML = h;
+                    $("clock").textContent = `t = ${st.t.toFixed(2)} ms`;
+                }
+
+                const md = (v) =>
+                    esc(v)
+                        .replace(
+                            /\[([^\]]+)\]\(([^)\s]+)\)/g,
+                            '<a href="$2" target="_parent">$1</a>',
+                        )
+                        .replace(/`([^`]+)`/g, "<code>$1</code>");
+                const esc = (v) =>
+                    String(v).replace(
+                        /[&<>"]/g,
+                        (c) =>
+                            ({
+                                "&": "&amp;",
+                                "<": "&lt;",
+                                ">": "&gt;",
+                                '"': "&quot;",
+                            })[c],
+                    );
+
+                function showStep() {
+                    const steps = S[sc].steps,
+                        p = steps[st.step];
+                    st.shown = st.step;
+                    try {
+                        sessionStorage.setItem(
+                            "newt-tour",
+                            JSON.stringify({ sc, step: st.step }),
+                        );
+                    } catch {}
+                    const ci = CHAPTERS.indexOf(sc),
+                        nextCh = CHAPTERS[ci + 1];
+                    $("sTitle").textContent =
+                        st.step === 0 ? "Overview" : p.title;
+                    $("sText").innerHTML = md(p.text);
+                    $("sRule").textContent = p.rule || "";
+                    $("back").hidden = st.step === 0;
+                    $("next").textContent =
+                        st.step < steps.length - 1
+                            ? st.step === 0
+                                ? "Start"
+                                : "Next"
+                            : nextCh
+                              ? `Next chapter: ${S[nextCh].name}`
+                              : "Back to chapter 1";
+                }
+                const SPEED = 1.3; // simulated ms per real second
+                function frame(now) {
+                    const dt = Math.min(0.1, (now - (last || now)) / 1000);
+                    last = now;
+                    let sim = dt * SPEED;
+                    while (sim > 0 && !st.hold) {
+                        const d = Math.min(0.05, sim);
+                        tick(d);
+                        sim -= d;
+                    }
+                    render(RM ? 1 : 1 - Math.exp(-dt * 9));
+                    requestAnimationFrame(frame);
+                }
+
+                $("tabs").innerHTML = CHAPTERS.map(
+                    (k, i) =>
+                        `<option value="${k}">${i + 1}. ${S[k].name}</option>`,
+                ).join("");
+                $("tabs").onchange = () => {
+                    location.hash = $("tabs").value;
+                };
+                function sync(a, b) {
+                    if (a.nodeType === 3) {
+                        if (a.data !== b.data) a.data = b.data;
+                        return;
+                    }
+                    for (const { name } of [...a.attributes])
+                        if (!b.hasAttribute(name)) a.removeAttribute(name);
+                    for (const { name, value } of b.attributes)
+                        if (a.getAttribute(name) !== value)
+                            a.setAttribute(name, value);
+                    syncKids(a, [...b.childNodes], null);
+                }
+                function syncKids(parent, want, keep) {
+                    const have = [...parent.childNodes].filter(
+                        (n) => n !== keep,
+                    );
+                    want.forEach((b, i) => {
+                        const a = have[i];
+                        if (!a) parent.insertBefore(b, keep);
+                        else if (a.nodeName !== b.nodeName)
+                            parent.replaceChild(b, a);
+                        else sync(a, b);
+                    });
+                    have.slice(want.length).forEach((n) => n.remove());
+                }
+                function morph(h) {
+                    const t = document.createElementNS(
+                        "http://www.w3.org/2000/svg",
+                        "svg",
+                    );
+                    t.innerHTML = h;
+                    syncKids(svg, [...t.childNodes], $("dyn"));
+                }
+                addEventListener("hashchange", () => {
+                    const dyn = $("dyn");
+                    dyn.style.transition = "opacity .2s";
+                    dyn.style.opacity = 0;
+                    setTimeout(() => {
+                        load(location.hash.slice(1));
+                        const d = $("dyn");
+                        d.style.transition = "none";
+                        d.style.opacity = 1;
+                    }, 200);
+                });
+                $("next").onclick = () => {
+                    if (st.step < S[sc].steps.length - 1) {
+                        st.hold = false;
+                        return;
+                    }
+                    location.hash =
+                        CHAPTERS[CHAPTERS.indexOf(sc) + 1] || CHAPTERS[0];
+                };
+                function replay(target) {
+                    run();
+                    for (let g = 0; g < 1e5; g++) {
+                        if (st.hold) {
+                            if (st.step >= target) break;
+                            st.hold = false;
+                        }
+                        tick(0.05);
+                        render(0.45);
+                    }
+                    render(1);
+                    render(0);
+                }
+                $("back").onclick = () => replay(st.step - 1);
+                {
+                    let saved = null;
+                    try {
+                        saved = JSON.parse(sessionStorage.getItem("newt-tour"));
+                    } catch {}
+                    if (!location.hash && saved && S[saved.sc]) {
+                        load(saved.sc);
+                        replay(saved.step);
+                    } else load(location.hash.slice(1));
+                }
+                requestAnimationFrame(frame);
+            }
+        </script>
+    </body>
+</html>
