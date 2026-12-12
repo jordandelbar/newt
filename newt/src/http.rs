@@ -198,7 +198,7 @@ pub(crate) async fn model_config(
 ) -> Result<axum::Json<serde_json::Value>, InferError> {
     let model = state.models.find(&path.name, &path.version)?;
     let info = model.ready_info()?;
-    let config = crate::repository::effective_config(&model.config, info);
+    let config = crate::repository::effective_config(&model.config, &model.settings, info);
     Ok(axum::Json(crate::repository::to_json(&config)))
 }
 
@@ -254,7 +254,13 @@ async fn infer(
     let info = model.ready_info()?;
     let request = InferRequest::from_wire(WireRequest::parse(&headers, body)?, &model)?;
     let batch_size = request.batch_size;
-    let result = submit(&model.queue, request.inputs, batch_size, model.timeout).await?;
+    let result = submit(
+        &model.queue,
+        request.inputs,
+        batch_size,
+        model.settings.timeout,
+    )
+    .await?;
     response::InferResponse::from_inference(
         &model,
         request.id,

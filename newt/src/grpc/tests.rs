@@ -203,7 +203,7 @@ mod model_config {
     #[tokio::test]
     async fn sends_the_same_config_as_http() {
         let (model, _jobs) = Model::stub("resnet", Load::Loaded(ModelInfo::resnet()));
-        let expected = effective_config(&model.config, &ModelInfo::resnet());
+        let expected = effective_config(&model.config, &model.settings, &ModelInfo::resnet());
         let service = service(vec![model]);
 
         let response = service.model_config(request("resnet")).await.unwrap();

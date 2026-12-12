@@ -66,7 +66,11 @@ impl proto::grpc_inference_service_server::GrpcInferenceService for Service {
             .find(&request.get_ref().name, &request.get_ref().version)?;
         let info = model.ready_info()?;
         Ok(tonic::Response::new(proto::ModelConfigResponse {
-            config: Some(crate::repository::effective_config(&model.config, info)),
+            config: Some(crate::repository::effective_config(
+                &model.config,
+                &model.settings,
+                info,
+            )),
         }))
     }
 
@@ -132,7 +136,7 @@ impl Service {
             .collect();
         let selected = select_outputs(&model.name, info, &names)?;
         let (id, inputs, batch_size) = decode(&model, request)?;
-        let result = submit(&model.queue, inputs, batch_size, model.timeout).await?;
+        let result = submit(&model.queue, inputs, batch_size, model.settings.timeout).await?;
         if result.tensors.len() != info.outputs.len() {
             return Err(InferError::Worker(
                 "inference output count does not match model metadata".to_string(),

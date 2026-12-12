@@ -3,6 +3,7 @@ use std::time::Duration;
 use crate::engine::{Job, JobQueue};
 use crate::grpc::proto::ModelConfig;
 use crate::model::{Model, ModelInfo, TensorInfo};
+use crate::repository::Settings;
 use crate::tensor::DataType;
 
 pub(crate) enum Load {
@@ -20,18 +21,23 @@ impl Model {
             Load::Loaded(info) => std::sync::OnceLock::from(Ok(info)),
             Load::Failed(reason) => std::sync::OnceLock::from(Err(reason.to_string())),
         };
+        let config = ModelConfig {
+            name: name.to_string(),
+            platform: "onnxruntime_onnx".to_string(),
+            ..Default::default()
+        };
         let model = Model {
             name: name.to_string(),
             queue,
             info: std::sync::Arc::new(info),
             version: 1,
             platform: "onnxruntime_onnx".to_string(),
-            timeout: Some(Duration::from_millis(500)),
-            config: std::sync::Arc::new(ModelConfig {
-                name: name.to_string(),
-                platform: "onnxruntime_onnx".to_string(),
-                ..Default::default()
-            }),
+            settings: Settings {
+                queue_capacity: 100,
+                timeout: Some(Duration::from_millis(500)),
+                ..Settings::resolve(&config)
+            },
+            config: std::sync::Arc::new(config),
         };
         (model, jobs)
     }
