@@ -4,8 +4,6 @@ mod engine;
 mod http;
 mod metrics;
 mod model;
-#[cfg(any(feature = "ort", feature = "tract"))]
-mod onnx;
 mod protocol;
 mod registry;
 mod repository;

@@ -280,7 +280,8 @@ mod tests {
     #[ignore = "requires CUDA, TensorRT and the engines from part 1"]
     fn model_facts_come_from_the_engine() {
         let onnx =
-            crate::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8)).unwrap();
+            crate::backend::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8))
+                .unwrap();
         for precision in ["fp32", "fp16"] {
             assert_eq!(
                 trt(precision).info(),
@@ -292,7 +293,8 @@ mod tests {
 
     fn reference() -> Vec<InferenceOutput> {
         let info =
-            crate::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8)).unwrap();
+            crate::backend::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8))
+                .unwrap();
         OrtInstance::load(MODEL_PATH, info)
             .unwrap()
             .run(vec![resnet_tensors(&images())], &vec![1; images().len()])

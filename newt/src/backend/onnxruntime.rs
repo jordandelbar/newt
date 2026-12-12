@@ -185,7 +185,8 @@ mod tests {
         fn ort_backend_batches_like_single_images_and_survives_bad_input() {
             let mut instance = OrtInstance::load(
                 MODEL_PATH,
-                crate::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8)).unwrap(),
+                crate::backend::onnx::read_model_info(MODEL_PATH, &crate::model::batched_config(8))
+                    .unwrap(),
             )
             .expect("model setup failed");
             let first = vec![0.0; IMAGE];
