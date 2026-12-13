@@ -1,8 +1,23 @@
+# Temporary fix while waiting for an ort release to bundle 1.32 or later.
+FROM python:3.13-slim-trixie AS onnxruntime
+RUN echo "onnxruntime-gpu==1.32.0 --hash=sha256:d3cec70e7a7dcfb085e0e6458210211541a33ffbf89c6a6e4e3d6adf7262cd6d" > /req.txt \
+    && pip download --no-deps --require-hashes --only-binary=:all: -d /dl -r /req.txt \
+    && python -c "import glob, zipfile; zipfile.ZipFile(glob.glob('/dl/*.whl')[0]).extractall('/whl')" \
+    && mkdir /ort \
+    && cp /whl/onnxruntime/capi/libonnxruntime.so.1.32.0 \
+          /whl/onnxruntime/capi/libonnxruntime_providers_shared.so \
+          /whl/onnxruntime/capi/libonnxruntime_providers_cuda.so \
+          /ort/ \
+    && ln -s libonnxruntime.so.1.32.0 /ort/libonnxruntime.so.1 \
+    && ln -s libonnxruntime.so.1.32.0 /ort/libonnxruntime.so
+
 # Build
 FROM rust:1.99-trixie AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=onnxruntime /ort /ort
+ENV ORT_LIB_PATH=/ort ORT_PREFER_DYNAMIC_LINK=1
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY newt newt
@@ -25,10 +40,8 @@ RUN pip install --no-cache-dir --no-deps --target /wheels \
 
 # Runtime
 FROM gcr.io/distroless/cc-debian13
-COPY --from=build /src/target/release/newt \
-                  /src/target/release/libonnxruntime_providers_shared.so \
-                  /src/target/release/libonnxruntime_providers_cuda.so \
-                  /app/server/
+COPY --from=build /src/target/release/newt /app/server/
+COPY --from=onnxruntime /ort /app/lib
 COPY --from=cuda /cuda /app/lib
 ENV LD_LIBRARY_PATH=/app/lib
 WORKDIR /app/server
