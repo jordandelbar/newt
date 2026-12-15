@@ -9,6 +9,6 @@ module.exports = {
         "test", "build", "ci", "chore", "revert", "infra",
       ],
     ],
-    "subject-case": [2, "always", "lower-case"],
+    "subject-case": [2, "never", ["sentence-case", "start-case", "pascal-case", "upper-case"]],
   },
 };
