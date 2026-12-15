@@ -2,9 +2,10 @@
 
 mod common;
 
+use std::path::{Path, PathBuf};
+
 use common::{fresh_repo, http, model_dir};
 use newt::Server;
-use std::path::{Path, PathBuf};
 
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../model_repository");
 

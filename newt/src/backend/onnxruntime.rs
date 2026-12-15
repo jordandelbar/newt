@@ -1,7 +1,9 @@
 use super::{RunBatch, pack_inputs, split_outputs};
-use crate::engine::{Error, InferenceOutput};
-use crate::model::ModelInfo;
-use crate::tensor::{Element, Shape, Tensor, with_element};
+use crate::{
+    engine::{Error, InferenceOutput},
+    model::ModelInfo,
+    tensor::{Element, Shape, Tensor, with_element},
+};
 
 fn environment() -> ort::Result<ort::environment::Environment> {
     static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
@@ -132,8 +134,9 @@ mod tests {
 
     #[cfg(feature = "ort-cuda")]
     mod arena {
-        use super::*;
         use ort::ep::ArenaExtendStrategy;
+
+        use super::*;
 
         #[test]
         fn fixed_models_get_exactly_the_requested_blocks() {
@@ -247,10 +250,10 @@ mod tests {
 
     #[cfg(feature = "ort-cuda")]
     mod gpu_placement {
+        use ort::session::RunOptions;
+
         use super::*;
         use crate::backend::pack_inputs;
-
-        use ort::session::RunOptions;
 
         #[test]
         #[ignore = "requires the local ResNet model, CUDA, cuDNN and python3"]

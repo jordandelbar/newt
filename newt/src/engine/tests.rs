@@ -1,9 +1,11 @@
-use super::worker::live_jobs;
-use super::*;
-
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{sleep, timeout};
+
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{sleep, timeout},
+};
+
+use super::{worker::live_jobs, *};
 
 const LIMIT: Duration = Duration::from_secs(3);
 const QUIET: Duration = Duration::from_millis(100);
@@ -76,10 +78,9 @@ fn fake_gpu_worker(input: mpsc::Receiver<Batch>, ready: mpsc::Sender<()>) {
 }
 
 mod batcher {
-    use super::batcher as server_batcher;
-    use super::*;
-
     use tokio::time::{Instant, sleep_until};
+
+    use super::{batcher as server_batcher, *};
 
     /// The batcher with a worker that is always ready.
     async fn batcher(

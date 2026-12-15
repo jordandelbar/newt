@@ -2,15 +2,18 @@
 
 mod common;
 
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::OnceLock,
+};
+
 use common::{fresh_repo, from_le_bytes, le_bytes, model_dir, onnx_doubling_model, start};
 use newt::proto::{
     ModelInferRequest, grpc_inference_service_client::GrpcInferenceServiceClient,
     model_infer_request::InferInputTensor,
 };
 use rstest::rstest;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 
 // 1 MB per row: uploading a batch takes long enough that the next batch is packed and
 // uploaded while the previous one is still on the GPU, which is when buffers could mix.

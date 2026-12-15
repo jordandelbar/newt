@@ -1,10 +1,12 @@
 use std::time::Duration;
 
-use crate::engine::{Job, JobQueue};
-use crate::grpc::proto::ModelConfig;
-use crate::model::{Model, ModelInfo, TensorInfo};
-use crate::repository::Settings;
-use crate::tensor::DataType;
+use crate::{
+    engine::{Job, JobQueue},
+    grpc::proto::ModelConfig,
+    model::{Model, ModelInfo, TensorInfo},
+    repository::Settings,
+    tensor::DataType,
+};
 
 pub(crate) enum Load {
     Loading,

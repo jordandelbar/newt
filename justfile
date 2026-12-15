@@ -12,3 +12,6 @@ coverage:
 
 docs:
   mdbook serve docs --port 4000 --open
+
+fmt-imports:
+  cargo fmt --all -- --config imports_granularity=Crate,group_imports=StdExternalCrate

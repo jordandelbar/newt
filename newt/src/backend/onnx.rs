@@ -1,9 +1,12 @@
-use crate::engine::Error;
-use crate::grpc::proto::ModelConfig;
-use crate::model::{AUTOFILLED_MAX_BATCH, DeclaredTensor, ModelInfo};
-use crate::tensor::DataType;
 use pb::tensor_proto::DataType as Onnx;
 use prost::Message;
+
+use crate::{
+    engine::Error,
+    grpc::proto::ModelConfig,
+    model::{AUTOFILLED_MAX_BATCH, DeclaredTensor, ModelInfo},
+    tensor::DataType,
+};
 
 mod pb {
     tonic::include_proto!("onnx");

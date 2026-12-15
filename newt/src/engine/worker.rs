@@ -1,4 +1,9 @@
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
 
 use tokio::sync::{mpsc, oneshot::Sender};
 
@@ -10,17 +15,17 @@ const GPU_POLL_INTERVAL: Duration = Duration::from_micros(20);
 
 struct InFlight {
     replies: Vec<Sender<Result<InferenceOutput, Error>>>,
-    started: std::time::Instant,
+    started: Instant,
     _compute: Vec<tracing::Span>,
 }
 
 pub fn gpu_worker(
-    batch_rx: std::sync::Arc<std::sync::Mutex<mpsc::Receiver<Batch>>>,
+    batch_rx: Arc<Mutex<mpsc::Receiver<Batch>>>,
     ready_tx: mpsc::Sender<()>,
     mut instance: impl ModelInstance,
 ) {
-    let mut in_flight = std::collections::VecDeque::<InFlight>::new();
-    let mut last_event = std::time::Instant::now();
+    let mut in_flight = VecDeque::<InFlight>::new();
+    let mut last_event = Instant::now();
     let mut requested = false;
     loop {
         if !requested && in_flight.len() < instance.depth() {
@@ -52,14 +57,14 @@ pub fn gpu_worker(
             Some(batch) => {
                 requested = false;
                 start(&mut instance, batch, &mut in_flight);
-                last_event = std::time::Instant::now();
+                last_event = Instant::now();
             }
             None if in_flight.len() == instance.depth() || instance.ready() => {
                 finish_oldest(&mut instance, &mut in_flight);
-                last_event = std::time::Instant::now();
+                last_event = Instant::now();
             }
-            None if last_event.elapsed() < GPU_SPIN_WINDOW => std::thread::yield_now(),
-            None => std::thread::sleep(GPU_POLL_INTERVAL),
+            None if last_event.elapsed() < GPU_SPIN_WINDOW => thread::yield_now(),
+            None => thread::sleep(GPU_POLL_INTERVAL),
         }
     }
     while !in_flight.is_empty() {
@@ -67,11 +72,7 @@ pub fn gpu_worker(
     }
 }
 
-fn start(
-    instance: &mut impl ModelInstance,
-    batch: Batch,
-    in_flight: &mut std::collections::VecDeque<InFlight>,
-) {
+fn start(instance: &mut impl ModelInstance, batch: Batch, in_flight: &mut VecDeque<InFlight>) {
     let batch = live_jobs(batch);
     if batch.is_empty() {
         return;
@@ -93,7 +94,7 @@ fn start(
         }
         replies.push(job.reply);
     }
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     match instance.submit(inputs, job_rows) {
         Ok(()) => in_flight.push_back(InFlight {
             replies,
@@ -104,10 +105,7 @@ fn start(
     }
 }
 
-fn finish_oldest(
-    instance: &mut impl ModelInstance,
-    in_flight: &mut std::collections::VecDeque<InFlight>,
-) {
+fn finish_oldest(instance: &mut impl ModelInstance, in_flight: &mut VecDeque<InFlight>) {
     let Some(batch) = in_flight.pop_front() else {
         return;
     };
@@ -145,7 +143,7 @@ pub(super) fn live_jobs(batch: Batch) -> Batch {
             }
             if job
                 .deadline
-                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                .is_some_and(|deadline| Instant::now() >= deadline)
             {
                 METRICS
                     .skipped_requests

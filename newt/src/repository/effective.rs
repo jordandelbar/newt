@@ -1,12 +1,15 @@
-use super::Settings;
-use crate::grpc::proto::{
-    self, ModelConfig, ModelQueuePolicy, model_config::SchedulingChoice,
-    model_version_policy::PolicyChoice::Latest,
-};
-use crate::model::{ModelInfo, TensorInfo};
-use crate::tensor::DataType;
 use prost::Message;
 use prost_reflect::{DescriptorPool, DynamicMessage, SerializeOptions};
+
+use super::Settings;
+use crate::{
+    grpc::proto::{
+        self, ModelConfig, ModelQueuePolicy, model_config::SchedulingChoice,
+        model_version_policy::PolicyChoice::Latest,
+    },
+    model::{ModelInfo, TensorInfo},
+    tensor::DataType,
+};
 
 pub(crate) fn effective_config(
     config: &ModelConfig,
@@ -109,10 +112,12 @@ mod tests {
     use prost_reflect::{DescriptorPool, DynamicMessage};
 
     use super::{effective_config, to_json};
-    use crate::grpc::proto::ModelConfig;
-    use crate::model::{ModelInfo, TensorInfo};
-    use crate::repository::Settings;
-    use crate::tensor::DataType;
+    use crate::{
+        grpc::proto::ModelConfig,
+        model::{ModelInfo, TensorInfo},
+        repository::Settings,
+        tensor::DataType,
+    };
 
     /// A config written as in config.pbtxt (with `:` before lists).
     fn pbtxt(text: &str) -> ModelConfig {

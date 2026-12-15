@@ -1,7 +1,8 @@
-use axum::body::Bytes;
+use axum::{body::Bytes, http::HeaderMap};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use super::{InferRequest, JsonElement, response::Encoding};
-
 use crate::{
     engine::InferError,
     model::{Model, ModelInfo, TensorInfo},
@@ -124,10 +125,7 @@ pub(super) enum WireRequest {
 }
 
 impl WireRequest {
-    pub(super) fn parse(
-        headers: &axum::http::HeaderMap,
-        mut body: Bytes,
-    ) -> Result<Self, InferError> {
+    pub(super) fn parse(headers: &HeaderMap, mut body: Bytes) -> Result<Self, InferError> {
         let n: Option<usize> = match headers.get("Inference-Header-Content-Length") {
             None => None,
             Some(value) => Some(
@@ -168,14 +166,12 @@ fn encode_json<T: JsonElement>(values: Vec<T::Json>) -> (Bytes, usize) {
     (T::write(&values), values.len())
 }
 
-fn decode_json<T: JsonElement>(
-    data: &serde_json::value::RawValue,
-) -> Result<(Bytes, usize), InferError> {
+fn decode_json<T: JsonElement>(data: &RawValue) -> Result<(Bytes, usize), InferError> {
     let values: Vec<T::Json> = serde_json::from_str(data.get()).map_err(invalid_json)?;
     Ok(encode_json::<T>(values))
 }
 
-fn json_request<'a, D: serde::Deserialize<'a>>(
+fn json_request<'a, D: Deserialize<'a>>(
     body: &'a [u8],
     model: &Model,
     info: &ModelInfo,
@@ -212,7 +208,7 @@ impl InferRequest {
                         &body,
                         model,
                         info,
-                        |expected, data: &serde_json::value::RawValue| with_element!(expected.datatype, T => decode_json::<T>(data)),
+                        |expected, data: &RawValue| with_element!(expected.datatype, T => decode_json::<T>(data)),
                     )
                 }
             }

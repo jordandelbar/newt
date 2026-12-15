@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 use tokio::sync::mpsc;
 
@@ -10,7 +13,7 @@ struct PendingBatch {
     jobs: Batch,
     rows: usize,
     sealed: bool,
-    deadline: std::time::Instant,
+    deadline: Instant,
 }
 
 impl PendingBatch {
@@ -34,7 +37,7 @@ impl PendingBatch {
         self.jobs.push(job);
     }
 
-    fn expired(&self, now: std::time::Instant) -> bool {
+    fn expired(&self, now: Instant) -> bool {
         now >= self.deadline
     }
 
@@ -83,7 +86,7 @@ impl PendingBatches {
         (0..self.batches.len()).min_by_key(|&i| self.batches[i].deadline)
     }
 
-    fn pick(&self, now: std::time::Instant, closed: bool) -> Option<usize> {
+    fn pick(&self, now: Instant, closed: bool) -> Option<usize> {
         let oldest = self.oldest()?;
         if closed || self.batches[oldest].expired(now) {
             return Some(oldest);
@@ -97,7 +100,7 @@ impl PendingBatches {
         (self.batches.len() > 1).then_some(oldest)
     }
 
-    fn time_left(&self, now: std::time::Instant) -> Duration {
+    fn time_left(&self, now: Instant) -> Duration {
         self.oldest().map_or(Duration::ZERO, |i| {
             self.batches[i].deadline.saturating_duration_since(now)
         })
@@ -122,7 +125,7 @@ pub fn batcher(
     mut job_rx: mpsc::Receiver<Job>,
     mut ready_rx: mpsc::Receiver<()>,
     batch_tx: mpsc::Sender<Batch>,
-    delay: Option<std::time::Duration>,
+    delay: Option<Duration>,
     max_batch: impl FnOnce() -> usize,
 ) {
     if ready_rx.blocking_recv().is_none() {
@@ -140,11 +143,11 @@ pub fn batcher(
 
         let next = loop {
             let closed = drain(&mut job_rx, &mut pending);
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             if let Some(index) = pending.pick(now, closed) {
                 break index;
             }
-            std::thread::sleep(POLL.min(pending.time_left(now)));
+            thread::sleep(POLL.min(pending.time_left(now)));
         };
 
         if batch_tx.blocking_send(pending.take(next)).is_err() {

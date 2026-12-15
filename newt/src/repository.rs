@@ -2,8 +2,7 @@ use std::path::{Component, Path, PathBuf};
 
 use prost_reflect::{DescriptorPool, DynamicMessage};
 
-use crate::engine::Error;
-use crate::grpc::proto::ModelConfig;
+use crate::{engine::Error, grpc::proto::ModelConfig};
 
 mod effective;
 mod settings;

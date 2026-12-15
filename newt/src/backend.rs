@@ -1,7 +1,10 @@
-use crate::engine::{Error, InferenceOutput};
-use crate::model::ModelInfo;
-use crate::tensor::{DataType, Shape, Tensor};
 use bytes::Bytes;
+
+use crate::{
+    engine::{Error, InferenceOutput},
+    model::ModelInfo,
+    tensor::{DataType, Shape, Tensor},
+};
 
 #[cfg(any(feature = "ort", feature = "tract"))]
 mod onnx;
@@ -18,12 +21,10 @@ mod tensorrt;
 
 #[cfg(feature = "ort")]
 pub use onnxruntime::OrtInstance;
-
-#[cfg(all(feature = "tract", not(feature = "ort")))]
-pub use tract::TractInstance;
-
 #[cfg(feature = "tensorrt")]
 pub use tensorrt::TensorrtInstance;
+#[cfg(all(feature = "tract", not(feature = "ort")))]
+pub use tract::TractInstance;
 
 #[cfg(any(feature = "ort", feature = "tract"))]
 pub fn pack_inputs<T: crate::tensor::Element>(
@@ -267,9 +268,12 @@ mod tests {
 
     mod split_outputs {
 
-        use crate::backend::split_outputs;
-        use crate::tensor::{DataType, Element, Shape, Tensor};
         use rstest::rstest;
+
+        use crate::{
+            backend::split_outputs,
+            tensor::{DataType, Element, Shape, Tensor},
+        };
 
         fn split(
             scores: &[f32],
@@ -371,9 +375,12 @@ mod tests {
     #[cfg(any(feature = "ort", feature = "tract"))]
     mod pack_inputs {
 
-        use crate::backend::pack_inputs;
-        use crate::tensor::{Shape, Tensor};
         use rstest::rstest;
+
+        use crate::{
+            backend::pack_inputs,
+            tensor::{Shape, Tensor},
+        };
 
         const IMAGE_SIZE: usize = 3 * 224 * 224;
 

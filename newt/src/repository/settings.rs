@@ -62,10 +62,13 @@ mod tests {
     mod batching_delay {
         use std::time::Duration;
 
-        use super::super::batching_delay;
-        use crate::grpc::proto::model_config::SchedulingChoice;
-        use crate::grpc::proto::{ModelConfig, ModelDynamicBatching, ModelInput, ModelOutput};
         use rstest::rstest;
+
+        use super::super::batching_delay;
+        use crate::grpc::proto::{
+            ModelConfig, ModelDynamicBatching, ModelInput, ModelOutput,
+            model_config::SchedulingChoice,
+        };
 
         const ONNX: &str = "onnxruntime_onnx";
         const TENSORRT: &str = "tensorrt_plan";
@@ -110,11 +113,13 @@ mod tests {
     }
 
     mod queue_capacity {
-        use super::super::queue_capacity;
-        use crate::grpc::proto::model_config::SchedulingChoice;
-        use crate::grpc::proto::{ModelConfig, ModelDynamicBatching, ModelQueuePolicy};
         use rstest::rstest;
         use tokio::sync::Semaphore;
+
+        use super::super::queue_capacity;
+        use crate::grpc::proto::{
+            ModelConfig, ModelDynamicBatching, ModelQueuePolicy, model_config::SchedulingChoice,
+        };
 
         fn batching(policy: Option<ModelQueuePolicy>) -> Option<SchedulingChoice> {
             Some(SchedulingChoice::DynamicBatching(ModelDynamicBatching {
@@ -156,11 +161,14 @@ mod tests {
     }
 
     mod request_timeout {
-        use super::super::request_timeout;
-        use crate::grpc::proto::model_config::SchedulingChoice;
-        use crate::grpc::proto::{ModelConfig, ModelDynamicBatching, ModelQueuePolicy};
-        use rstest::rstest;
         use std::time::Duration;
+
+        use rstest::rstest;
+
+        use super::super::request_timeout;
+        use crate::grpc::proto::{
+            ModelConfig, ModelDynamicBatching, ModelQueuePolicy, model_config::SchedulingChoice,
+        };
 
         fn timeout_us(default_timeout_microseconds: Option<u64>) -> Option<SchedulingChoice> {
             Some(SchedulingChoice::DynamicBatching(ModelDynamicBatching {

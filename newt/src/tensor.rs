@@ -268,8 +268,9 @@ impl Dim {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataType, Element, Shape, Tensor};
     use bytes::Bytes;
+
+    use super::{DataType, Element, Shape, Tensor};
 
     const ALL: [(DataType, &str, usize); 13] = [
         (DataType::Bool, "BOOL", 1),

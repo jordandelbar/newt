@@ -1,12 +1,22 @@
-use axum::http::StatusCode;
-use serde::{Serialize, de::DeserializeOwned};
-
-use crate::{
-    AppState,
-    engine::{InferError, submit},
-    tensor::{Element, Tensor},
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, StatusCode},
+    middleware,
+    response::{IntoResponse, Response},
 };
 use half::{bf16, f16};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{
+    AppState, EXTENSIONS, SERVER_NAME, SERVER_VERSION,
+    engine::{InferError, submit},
+    metrics,
+    registry::IndexEntry,
+    repository::{effective_config, to_json},
+    tensor::{Element, Tensor},
+};
 
 mod request;
 mod response;
@@ -92,16 +102,16 @@ impl JsonElement for bf16 {
     }
 }
 
-pub(crate) fn app(state: AppState, max_request_bytes: usize) -> axum::Router {
+pub(crate) fn app(state: AppState, max_request_bytes: usize) -> Router {
     use axum::routing::{get, post};
-    axum::Router::new()
+    Router::new()
         .route("/v2/models/{name}/infer", post(model_infer))
         .route(
             "/v2/models/{name}/versions/{version}/infer",
             post(model_infer),
         )
-        .layer(axum::middleware::from_fn(crate::metrics::count_requests))
-        .route("/metrics", get(crate::metrics::metrics))
+        .layer(middleware::from_fn(metrics::count_requests))
+        .route("/metrics", get(metrics::metrics))
         .route("/v2", get(server_metadata))
         .route("/v2/health/live", get(live))
         .route("/v2/health/ready", get(ready))
@@ -123,20 +133,18 @@ pub(crate) fn app(state: AppState, max_request_bytes: usize) -> axum::Router {
             "/v2/repository/models/{name}/unload",
             post(repository_unload),
         )
-        .layer(axum::extract::DefaultBodyLimit::max(max_request_bytes))
+        .layer(DefaultBodyLimit::max(max_request_bytes))
         .with_state(state)
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct ModelPath {
     name: String,
     #[serde(default)]
     version: String,
 }
 
-pub(crate) async fn ready(
-    axum::extract::State(state): axum::extract::State<AppState>,
-) -> StatusCode {
+pub(crate) async fn ready(State(state): State<AppState>) -> StatusCode {
     if state.models.all_ready() {
         StatusCode::OK
     } else {
@@ -148,22 +156,22 @@ pub(crate) async fn live() -> StatusCode {
     StatusCode::OK
 }
 
-pub(crate) async fn server_metadata() -> axum::Json<ServerMetadata> {
+pub(crate) async fn server_metadata() -> Json<ServerMetadata> {
     let server_metadata = ServerMetadata {
-        name: crate::SERVER_NAME.to_string(),
-        version: crate::SERVER_VERSION.to_string(),
-        extensions: crate::EXTENSIONS.iter().map(|e| e.to_string()).collect(),
+        name: SERVER_NAME.to_string(),
+        version: SERVER_VERSION.to_string(),
+        extensions: EXTENSIONS.iter().map(|e| e.to_string()).collect(),
     };
-    axum::Json(server_metadata)
+    Json(server_metadata)
 }
 
 pub(crate) async fn model_metadata(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    axum::extract::Path(path): axum::extract::Path<ModelPath>,
-) -> Result<axum::Json<ModelMetadata>, InferError> {
+    State(state): State<AppState>,
+    Path(path): Path<ModelPath>,
+) -> Result<Json<ModelMetadata>, InferError> {
     let model = state.models.find(&path.name, &path.version)?;
     let info = model.ready_info()?;
-    Ok(axum::Json(ModelMetadata {
+    Ok(Json(ModelMetadata {
         name: model.name.clone(),
         versions: vec![model.version.to_string()],
         platform: model.platform.to_string(),
@@ -181,8 +189,8 @@ pub(crate) async fn model_metadata(
 }
 
 pub(crate) async fn model_ready(
-    state: axum::extract::State<AppState>,
-    axum::extract::Path(path): axum::extract::Path<ModelPath>,
+    state: State<AppState>,
+    Path(path): Path<ModelPath>,
 ) -> Result<StatusCode, InferError> {
     let model = state.models.find(&path.name, &path.version)?;
     if model.ready_info().is_ok() {
@@ -193,13 +201,13 @@ pub(crate) async fn model_ready(
 }
 
 pub(crate) async fn model_config(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    axum::extract::Path(path): axum::extract::Path<ModelPath>,
-) -> Result<axum::Json<serde_json::Value>, InferError> {
+    State(state): State<AppState>,
+    Path(path): Path<ModelPath>,
+) -> Result<Json<serde_json::Value>, InferError> {
     let model = state.models.find(&path.name, &path.version)?;
     let info = model.ready_info()?;
-    let config = crate::repository::effective_config(&model.config, &model.settings, info);
-    Ok(axum::Json(crate::repository::to_json(&config)))
+    let config = effective_config(&model.config, &model.settings, info);
+    Ok(Json(to_json(&config)))
 }
 
 struct InferRequest {
@@ -210,8 +218,8 @@ struct InferRequest {
     encodings: Vec<Encoding>,
 }
 
-impl axum::response::IntoResponse for InferError {
-    fn into_response(self) -> axum::response::Response {
+impl IntoResponse for InferError {
+    fn into_response(self) -> Response {
         let error = self.to_string();
         let status = match self {
             InferError::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -226,15 +234,15 @@ impl axum::response::IntoResponse for InferError {
                 StatusCode::SERVICE_UNAVAILABLE
             }
         };
-        (status, axum::Json(ErrorBody { error })).into_response()
+        (status, Json(ErrorBody { error })).into_response()
     }
 }
 
 pub(crate) async fn model_infer(
-    axum::extract::State(app_state): axum::extract::State<AppState>,
-    axum::extract::Path(path): axum::extract::Path<ModelPath>,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
+    State(app_state): State<AppState>,
+    Path(path): Path<ModelPath>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<response::InferResponse, InferError> {
     use tracing::Instrument as _;
     let span = tracing::info_span!("infer", model = %path.name);
@@ -247,8 +255,8 @@ pub(crate) async fn model_infer(
 async fn infer(
     app_state: AppState,
     path: &ModelPath,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<response::InferResponse, InferError> {
     let model = app_state.models.find(&path.name, &path.version)?;
     let info = model.ready_info()?;
@@ -272,18 +280,14 @@ async fn infer(
 }
 
 pub(crate) async fn repository_index(
-    axum::extract::State(state): axum::extract::State<AppState>,
-) -> Result<axum::Json<Vec<crate::registry::IndexEntry>>, InferError> {
-    state
-        .models
-        .index()
-        .map(axum::Json)
-        .map_err(InferError::Worker)
+    State(state): State<AppState>,
+) -> Result<Json<Vec<IndexEntry>>, InferError> {
+    state.models.index().map(Json).map_err(InferError::Worker)
 }
 
 pub(crate) async fn repository_load(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    axum::extract::Path(name): axum::extract::Path<String>,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
 ) -> Result<StatusCode, InferError> {
     state
         .models
@@ -294,8 +298,8 @@ pub(crate) async fn repository_load(
 }
 
 pub(crate) async fn repository_unload(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    axum::extract::Path(name): axum::extract::Path<String>,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
 ) -> Result<StatusCode, InferError> {
     state
         .models

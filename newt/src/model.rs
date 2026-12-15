@@ -1,17 +1,28 @@
-use crate::engine::{Error, InferError, JobQueue, batcher, gpu_worker};
-use crate::grpc::proto::ModelConfig;
-use crate::repository::{ModelEntry, Settings};
-use crate::tensor::{DataType, Dim};
+use std::{
+    iter,
+    sync::{Arc, Mutex, OnceLock},
+    thread::{self, JoinHandle},
+};
+
+use tokio::{sync::mpsc, task};
+
+use crate::{
+    backend::load_instance,
+    engine::{Error, InferError, JobQueue, batcher, gpu_worker},
+    grpc::proto::ModelConfig,
+    repository::{ModelEntry, Settings},
+    tensor::{DataType, Dim},
+};
 
 pub struct Pipeline {
-    batcher: std::thread::JoinHandle<()>,
-    workers: Vec<std::thread::JoinHandle<()>>,
+    batcher: JoinHandle<()>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl Pipeline {
     pub async fn join(self) {
-        let threads = std::iter::once(self.batcher).chain(self.workers);
-        let _ = tokio::task::spawn_blocking(move || {
+        let threads = iter::once(self.batcher).chain(self.workers);
+        let _ = task::spawn_blocking(move || {
             for worker in threads {
                 let _ = worker.join();
             }
@@ -24,11 +35,11 @@ impl Pipeline {
 pub struct Model {
     pub name: String,
     pub queue: JobQueue,
-    pub info: std::sync::Arc<std::sync::OnceLock<Result<ModelInfo, String>>>,
+    pub info: Arc<OnceLock<Result<ModelInfo, String>>>,
     pub version: u64,
     pub platform: String,
     pub settings: Settings,
-    pub config: std::sync::Arc<ModelConfig>,
+    pub config: Arc<ModelConfig>,
 }
 
 impl Model {
@@ -49,16 +60,15 @@ impl Model {
         let instances = entry.settings.instances;
 
         let (queue, job_rx) = JobQueue::new(entry.settings.queue_capacity);
-        let (batch_tx, batch_rx) = tokio::sync::mpsc::channel(1);
-        let (ready_tx, ready_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let info = std::sync::Arc::new(std::sync::OnceLock::<Result<ModelInfo, String>>::new());
+        let (batch_tx, batch_rx) = mpsc::channel(1);
+        let (ready_tx, ready_rx) = mpsc::channel::<()>(1);
+        let info = Arc::new(OnceLock::<Result<ModelInfo, String>>::new());
         let loaded = info.clone();
         let max_batch = move || match loaded.get() {
             Some(Ok(info)) => info.max_batch,
             _ => 1,
         };
-        let batcher =
-            std::thread::spawn(move || batcher(job_rx, ready_rx, batch_tx, delay, max_batch));
+        let batcher = thread::spawn(move || batcher(job_rx, ready_rx, batch_tx, delay, max_batch));
 
         let model = Model {
             name: config.name.clone(),
@@ -67,17 +77,17 @@ impl Model {
             version: entry.version,
             platform: config.platform.clone(),
             settings: entry.settings.clone(),
-            config: std::sync::Arc::new(config.clone()),
+            config: Arc::new(config.clone()),
         };
-        let batch_rx = std::sync::Arc::new(std::sync::Mutex::new(batch_rx));
-        let entry = std::sync::Arc::new(entry);
+        let batch_rx = Arc::new(Mutex::new(batch_rx));
+        let entry = Arc::new(entry);
         let workers = (0..instances)
             .map(|_| {
                 let batch_rx = batch_rx.clone();
                 let ready_tx = ready_tx.clone();
                 let info = model.info.clone();
                 let entry = entry.clone();
-                std::thread::spawn(move || match crate::backend::load_instance(&entry) {
+                thread::spawn(move || match load_instance(&entry) {
                     Ok((instance, model_info)) => {
                         let _ = info.set(Ok(model_info));
                         gpu_worker(batch_rx, ready_tx, instance)
@@ -288,7 +298,7 @@ impl Pipeline {
     /// Nothing to drain.
     pub(crate) fn stub() -> Pipeline {
         Pipeline {
-            batcher: std::thread::spawn(|| {}),
+            batcher: thread::spawn(|| {}),
             workers: Vec::new(),
         }
     }
@@ -297,9 +307,12 @@ impl Pipeline {
 #[cfg(test)]
 mod tests {
     mod tensor_info {
-        use crate::model::TensorInfo;
-        use crate::tensor::{DataType, Dim};
         use rstest::rstest;
+
+        use crate::{
+            model::TensorInfo,
+            tensor::{DataType, Dim},
+        };
 
         fn declared(dims: &[i64]) -> TensorInfo {
             TensorInfo::new("x".to_string(), DataType::Fp32, dims).unwrap()
@@ -403,8 +416,10 @@ mod tests {
     }
 
     mod has_dynamic_item_dims {
-        use crate::model::{ModelInfo, TensorInfo};
-        use crate::tensor::{DataType, Dim};
+        use crate::{
+            model::{ModelInfo, TensorInfo},
+            tensor::{DataType, Dim},
+        };
 
         fn tensor(name: &str, shape: &[i64]) -> TensorInfo {
             TensorInfo::new(name.to_string(), DataType::Fp32, shape).unwrap()
@@ -446,9 +461,12 @@ mod tests {
     }
 
     mod from_lists {
-        use crate::model::{ModelInfo, TensorInfo};
-        use crate::tensor::DataType;
         use rstest::rstest;
+
+        use crate::{
+            model::{ModelInfo, TensorInfo},
+            tensor::DataType,
+        };
 
         fn tensor(name: &str, shape: &[i64]) -> TensorInfo {
             TensorInfo::new(name.to_string(), DataType::Fp32, shape).unwrap()

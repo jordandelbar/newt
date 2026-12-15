@@ -1,12 +1,15 @@
+use half::bf16;
+use tract_onnx::prelude::{
+    tract_linalg::multithread::{Executor, set_default_executor},
+    *,
+};
+
 use super::{RunBatch, pack_inputs, split_outputs};
 use crate::{
     engine::{Error, InferenceOutput},
     model::ModelInfo,
     tensor::{DataType, Element, Shape, Tensor, with_element},
 };
-use half::bf16;
-use tract_onnx::prelude::tract_linalg::multithread::{Executor, set_default_executor};
-use tract_onnx::prelude::*;
 
 // TODO: should be dynamic
 const THREADS: usize = 4;
@@ -150,8 +153,10 @@ impl RunBatch for TractInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::RunBatch;
-    use crate::test_util::{resnet_tensors, tensors};
+    use crate::{
+        backend::RunBatch,
+        test_util::{resnet_tensors, tensors},
+    };
 
     const IMAGE: usize = 3 * 224 * 224;
     const MODEL_PATH: &str = concat!(
