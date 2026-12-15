@@ -192,7 +192,8 @@ impl Models {
 mod tests {
     use super::Models;
     use crate::engine::InferError;
-    use crate::model::{Load, Model};
+    use crate::model::Model;
+    use crate::test_util::Load;
 
     fn models() -> Models {
         let (resnet, _jobs) = Model::stub("resnet", Load::Loading);

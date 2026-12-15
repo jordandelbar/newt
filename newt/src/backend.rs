@@ -1,7 +1,10 @@
 use crate::engine::{Error, InferenceOutput};
 use crate::model::ModelInfo;
-use crate::tensor::{DataType, Element, Shape, Tensor};
+use crate::tensor::{DataType, Shape, Tensor};
 use bytes::Bytes;
+
+#[cfg(any(feature = "ort", feature = "tract"))]
+mod onnx;
 
 #[cfg(feature = "ort")]
 mod onnxruntime;
@@ -23,7 +26,10 @@ pub use tract::TractInstance;
 pub use tensorrt::TensorrtInstance;
 
 #[cfg(any(feature = "ort", feature = "tract"))]
-pub fn pack_inputs<T: Element>(inputs: Vec<Tensor>, buffer: &mut Vec<T>) -> Result<Shape, Error> {
+pub fn pack_inputs<T: crate::tensor::Element>(
+    inputs: Vec<Tensor>,
+    buffer: &mut Vec<T>,
+) -> Result<Shape, Error> {
     let dims = stacked_dims(&inputs)?;
     buffer.clear();
     for input in inputs {
@@ -230,7 +236,7 @@ pub fn load_instance(
         "onnxruntime_onnx" => {
             let path = entry.version_dir.join("model.onnx");
             let path = path.to_string_lossy();
-            let info = crate::onnx::read_model_info(&path, &entry.config)?;
+            let info = onnx::read_model_info(&path, &entry.config)?;
             let instance = OrtInstance::load(&path, info.clone()).map_err(|e| e.to_string())?;
             (Box::new(Immediate::new(instance)), info)
         }
@@ -238,7 +244,7 @@ pub fn load_instance(
         "onnxruntime_onnx" => {
             let path = entry.version_dir.join("model.onnx");
             let path = path.to_string_lossy();
-            let info = crate::onnx::read_model_info(&path, &entry.config)?;
+            let info = onnx::read_model_info(&path, &entry.config)?;
             let instance = TractInstance::load(&path, info.clone()).map_err(|e| e.to_string())?;
             (Box::new(Immediate::new(instance)), info)
         }

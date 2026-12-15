@@ -266,23 +266,6 @@ impl Dim {
     }
 }
 
-/// Test helper: one `Tensor` per image, for building batches from float literals.
-#[cfg(all(test, any(feature = "ort", feature = "tract")))]
-pub(crate) fn tensors(images: &[Vec<f32>]) -> Vec<Tensor> {
-    images
-        .iter()
-        .map(|image| Tensor::from_f32(image, vec![1, image.len()]))
-        .collect()
-}
-
-#[cfg(all(test, any(feature = "ort", feature = "tract")))]
-pub(crate) fn resnet_tensors(images: &[Vec<f32>]) -> Vec<Tensor> {
-    images
-        .iter()
-        .map(|image| Tensor::from_f32(image, vec![1, 3, 224, 224]))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{DataType, Element, Shape, Tensor};

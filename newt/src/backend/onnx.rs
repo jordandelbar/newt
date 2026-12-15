@@ -94,7 +94,7 @@ mod tests {
     #[test]
     #[ignore = "requires the local ResNet model"]
     fn reads_the_signature_from_the_file() {
-        let info = read_model_info(MODEL_PATH, &crate::model::batched_config(8))
+        let info = read_model_info(MODEL_PATH, &crate::test_util::batched_config(8))
             .expect("model setup failed");
         let tensor = |name: &str, shape: &[i64]| {
             TensorInfo::new(name.to_string(), crate::tensor::DataType::Fp32, shape).unwrap()
@@ -151,7 +151,11 @@ mod tests {
     #[test]
     fn fails_on_a_missing_file() {
         assert!(
-            read_model_info("/nonexistent/model.onnx", &crate::model::batched_config(8)).is_err()
+            read_model_info(
+                "/nonexistent/model.onnx",
+                &crate::test_util::batched_config(8)
+            )
+            .is_err()
         );
     }
 }

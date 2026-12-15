@@ -4,13 +4,13 @@ mod engine;
 mod http;
 mod metrics;
 mod model;
-mod models;
-#[cfg(any(feature = "ort", feature = "tract"))]
-mod onnx;
 mod protocol;
+mod registry;
 mod repository;
 mod server;
 mod tensor;
+#[cfg(test)]
+mod test_util;
 
 mod grpc;
 
@@ -25,14 +25,14 @@ pub(crate) const EXTENSIONS: &[&str] = &["binary_tensor_data"];
 
 #[derive(Clone)]
 pub(crate) struct AppState {
-    pub(crate) models: std::sync::Arc<models::Models>,
+    pub(crate) models: std::sync::Arc<registry::Models>,
 }
 
 #[cfg(test)]
 impl AppState {
     pub(crate) fn with(models: Vec<model::Model>) -> Self {
         Self {
-            models: std::sync::Arc::new(models::Models::with_running(models)),
+            models: std::sync::Arc::new(registry::Models::with_running(models)),
         }
     }
 }
