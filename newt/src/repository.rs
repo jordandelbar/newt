@@ -6,9 +6,11 @@ use crate::engine::Error;
 use crate::grpc::proto::ModelConfig;
 
 mod effective;
+mod settings;
 mod support;
 
 pub(crate) use effective::{effective_config, to_json};
+pub(crate) use settings::Settings;
 
 pub(crate) static DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/inference_descriptor.bin"));
@@ -24,6 +26,7 @@ pub struct ModelEntry {
     pub ignored: Vec<String>,
     pub version: u64,
     pub version_dir: PathBuf,
+    pub settings: Settings,
 }
 
 impl Repository {
@@ -70,11 +73,13 @@ impl ModelEntry {
             .filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok())
             .max()
             .ok_or_else(|| format!("{}: no numbered version folder", model_dir.display()))?;
+        let settings = Settings::resolve(&config);
         Ok(Self {
             config,
             ignored,
             version,
             version_dir: model_dir.join(version.to_string()),
+            settings,
         })
     }
 }

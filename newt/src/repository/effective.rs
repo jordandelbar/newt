@@ -1,13 +1,18 @@
+use super::Settings;
 use crate::grpc::proto::{
     self, ModelConfig, ModelQueuePolicy, model_config::SchedulingChoice,
     model_version_policy::PolicyChoice::Latest,
 };
-use crate::model::{ModelInfo, TensorInfo, batching_delay, queue_policy};
+use crate::model::{ModelInfo, TensorInfo};
 use crate::tensor::DataType;
 use prost::Message;
 use prost_reflect::{DescriptorPool, DynamicMessage, SerializeOptions};
 
-pub(crate) fn effective_config(config: &ModelConfig, info: &ModelInfo) -> ModelConfig {
+pub(crate) fn effective_config(
+    config: &ModelConfig,
+    settings: &Settings,
+    info: &ModelInfo,
+) -> ModelConfig {
     let backend = match config.platform.as_str() {
         "onnxruntime_onnx" => "onnxruntime",
         "tensorrt_plan" => "tensorrt",
@@ -29,9 +34,9 @@ pub(crate) fn effective_config(config: &ModelConfig, info: &ModelInfo) -> ModelC
         },
         input: info.inputs.iter().map(config_input).collect(),
         output: info.outputs.iter().map(config_output).collect(),
-        scheduling_choice: config_batching(config),
+        scheduling_choice: config_batching(settings),
         instance_group: vec![proto::ModelInstanceGroup {
-            count: config.instance_group.first().map_or(1, |g| g.count.max(1)),
+            count: settings.instances as i32,
             ..Default::default()
         }],
         cc_model_filenames: config.cc_model_filenames.clone(),
@@ -62,12 +67,14 @@ fn config_data_type(datatype: DataType) -> i32 {
         as i32
 }
 
-fn config_batching(config: &ModelConfig) -> Option<SchedulingChoice> {
-    let delay = batching_delay(config)?;
-    let file = queue_policy(config);
+fn config_batching(settings: &Settings) -> Option<SchedulingChoice> {
+    let delay = settings.delay?;
     let policy = ModelQueuePolicy {
-        max_queue_size: file.max_queue_size,
-        default_timeout_microseconds: file.default_timeout_microseconds,
+        max_queue_size: match settings.queue_capacity {
+            tokio::sync::Semaphore::MAX_PERMITS => 0,
+            n => n as u32,
+        },
+        default_timeout_microseconds: settings.timeout.map_or(0, |t| t.as_micros() as u64),
         ..Default::default()
     };
     Some(SchedulingChoice::DynamicBatching(
@@ -104,6 +111,7 @@ mod tests {
     use super::{effective_config, to_json};
     use crate::grpc::proto::ModelConfig;
     use crate::model::{ModelInfo, TensorInfo};
+    use crate::repository::Settings;
     use crate::tensor::DataType;
 
     /// A config written as in config.pbtxt (with `:` before lists).
@@ -117,7 +125,9 @@ mod tests {
     }
 
     fn check(file: &str, info: &ModelInfo, expected: &str) {
-        assert_eq!(effective_config(&pbtxt(file), info), pbtxt(expected));
+        let config = pbtxt(file);
+        let settings = Settings::resolve(&config);
+        assert_eq!(effective_config(&config, &settings, info), pbtxt(expected));
     }
 
     const RESNET_IO: &str = r#"
@@ -247,6 +257,27 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_policy_without_limits_is_left_out() {
+        check(
+            &format!(
+                r#"name: "m" platform: "onnxruntime_onnx" max_batch_size: 8 {RESNET_IO}
+                dynamic_batching {{
+                  max_queue_delay_microseconds: 100
+                  default_queue_policy {{ max_queue_size: 0 default_timeout_microseconds: 0 }}
+                }}"#
+            ),
+            &ModelInfo::resnet(),
+            &format!(
+                r#"name: "m" platform: "onnxruntime_onnx" backend: "onnxruntime"
+                version_policy {{ latest {{ num_versions: 1 }} }}
+                max_batch_size: 8 {RESNET_IO}
+                dynamic_batching {{ max_queue_delay_microseconds: 100 }}
+                instance_group: [ {{ count: 1 }} ]"#
+            ),
+        );
+    }
+
+    #[test]
     fn tensorrt_keeps_its_engine_files_and_batches_dynamically() {
         check(
             &format!(
@@ -270,12 +301,10 @@ mod tests {
     /// newt-plans/config-endpoint, Triton 25.10).
     #[test]
     fn json_matches_tritons_format() {
-        let config = effective_config(
-            &pbtxt(&format!(
-                r#"name: "resnet" platform: "onnxruntime_onnx" max_batch_size: 8 {RESNET_IO}"#
-            )),
-            &ModelInfo::resnet(),
-        );
+        let file = pbtxt(&format!(
+            r#"name: "resnet" platform: "onnxruntime_onnx" max_batch_size: 8 {RESNET_IO}"#
+        ));
+        let config = effective_config(&file, &Settings::resolve(&file), &ModelInfo::resnet());
         let json = to_json(&config);
 
         let triton = serde_json::json!({
