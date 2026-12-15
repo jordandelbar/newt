@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5b8707a0.js";
+            window.path_to_searchindex_js = "searchindex-91458f06.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-ea2ec8c7.js"></script>
@@ -200,10 +200,10 @@ restarting. If a reload fails, the previous version keeps serving.</li>
 </ul>
 <h2 id="why-newt"><a class="header" href="#why-newt">Why newt</a></h2>
 <p>Newt is a lighter alternative to Triton: same model repository format, same API, with a
-much smaller footprint. It fits edge devices, small or cheaper machines, and
+smaller footprint. It fits edge devices, small or cheaper machines, and
 teams who want to spend less on hardware for the models they already serve.
-Triton is the reference server, but its container images weigh several gigabytes and
-its <a href="benchmark.html">CPU and memory use are high compared to newt</a>.</p>
+Newt uses fewer resources than Triton, so it fits on more modest machines. The
+<a href="benchmark.html">benchmark</a> compares both on the same GPU.</p>
 <p>It started as a learning project, to understand an inference server by building one.
 It turned out fast enough to be worth sharing.</p>
 <p>Newt serves stateless ONNX and TensorRT models that answer each request on its own:
