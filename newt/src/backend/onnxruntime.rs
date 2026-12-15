@@ -35,7 +35,6 @@ impl OrtInstance {
         #[cfg(feature = "ort-cuda")]
         {
             builder = builder.with_execution_providers([ort::ep::CUDA::default()
-                .with_tf32(false) // TODO: reevaluate -> ampere gets slower but keep f32 precision
                 .with_arena_extend_strategy(arena_strategy(&info))
                 .build()
                 .error_on_failure()])?;
