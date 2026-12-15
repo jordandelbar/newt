@@ -24,10 +24,10 @@ Also built in:
 ## Why newt
 
 Newt is a lighter alternative to Triton: same model repository format, same API, with a
-much smaller footprint. It fits edge devices, small or cheaper machines, and
+smaller footprint. It fits edge devices, small or cheaper machines, and
 teams who want to spend less on hardware for the models they already serve.
-Triton is the reference server, but its container images weigh several gigabytes and
-its [CPU and memory use are high compared to newt](benchmark.md).
+Newt uses fewer resources than Triton, so it fits on more modest machines. The
+[benchmark](benchmark.md) compares both on the same GPU.
 
 It started as a learning project, to understand an inference server by building one.
 It turned out fast enough to be worth sharing.

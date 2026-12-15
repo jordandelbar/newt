@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Newt and Triton benchmark</title>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet" />
+        <style>
+            /* Series colors checked for color-vision deficiencies and contrast, in both themes. */
+            :root {
+                color-scheme: light dark;
+                --bg: light-dark(#fff, #0b0b0b);
+                --ink: light-dark(#111, #ececec);
+                --mute: light-dark(#5f6470, #9a9a9a);
+                --grid: light-dark(#ececec, #222);
+                --axis: light-dark(#c4c4c4, #3a3a3a);
+                --panel: light-dark(#f5f5f4, #151515);
+                --newt: light-dark(#b84400, #e76624);
+                --triton: light-dark(#257de0, #338ced);
+                --triton-old: light-dark(#008f73, #00a888);
+            }
+            :root[data-theme="light"] { color-scheme: light; }
+            :root[data-theme="dark"] { color-scheme: dark; }
+            * { box-sizing: border-box; }
+            body {
+                margin: 0;
+                background: var(--bg);
+                color: var(--ink);
+                font: 14px/1.5 Inter, system-ui, sans-serif;
+            }
+            .bar { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; margin: 4px 0 16px; }
+            .seg { display: inline-flex; border: 1px solid var(--axis); border-radius: 6px; overflow: hidden; }
+            .seg button {
+                font: inherit; color: var(--ink); background: var(--bg); border: 0; padding: 4px 12px; cursor: pointer;
+            }
+            .seg button[aria-pressed="true"] { background: var(--panel); font-weight: 600; }
+            .legend { display: flex; gap: 16px; color: var(--ink); }
+            .legend span { display: inline-flex; align-items: center; gap: 6px; }
+            h3 { font-size: 15px; font-weight: 600; margin: 20px 0 2px; }
+            .note { color: var(--mute); margin: 0 0 8px; }
+            .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px 20px; }
+            .chart { position: relative; }
+            .chart .title { font-weight: 600; margin: 0; }
+            .chart .unit { color: var(--mute); font-size: 12px; margin: 0; }
+            svg { display: block; width: 100%; height: auto; overflow: visible; }
+            svg text { fill: var(--mute); font-size: 11px; }
+            .tip {
+                position: absolute; pointer-events: none; background: var(--bg); color: var(--ink);
+                border: 1px solid var(--axis); border-radius: 6px; padding: 6px 8px; font-size: 12px;
+                white-space: nowrap; box-shadow: 0 2px 8px rgb(0 0 0 / 0.12); display: none; z-index: 1;
+            }
+            .tip b { font-weight: 600; }
+            .key { display: inline-block; width: 16px; height: 2px; vertical-align: middle; margin-right: 4px; }
+        </style>
+    </head>
+    <body>
+        <div class="bar">
+            <div class="seg" role="group" aria-label="Protocol">
+                <button data-proto="grpc" aria-pressed="true">gRPC</button>
+                <button data-proto="http" aria-pressed="false">HTTP</button>
+            </div>
+            <div class="seg" role="group" aria-label="Round">
+                <button data-round="0" aria-pressed="true">Round 1</button>
+                <button data-round="1" aria-pressed="false">Round 2</button>
+            </div>
+            <div class="legend" id="legend"></div>
+        </div>
+        <div id="curves"></div>
+        <h3>Footprint</h3>
+        <p class="note">Lower is better, both rounds and both configurations together. Memory is the container's resident memory.</p>
+        <div class="grid" id="footprint"></div>
+
+        <script src="benchmark-data.js"></script>
+        <script>
+            const SERVERS = [
+                { key: "newt", name: "newt", color: "newt", shape: "circle" },
+                { key: "triton", name: "Triton 26.11", color: "triton", shape: "square" },
+                { key: "triton-pinned16", name: "Triton 26.11, 16 MB pinned pool", color: "triton", shape: "triangle", dash: "5 3" },
+                { key: "triton-old", name: "Triton 25.10", color: "triton-old", shape: "diamond" },
+            ];
+            const PASSES = [
+                { key: "nobatch", name: "No batching", note: "max_batch_size: 1: every request runs on its own." },
+                { key: "batch2ms", name: "Dynamic batching", note: "max_batch_size: 32, max_queue_delay_microseconds: 2000." },
+            ];
+            const METRICS = [
+                { key: "rate", name: "Throughput", unit: "inferences/s, higher is better", fmt: v => v.toFixed(0) },
+                { key: "p99", name: "p99 latency", unit: "ms, lower is better", fmt: v => v.toFixed(1) },
+                { key: "cpuMsPerInf", name: "CPU per inference", unit: "ms of CPU, lower is better", fmt: v => v.toFixed(2) },
+            ];
+            const W = 320, H = 200, M = { l: 40, r: 12, t: 10, b: 28 };
+            let proto = "grpc", round = 0;
+
+            const SHAPES = {
+                circle: (x, y) => `<circle cx="${x}" cy="${y}" r="4"`,
+                square: (x, y) => `<rect x="${x - 4}" y="${y - 4}" width="8" height="8" rx="1"`,
+                triangle: (x, y) => `<path d="M${x},${y - 5}L${x + 5},${y + 4}L${x - 5},${y + 4}Z"`,
+                diamond: (x, y) => `<path d="M${x},${y - 5}L${x + 5},${y}L${x},${y + 5}L${x - 5},${y}Z"`,
+            };
+            const marker = (s, x, y) => `${SHAPES[s.shape](x, y)} fill="var(--${s.color})" stroke="var(--bg)" stroke-width="2"/>`;
+            const line = (s, d) => `<path d="${d}" fill="none" stroke="var(--${s.color})" stroke-width="2" stroke-linejoin="round"${s.dash ? ` stroke-dasharray="${s.dash}"` : ""}/>`;
+            const keySvg = s => `<svg width="28" height="12" style="width:28px;display:inline">${line(s, "M0,6H28")}${marker(s, 14, 6)}</svg>`;
+            document.getElementById("legend").innerHTML = SERVERS.map(s => `<span>${keySvg(s)}${s.name}</span>`).join("");
+
+            // Round axis maximum and ticks: 1, 2 or 5 times a power of ten.
+            function ticks(max) {
+                const raw = max / 4, p = 10 ** Math.floor(Math.log10(raw));
+                const step = [1, 2, 5, 10].map(m => m * p).find(s => s >= raw);
+                const top = Math.ceil(max / step) * step;
+                return Array.from({ length: Math.round(top / step) + 1 }, (_, i) => +(i * step).toPrecision(6));
+            }
+            const fmtTick = v => (v >= 10000 ? `${v / 1000}K` : v.toLocaleString("en"));
+
+            function lineChart(pass, metric) {
+                const series = SERVERS.map(s => ({ ...s, pts: BENCH.rounds[round][pass.key][s.key].points[proto] }));
+                const cs = [...new Set(series.flatMap(s => s.pts.map(p => p.c)))].sort((a, b) => a - b);
+                const ys = ticks(Math.max(...series.flatMap(s => s.pts.map(p => p[metric.key]))));
+                const top = ys[ys.length - 1];
+                const x = c => M.l + (Math.log2(c) / Math.log2(cs[cs.length - 1])) * (W - M.l - M.r);
+                const y = v => H - M.b - (v / top) * (H - M.t - M.b);
+                let svg = ys.map(v => `<line x1="${M.l}" x2="${W - M.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/>` +
+                    `<text x="${M.l - 6}" y="${y(v) + 4}" text-anchor="end">${fmtTick(v)}</text>`).join("");
+                svg += `<line x1="${M.l}" x2="${W - M.r}" y1="${H - M.b}" y2="${H - M.b}" stroke="var(--axis)"/>`;
+                svg += cs.map(c => `<text x="${x(c)}" y="${H - M.b + 16}" text-anchor="middle">${c}</text>`).join("");
+                svg += `<text x="${(M.l + W - M.r) / 2}" y="${H}" text-anchor="middle">concurrency</text>`;
+                for (const s of series) {
+                    const d = s.pts.map((p, i) => `${i ? "L" : "M"}${x(p.c)},${y(p[metric.key])}`).join("");
+                    svg += line(s, d);
+                    svg += s.pts.map(p => marker(s, x(p.c), y(p[metric.key]))).join("");
+                }
+                svg += `<line class="cross" x1="0" x2="0" y1="${M.t}" y2="${H - M.b}" stroke="var(--axis)" visibility="hidden"/>`;
+                const el = document.createElement("div");
+                el.className = "chart";
+                el.innerHTML = `<p class="title">${metric.name}</p><p class="unit">${metric.unit}</p>` +
+                    `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${metric.name}, ${pass.name}, ${proto}, round ${round + 1}">${svg}</svg><div class="tip"></div>`;
+                // Crosshair and tooltip: the nearest concurrency step, every server.
+                const svgEl = el.querySelector("svg"), tip = el.querySelector(".tip"), cross = el.querySelector(".cross");
+                svgEl.addEventListener("pointermove", ev => {
+                    const box = svgEl.getBoundingClientRect(), px = ((ev.clientX - box.left) / box.width) * W;
+                    const c = cs.reduce((a, b) => (Math.abs(x(b) - px) < Math.abs(x(a) - px) ? b : a));
+                    cross.setAttribute("x1", x(c)); cross.setAttribute("x2", x(c)); cross.setAttribute("visibility", "visible");
+                    tip.innerHTML = `<b>concurrency ${c}</b><br>` + series.map(s => {
+                        const p = s.pts.find(q => q.c === c);
+                        return `${keySvg(s)} ${s.name}: ${p ? metric.fmt(p[metric.key]) : "no result"}`;
+                    }).join("<br>");
+                    tip.style.display = "block";
+                    const left = (x(c) / W) * box.width;
+                    tip.style.left = `${Math.min(left + 10, box.width - tip.offsetWidth)}px`;
+                    tip.style.top = `${40}px`;
+                });
+                svgEl.addEventListener("pointerleave", () => { tip.style.display = "none"; cross.setAttribute("visibility", "hidden"); });
+                return el;
+            }
+
+            function drawCurves() {
+                const root = document.getElementById("curves");
+                root.innerHTML = "";
+                for (const pass of PASSES) {
+                    root.insertAdjacentHTML("beforeend", `<h3>${pass.name}</h3><p class="note">${pass.note}</p>`);
+                    const grid = document.createElement("div");
+                    grid.className = "grid";
+                    METRICS.forEach(m => grid.append(lineChart(pass, m)));
+                    root.append(grid);
+                }
+            }
+
+            // Footprint: one small chart per measure, each on its own scale.
+            function barChart(title, unit, values, fmt) {
+                const max = Math.max(...SERVERS.map(s => values[s.key])) || 1;
+                const BW = 320, row = 30, h = SERVERS.length * row + 4, l = 130, r = 50;
+                let svg = "";
+                SERVERS.forEach((s, i) => {
+                    const v = values[s.key], w = Math.max(2, (v / max) * (BW - l - r)), y0 = i * row + 4;
+                    svg += `<text x="${l - 8}" y="${y0 + 15}" text-anchor="end" style="fill:var(--ink);font-size:12px">${s.short}</text>`;
+                    svg += `<path d="M${l},${y0} h${Math.max(0, w - 4)} a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h${-Math.max(0, w - 4)} z" fill="${s.dash ? `url(#hatch-${s.color})` : `var(--${s.color})`}"><title>${s.name}: ${fmt(v)} ${unit}</title></path>`;
+                    svg += `<text x="${l + w + 6}" y="${y0 + 15}" style="fill:var(--ink);font-size:13px">${fmt(v)}</text>`;
+                });
+                const el = document.createElement("div");
+                el.className = "chart";
+                el.innerHTML = `<p class="title">${title}</p><p class="unit">${unit}</p><svg viewBox="0 0 ${BW} ${h}" role="img" aria-label="${title}">${HATCH}${svg}</svg>`;
+                return el;
+            }
+
+            // The pinned pool variant shares Triton's color, hatched like its dashed line.
+            const HATCH = SERVERS.filter(s => s.dash).map(s =>
+                `<defs><pattern id="hatch-${s.color}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">` +
+                `<rect width="6" height="6" fill="var(--${s.color})" opacity="0.35"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--${s.color})" stroke-width="4"/></pattern></defs>`).join("");
+            const SHORT = { newt: "newt", triton: "Triton 26.11", "triton-pinned16": "Triton 26.11 pinned", "triton-old": "Triton 25.10" };
+            SERVERS.forEach(s => { s.short = SHORT[s.key]; });
+
+            function drawFootprint() {
+                const root = document.getElementById("footprint");
+                const both = (f, pick) => Object.fromEntries(SERVERS.map(s => [s.key, pick(BENCH.rounds.flatMap(r => PASSES.map(p => f(r[p.key][s.key]))))]));
+                const avg = a => a.reduce((x, y) => x + y, 0) / a.length;
+                root.append(
+                    barChart("Memory at idle", "MiB, after loading the model", both(e => e.idleRssMiB, avg), v => v.toFixed(0)),
+                    barChart("Peak memory", "MiB, under load", both(e => e.peakRssMiB, a => Math.max(...a)), v => v.toFixed(0)),
+                    barChart("CPU at idle", "% of one core", both(e => e.idleCpuPct, avg), v => v.toFixed(1)),
+                    barChart("Image size", "GB, uncompressed", BENCH.imageGB, v => v.toFixed(1)),
+                    barChart("Startup", "seconds until the model is ready", both(e => e.startupS, avg), v => v.toFixed(2)),
+                    barChart("GPU memory at idle", "MiB", both(e => e.idleGpuMiB, avg), v => v.toFixed(0)),
+                    barChart("Peak GPU memory", "MiB, under load", both(e => e.peakGpuMiB, a => Math.max(...a)), v => v.toFixed(0)),
+                );
+            }
+
+            document.querySelectorAll(".seg button").forEach(b => b.addEventListener("click", () => {
+                if (b.dataset.proto) proto = b.dataset.proto;
+                else round = +b.dataset.round;
+                b.parentElement.querySelectorAll("button").forEach(o => o.setAttribute("aria-pressed", String(o === b)));
+                drawCurves();
+            }));
+            drawCurves();
+            drawFootprint();
+        </script>
+    </body>
+</html>
