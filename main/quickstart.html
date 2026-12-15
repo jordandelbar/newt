@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-91458f06.js";
+            window.path_to_searchindex_js = "searchindex-a8bae898.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-ea2ec8c7.js"></script>
@@ -278,8 +278,10 @@ curl -LO https://github.com/onnx/models/raw/4c46cd00fbdb7cd30b6c1c17ab54f2e1f4f7
 </code></pre>
 <p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="newt.jpg" alt="A smooth newt swimming at the surface of a pond"><span class="img-wrapper"><img src="newt.jpg" alt="A smooth newt swimming at the surface of a pond"></span></label></p>
 <p>The script resizes the photo, sends it to newt and prints the three most likely
-classes. It needs numpy and Pillow:</p>
-<pre><code class="language-sh">pip install numpy pillow
+classes. It needs numpy and Pillow, installed here in a virtual environment:</p>
+<pre><code class="language-sh">python3 -m venv .venv
+. .venv/bin/activate
+pip install numpy pillow
 python predict.py newt.jpg
 </code></pre>
 <pre><code class="language-text"> 63.3%  common newt, Triturus vulgaris
