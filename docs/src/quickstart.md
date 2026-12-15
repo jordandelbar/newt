@@ -96,9 +96,11 @@ curl -LO https://github.com/onnx/models/raw/4c46cd00fbdb7cd30b6c1c17ab54f2e1f4f7
 ![A smooth newt swimming at the surface of a pond](newt.jpg)
 
 The script resizes the photo, sends it to newt and prints the three most likely
-classes. It needs numpy and Pillow:
+classes. It needs numpy and Pillow, installed here in a virtual environment:
 
 ```sh
+python3 -m venv .venv
+. .venv/bin/activate
 pip install numpy pillow
 python predict.py newt.jpg
 ```
