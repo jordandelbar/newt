@@ -48,6 +48,7 @@ impl Server {
         )
         .with_graceful_shutdown(stopped(signal.clone()));
         let grpc = GrpcServer::builder()
+            .layer(crate::metrics::CountGrpcLayer)
             .add_service(
                 GrpcInferenceServiceServer::new(Service { state })
                     .max_decoding_message_size(config.grpc_max_request_bytes),

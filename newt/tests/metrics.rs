@@ -2,8 +2,15 @@
 
 mod common;
 
-use common::{http, infer_body, onnx_repo};
-use newt::Server;
+use common::{FEATURES, http, infer_body, le_bytes, onnx_repo};
+use newt::{
+    Server,
+    proto::{
+        ModelInferRequest, ModelMetadataRequest, ServerLiveRequest,
+        grpc_inference_service_client::GrpcInferenceServiceClient,
+        model_infer_request::InferInputTensor,
+    },
+};
 use rstest::rstest;
 use tokio::sync::Mutex;
 
@@ -89,14 +96,87 @@ async fn each_infer_status_is_counted_once(
     let after = scrape(&server).await;
     assert_eq!(status, expected);
     for code in [200, 400, 404] {
-        let counted = delta(
-            &before,
-            &after,
-            &format!("requests_total{{code=\"{code}\"}}"),
-        );
+        let counted = delta(&before, &after, &requests_total(&code.to_string(), "http"));
         let wanted = if code == expected { 1.0 } else { 0.0 };
         assert_eq!(counted, wanted, "requests_total for {code}");
     }
+    for code in ["0", "5"] {
+        let counted = delta(&before, &after, &requests_total(code, "grpc"));
+        assert_eq!(counted, 0.0, "an http request counted as grpc {code}");
+    }
+    server.shutdown().await;
+}
+
+fn requests_total(code: &str, protocol: &str) -> String {
+    format!("requests_total{{code=\"{code}\",protocol=\"{protocol}\"}}")
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GrpcCall {
+    Infer(&'static str),
+    ServerLive,
+    UnknownModelMetadata,
+}
+
+fn infer_request(model: &str) -> ModelInferRequest {
+    ModelInferRequest {
+        model_name: model.into(),
+        inputs: vec![InferInputTensor {
+            name: "input".into(),
+            datatype: "FP32".into(),
+            shape: vec![1, FEATURES as i64],
+            ..Default::default()
+        }],
+        raw_input_contents: vec![le_bytes(&[1.0, 2.0, 3.0, 4.0]).into()],
+        ..Default::default()
+    }
+}
+
+/// Only inference is counted, as on http: `None` means the call adds to no series.
+#[rstest]
+#[case::ok(GrpcCall::Infer("mobilenet"), 0, Some("0"))]
+#[case::unknown_model(GrpcCall::Infer("nope"), 5, Some("5"))]
+#[case::not_inference(GrpcCall::ServerLive, 0, None)]
+#[case::not_inference_error(GrpcCall::UnknownModelMetadata, 5, None)]
+#[tokio::test(flavor = "multi_thread")]
+async fn each_grpc_infer_status_is_counted_once(
+    #[case] call: GrpcCall,
+    #[case] status: i32,
+    #[case] counted_as: Option<&str>,
+) {
+    let _guard = LOCK.lock().await;
+    let server = start().await;
+    let mut client = GrpcInferenceServiceClient::connect(format!("http://{}", server.grpc_addr()))
+        .await
+        .unwrap();
+    let before = scrape(&server).await;
+
+    let outcome = match call {
+        GrpcCall::Infer(model) => client.model_infer(infer_request(model)).await.map(|_| ()),
+        GrpcCall::ServerLive => client.server_live(ServerLiveRequest {}).await.map(|_| ()),
+        GrpcCall::UnknownModelMetadata => client
+            .model_metadata(ModelMetadataRequest {
+                name: "nope".into(),
+                version: String::new(),
+            })
+            .await
+            .map(|_| ()),
+    };
+
+    let after = scrape(&server).await;
+    let code = outcome.map_or_else(|status| i32::from(status.code()), |()| 0);
+    assert_eq!(code, status, "{call:?}");
+    for code in ["0", "5"] {
+        let counted = delta(&before, &after, &requests_total(code, "grpc"));
+        let wanted = if Some(code) == counted_as { 1.0 } else { 0.0 };
+        assert_eq!(counted, wanted, "requests_total for grpc {code}");
+    }
+    for code in [200, 404] {
+        let counted = delta(&before, &after, &requests_total(&code.to_string(), "http"));
+        assert_eq!(counted, 0.0, "a grpc call counted as http {code}");
+    }
+    // Drop the client first: graceful shutdown waits for open connections.
+    drop(client);
     server.shutdown().await;
 }
 
