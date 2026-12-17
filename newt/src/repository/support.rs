@@ -13,6 +13,12 @@ const SUPPORTED: &[&str] = &[
     "instance_group[0].count",
     "cc_model_filenames",
     "default_model_filename",
+    "input[].name",
+    "input[].data_type",
+    "input[].dims",
+    "output[].name",
+    "output[].data_type",
+    "output[].dims",
 ];
 
 const REFUSED: &[&str] = &[
@@ -24,14 +30,14 @@ const REFUSED: &[&str] = &[
 
 pub(super) fn ignored_fields(config: &DynamicMessage) -> Result<Vec<String>, String> {
     let mut set = Vec::new();
-    collect(config, "", &mut set);
+    collect(config, "", "", &mut set);
     let mut ignored = Vec::new();
-    for (path, value) in set {
-        if let Some(reason) = refusal(&path, value) {
+    for field in set {
+        if let Some(reason) = refusal(&field.path, field.value) {
             return Err(reason);
         }
-        if !SUPPORTED.iter().any(|entry| covers(entry, &path)) {
-            ignored.push(path);
+        if !supported(SUPPORTED, &field) {
+            ignored.push(field.path);
         }
     }
     Ok(ignored)
@@ -49,6 +55,18 @@ fn refusal(path: &str, value: &Value) -> Option<String> {
         .map(|entry| format!("{entry} is not supported"))
 }
 
+struct Field<'a> {
+    path: String,
+    pattern: String,
+    value: &'a Value,
+}
+
+fn supported(entries: &[&str], field: &Field) -> bool {
+    entries
+        .iter()
+        .any(|entry| covers(entry, &field.path) || covers(entry, &field.pattern))
+}
+
 fn covers(entry: &str, path: &str) -> bool {
     under(path, entry) || under(entry, path)
 }
@@ -58,18 +76,24 @@ fn under(path: &str, parent: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
 }
 
-fn collect<'a>(message: &'a DynamicMessage, prefix: &str, out: &mut Vec<(String, &'a Value)>) {
+fn collect<'a>(message: &'a DynamicMessage, path: &str, pattern: &str, out: &mut Vec<Field<'a>>) {
     for (field, value) in message.fields() {
-        let path = format!("{prefix}{}", field.name());
+        let path = format!("{path}{}", field.name());
+        let pattern = format!("{pattern}{}", field.name());
         match value {
-            Value::Message(inner) => collect_message(inner, path, value, out),
+            Value::Message(inner) => collect_message(inner, path, pattern, value, out),
             Value::List(items) if items.iter().all(|v| v.as_message().is_some()) => {
                 for (i, item) in items.iter().enumerate() {
                     let inner = item.as_message().expect("checked above");
-                    collect_message(inner, format!("{path}[{i}]"), item, out);
+                    let (path, pattern) = (format!("{path}[{i}]"), format!("{pattern}[]"));
+                    collect_message(inner, path, pattern, item, out);
                 }
             }
-            _ => out.push((path, value)),
+            _ => out.push(Field {
+                path,
+                pattern,
+                value,
+            }),
         }
     }
 }
@@ -77,13 +101,18 @@ fn collect<'a>(message: &'a DynamicMessage, prefix: &str, out: &mut Vec<(String,
 fn collect_message<'a>(
     inner: &'a DynamicMessage,
     path: String,
+    pattern: String,
     value: &'a Value,
-    out: &mut Vec<(String, &'a Value)>,
+    out: &mut Vec<Field<'a>>,
 ) {
     if inner.fields().next().is_none() {
-        out.push((path, value));
+        out.push(Field {
+            path,
+            pattern,
+            value,
+        });
     } else {
-        collect(inner, &format!("{path}."), out);
+        collect(inner, &format!("{path}."), &format!("{pattern}."), out);
     }
 }
 
@@ -97,6 +126,33 @@ mod tests {
         let pool = DescriptorPool::decode(super::super::DESCRIPTOR).unwrap();
         let schema = pool.get_message_by_name("inference.ModelConfig").unwrap();
         ignored_fields(&DynamicMessage::parse_text_format(schema, text).unwrap())
+    }
+
+    #[test]
+    fn a_blank_index_covers_every_item_and_a_number_only_that_one() {
+        let pool = DescriptorPool::decode(super::super::DESCRIPTOR).unwrap();
+        let schema = pool.get_message_by_name("inference.ModelConfig").unwrap();
+        let config = DynamicMessage::parse_text_format(
+            schema,
+            r#"
+            input: [ { dims: [3] }, { dims: [4] reshape { shape: [2, 2] } } ]
+            instance_group: [ { count: 1 }, { count: 2 } ]
+            "#,
+        )
+        .unwrap();
+        let mut fields = Vec::new();
+        collect(&config, "", "", &mut fields);
+
+        let ignored: Vec<_> = fields
+            .into_iter()
+            .filter(|field| !supported(&["input[].dims", "instance_group[0].count"], field))
+            .map(|field| field.path)
+            .collect();
+
+        assert_eq!(
+            ignored,
+            ["input[1].reshape.shape", "instance_group[1].count"]
+        );
     }
 
     #[test]
@@ -129,7 +185,7 @@ mod tests {
         let ignored = check(
             r#"
             optimization {}
-            input: [ { name: "x" data_type: TYPE_FP32 dims: [3] } ]
+            input: [ { name: "x" data_type: TYPE_FP32 format: FORMAT_NCHW dims: [3] } ]
             dynamic_batching { preferred_batch_size: [4] }
             "#,
         )
@@ -138,9 +194,7 @@ mod tests {
         assert_eq!(
             ignored,
             [
-                "input[0].name",
-                "input[0].data_type",
-                "input[0].dims",
+                "input[0].format",
                 "dynamic_batching.preferred_batch_size",
                 "optimization",
             ]

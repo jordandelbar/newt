@@ -18,6 +18,7 @@ that uses a feature it does not have.
 | <code>instance_group[0].<wbr>count</code>                                                 | How many [instances](glossary.md#instance) of the model to load.                                                      |
 | `cc_model_filenames`                                                                      | TensorRT only: which engine file to load for each GPU compute capability.                                             |
 | `default_model_filename`                                                                  | Which model file to load. See [below](#model-files).                                                                  |
+| `input`, `output`                                                                         | The `name`, `data_type` and `dims` of each tensor. See [below](#inputs-and-outputs).                                  |
 | <code>version_policy.<wbr>latest.<wbr>num_versions</code>                                 | Accepted at 1 only.                                                                                                   |
 
 [How batching works](batching.md) explains how the `dynamic_batching` fields shape
@@ -62,9 +63,25 @@ enters the queue, with Triton's message: `inference request batch-size must be <
 ## Inputs and outputs
 
 Newt reads input and output names, types and shapes from the model file itself, so
-`input` and `output` blocks are optional. Whether they are listed still matters:
-without a `dynamic_batching` block, an ONNX model that lists them runs each request
-alone, and one that does not gets a delay of 0.
+`input` and `output` blocks are optional. When the config lists them, newt checks them
+against the model and refuses to load the model if they disagree:
+
+- Each `name` must be a tensor of the model.
+- Each `data_type` must be the model's type.
+- `dims` must have as many dimensions as the model, without the batch when
+  `max_batch_size` is above 0. Two fixed sizes must be equal, and `-1` on either side
+  accepts the other.
+- A config that lists inputs must list all of them. It may list only some outputs.
+
+When the config fixes a size that the model leaves open, newt keeps the config's size.
+With `dims: [2, -1]` on a model of shape `[-1, -1, 4]`, a request of shape `[1, 3, 4]`
+is refused with the message: `unexpected shape for input 'x' for model 'm'.
+Expected [-1,2,4], got [1,3,4].` HTTP answers 400, gRPC `INVALID_ARGUMENT`. For a
+TensorRT engine, the config's size must also fit the engine's profile.
+
+Whether `input` and `output` are listed also matters for batching: without a
+`dynamic_batching` block, an ONNX model that lists them runs each request alone, and
+one that does not gets a delay of 0.
 
 ## Refused
 

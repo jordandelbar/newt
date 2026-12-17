@@ -264,11 +264,39 @@ impl Dim {
             Dim::Bounded { min, max } => (min..=max).contains(&size),
         }
     }
+
+    pub fn narrowed(self, config: i64) -> Option<Dim> {
+        match config {
+            -1 => Some(self),
+            size if size > 0 && self.admits(size as usize) => Some(Dim::Fixed(size as usize)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use rstest::rstest;
+
+    use super::Dim;
+
+    #[rstest]
+    #[case::config_fixes_a_dynamic_model_dim(Dim::Any, 224, Some(Dim::Fixed(224)))]
+    #[case::dynamic_config_keeps_the_model_size(Dim::Fixed(3), -1, Some(Dim::Fixed(3)))]
+    #[case::both_dynamic_stay_dynamic(Dim::Any, -1, Some(Dim::Any))]
+    #[case::equal_sizes_agree(Dim::Fixed(3), 3, Some(Dim::Fixed(3)))]
+    #[case::different_sizes_disagree(Dim::Fixed(3), 4, None)]
+    #[case::a_size_inside_the_profile_is_fixed(Dim::Bounded { min: 1, max: 512 }, 224, Some(Dim::Fixed(224)))]
+    #[case::a_size_outside_the_profile_disagrees(Dim::Bounded { min: 1, max: 512 }, 1000, None)]
+    #[case::zero_is_not_a_size(Dim::Any, 0, None)]
+    fn config_dims_narrow_model_dims(
+        #[case] model: Dim,
+        #[case] config: i64,
+        #[case] want: Option<Dim>,
+    ) {
+        assert_eq!(model.narrowed(config), want);
+    }
 
     use super::{DataType, Element, Shape, Tensor};
 

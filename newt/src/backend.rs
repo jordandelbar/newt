@@ -274,6 +274,7 @@ pub fn load_instance(
             ));
         }
     }
+    let info = info.narrowed_by(&entry.config)?;
     Ok((instance, info))
 }
 
