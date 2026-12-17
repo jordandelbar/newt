@@ -215,6 +215,16 @@ impl ModelInstance for Box<dyn ModelInstance> {
     }
 }
 
+pub(crate) fn model_file<'a>(
+    config: &'a crate::grpc::proto::ModelConfig,
+    cc: Option<&str>,
+    default: &'a str,
+) -> &'a str {
+    cc.and_then(|cc| config.cc_model_filenames.get(cc))
+        .or(Some(&config.default_model_filename).filter(|name| !name.is_empty()))
+        .map_or(default, String::as_str)
+}
+
 pub fn load_instance(
     entry: &crate::repository::ModelEntry,
 ) -> Result<(Box<dyn ModelInstance>, ModelInfo), Error> {
@@ -223,19 +233,21 @@ pub fn load_instance(
         #[cfg(feature = "tensorrt")]
         "tensorrt_plan" => {
             let cc = tensorrt::compute_capability()?;
-            let file = entry.config.cc_model_filenames.get(&cc).ok_or_else(|| {
-                format!("no engine for compute capability {cc} in cc_model_filenames")
-            })?;
+            let file = model_file(&entry.config, Some(cc.as_str()), "model.plan");
             let instance = TensorrtInstance::load(
                 &entry.version_dir.join(file).to_string_lossy(),
                 &entry.config,
-            )?;
+            )
+            // Engines are built per GPU, so name both the file and this GPU.
+            .map_err(|e| format!("{file} for compute capability {cc}: {e}"))?;
             let info = instance.info().clone();
             (Box::new(instance), info)
         }
         #[cfg(feature = "ort")]
         "onnxruntime_onnx" => {
-            let path = entry.version_dir.join("model.onnx");
+            let path = entry
+                .version_dir
+                .join(model_file(&entry.config, None, "model.onnx"));
             let path = path.to_string_lossy();
             let info = onnx::read_model_info(&path, &entry.config)?;
             let instance = OrtInstance::load(&path, info.clone()).map_err(|e| e.to_string())?;
@@ -243,7 +255,9 @@ pub fn load_instance(
         }
         #[cfg(all(feature = "tract", not(feature = "ort")))]
         "onnxruntime_onnx" => {
-            let path = entry.version_dir.join("model.onnx");
+            let path = entry
+                .version_dir
+                .join(model_file(&entry.config, None, "model.onnx"));
             let path = path.to_string_lossy();
             let info = onnx::read_model_info(&path, &entry.config)?;
             let instance = TractInstance::load(&path, info.clone()).map_err(|e| e.to_string())?;
@@ -265,6 +279,31 @@ pub fn load_instance(
 
 #[cfg(test)]
 mod tests {
+
+    mod model_file {
+        use rstest::rstest;
+
+        use crate::{backend::model_file, grpc::proto::ModelConfig};
+
+        #[rstest]
+        #[case::cc_match_wins(Some("7.5"), "b.plan", "a.plan")]
+        #[case::no_cc_skips_cc_files(None, "b.plan", "b.plan")]
+        #[case::unknown_cc_falls_to_default_name(Some("8.9"), "b.plan", "b.plan")]
+        #[case::nothing_set_is_the_platform_default(Some("8.9"), "", "model.plan")]
+        fn picks_like_triton(
+            #[case] cc: Option<&str>,
+            #[case] default_name: &str,
+            #[case] want: &str,
+        ) {
+            let config = ModelConfig {
+                cc_model_filenames: [("7.5".to_string(), "a.plan".to_string())].into(),
+                default_model_filename: default_name.to_string(),
+                ..Default::default()
+            };
+
+            assert_eq!(model_file(&config, cc, "model.plan"), want);
+        }
+    }
 
     mod split_outputs {
 

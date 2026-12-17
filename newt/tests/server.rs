@@ -469,3 +469,40 @@ async fn concurrent_lifecycle_calls_on_one_model_do_not_hang() {
         assert!(all.is_ok(), "round {round}: a lifecycle call hung");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn default_model_filename_picks_the_onnx_file_and_a_missing_one_fails() {
+    let repo = common::fresh_repo("onnx_repos", "default_model_filename");
+    for (model, file) in [("renamed", "custom.onnx"), ("missing", "absent.onnx")] {
+        let version = model_dir(
+            &repo,
+            model,
+            &format!(
+                "platform: \"onnxruntime_onnx\"\nmax_batch_size: 8\ndefault_model_filename: \"{file}\"\n"
+            ),
+        );
+        // `missing` has a model.onnx: Triton does not fall back to it, neither does newt.
+        let on_disk = if model == "renamed" {
+            file
+        } else {
+            "model.onnx"
+        };
+        std::fs::write(version.join(on_disk), onnx_model("image", "logits")).unwrap();
+    }
+    let server = start(repo, false).await.unwrap();
+
+    let renamed = http(
+        &server,
+        "POST",
+        "/v2/models/renamed/infer",
+        &infer_body("image"),
+    )
+    .await;
+    let (_, index) = http(&server, "POST", "/v2/repository/index", "").await;
+
+    assert_eq!(renamed.0, 200, "{}", renamed.1);
+    let (state, reason) = index_state(&index, "missing");
+    assert_eq!(state, "UNAVAILABLE");
+    assert!(reason.contains("absent.onnx"), "{reason}");
+    server.shutdown().await;
+}

@@ -12,6 +12,7 @@ const SUPPORTED: &[&str] = &[
     // Only the first group is used, so `instance_group[1]` and up are reported.
     "instance_group[0].count",
     "cc_model_filenames",
+    "default_model_filename",
 ];
 
 const REFUSED: &[&str] = &[
@@ -110,6 +111,7 @@ mod tests {
             }
             instance_group: [ { count: 2 } ]
             cc_model_filenames { key: "7.5" value: "a.engine" }
+            default_model_filename: "a.plan"
             "#,
         );
         assert_eq!(ignored, Ok(vec![]));
@@ -126,10 +128,9 @@ mod tests {
     fn ignored_fields_are_reported_with_their_path() {
         let ignored = check(
             r#"
-            default_model_filename: "m.onnx"
+            optimization {}
             input: [ { name: "x" data_type: TYPE_FP32 dims: [3] } ]
             dynamic_batching { preferred_batch_size: [4] }
-            optimization {}
             "#,
         )
         .unwrap();
@@ -140,7 +141,6 @@ mod tests {
                 "input[0].name",
                 "input[0].data_type",
                 "input[0].dims",
-                "default_model_filename",
                 "dynamic_batching.preferred_batch_size",
                 "optimization",
             ]

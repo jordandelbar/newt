@@ -78,9 +78,32 @@ async fn no_engine_for_this_gpu_is_a_clear_error() {
     settled(&server).await;
     let (status, body) = http(&server, "GET", "/v2/models/mobilenet", "").await;
     assert_eq!(status, 503);
+    // Triton falls back to model.plan when this GPU is not listed, so newt does too.
     assert!(
-        body.contains("compute capability 7.5"),
-        "should name this GPU: {body}"
+        body.contains("model.plan for compute capability 7.5"),
+        "should name the file and this GPU: {body}"
     );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires CUDA, TensorRT and the repository engines"]
+async fn an_engine_named_model_plan_loads_without_cc_model_filenames() {
+    let repo = mobilenet_repo(
+        "model_plan",
+        "platform: \"tensorrt_plan\"\nmax_batch_size: 8\n",
+    );
+    let version = repo.join("mobilenet/1");
+    std::fs::rename(
+        version.join("sm_75.fp16.engine"),
+        version.join("model.plan"),
+    )
+    .unwrap();
+    let server = start_degraded(repo).await;
+    settled(&server).await;
+
+    let (status, body) = http(&server, "GET", "/v2/models/mobilenet", "").await;
+
+    assert_eq!(status, 200, "{body}");
     server.shutdown().await;
 }
