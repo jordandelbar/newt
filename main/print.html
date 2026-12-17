@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a8bae898.js";
+            window.path_to_searchindex_js = "searchindex-f1ec6394.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-ea2ec8c7.js"></script>
@@ -423,6 +423,7 @@ that uses a feature it does not have.</p>
 <tr><td><code>dynamic_batching.<wbr>default_queue_policy.<wbr>default_timeout_microseconds</code></td><td>How long a client waits before a 504: the <a href="#timeout">timeout</a>. 0 or missing means no timeout.</td></tr>
 <tr><td><code>instance_group[0].<wbr>count</code></td><td>How many <a href="#instance">instances</a> of the model to load.</td></tr>
 <tr><td><code>cc_model_filenames</code></td><td>TensorRT only: which engine file to load for each GPU compute capability.</td></tr>
+<tr><td><code>default_model_filename</code></td><td>Which model file to load. See <a href="#model-files">below</a>.</td></tr>
 <tr><td><code>version_policy.<wbr>latest.<wbr>num_versions</code></td><td>Accepted at 1 only.</td></tr>
 </tbody>
 </table>
@@ -430,10 +431,19 @@ that uses a feature it does not have.</p>
 <p><a href="#how-batching-in-newt-works">How batching works</a> explains how the <code>dynamic_batching</code> fields shape
 batches.</p>
 <h2 id="model-files"><a class="header" href="#model-files">Model files</a></h2>
-<p>An ONNX model must be named <code>model.onnx</code>, inside its version folder. A TensorRT model
-lists its engine files in <code>cc_model_filenames</code>, one per GPU compute capability:</p>
-<pre><code class="language-protobuf">cc_model_filenames [ { key: "7.5" value: "sm_75.fp16.engine" } ]
+<p>Newt looks for the model file in the version folder, in the same order as Triton:</p>
+<ol>
+<li>For TensorRT, the file <code>cc_model_filenames</code> gives for the GPU’s compute capability.</li>
+<li><code>default_model_filename</code>.</li>
+<li><code>model.onnx</code> for ONNX, <code>model.plan</code> for TensorRT.</li>
+</ol>
+<p>If that file is missing, the model fails to load. Newt does not try the next one.</p>
+<p>A TensorRT engine only runs on the kind of GPU it was built for. To serve one
+repository on several kinds of GPU, list one engine per compute capability:</p>
+<pre><code class="language-protobuf">cc_model_filenames [ { key: "7.5" value: "sm_75.fp16.engine" }, { key: "8.9" value: "sm_89.fp16.engine" } ]
 </code></pre>
+<p>Newt reads the compute capability of the first GPU only. ONNX models ignore
+<code>cc_model_filenames</code>, since an ONNX file runs on any GPU.</p>
 <p>Newt serves the highest-numbered version folder and ignores the others.</p>
 <h2 id="max_batch_size"><a class="header" href="#max_batch_size">max_batch_size</a></h2>
 <p>When <code>max_batch_size</code> is 0 or missing, newt sets it to 4 and logs a warning, as long as:</p>
