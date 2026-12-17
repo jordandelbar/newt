@@ -1,11 +1,11 @@
 use std::time::Duration;
 
 use crate::{
-    engine::{Job, JobQueue},
+    engine::{InferenceOutput, Job, JobQueue},
     grpc::proto::ModelConfig,
     model::{Model, ModelInfo, TensorInfo},
     repository::Settings,
-    tensor::DataType,
+    tensor::{DataType, Tensor},
 };
 
 pub(crate) enum Load {
@@ -164,6 +164,19 @@ impl ModelInfo {
             max_batch: 8,
             inputs: vec![tensor("pixels", &[-1, 784])],
             outputs: vec![tensor("probs", &[-1, 10])],
+        }
+    }
+}
+
+#[cfg(test)]
+impl InferenceOutput {
+    /// Test helper: one FP32 output per list, each shaped `[1, len]`.
+    pub(crate) fn from_f32s(outputs: Vec<Vec<f32>>) -> Self {
+        Self {
+            tensors: outputs
+                .iter()
+                .map(|values| Tensor::from_f32(values, vec![1, values.len()]))
+                .collect(),
         }
     }
 }

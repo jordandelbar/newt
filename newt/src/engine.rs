@@ -28,19 +28,6 @@ pub(crate) struct InferenceOutput {
     pub(crate) tensors: Vec<OutputTensor>,
 }
 
-#[cfg(test)]
-impl InferenceOutput {
-    /// Test helper: one FP32 output per list, each shaped `[1, len]`.
-    pub(crate) fn from_f32s(outputs: Vec<Vec<f32>>) -> Self {
-        Self {
-            tensors: outputs
-                .iter()
-                .map(|values| Tensor::from_f32(values, vec![1, values.len()]))
-                .collect(),
-        }
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InferError {
     #[error("{0}")]
