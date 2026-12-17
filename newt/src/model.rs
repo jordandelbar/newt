@@ -283,6 +283,37 @@ impl ModelInfo {
         })
     }
 
+    pub fn narrowed_by(mut self, config: &ModelConfig) -> Result<Self, Error> {
+        let model = &config.name;
+        if !config.input.is_empty() && config.input.len() != self.inputs.len() {
+            return Err(format!(
+                "unable to load model '{model}', configuration expects {} inputs, model provides {}",
+                config.input.len(),
+                self.inputs.len()
+            ));
+        }
+        let batched = self.batched;
+        for io in &config.input {
+            narrow(
+                &mut self.inputs,
+                "input",
+                (&io.name, io.data_type, &io.dims),
+                model,
+                batched,
+            )?;
+        }
+        for io in &config.output {
+            narrow(
+                &mut self.outputs,
+                "output",
+                (&io.name, io.data_type, &io.dims),
+                model,
+                batched,
+            )?;
+        }
+        Ok(self)
+    }
+
     #[cfg(any(test, feature = "ort-cuda"))]
     pub fn has_dynamic_item_dims(&self) -> bool {
         self.inputs
@@ -291,6 +322,64 @@ impl ModelInfo {
             .flat_map(|tensor| &tensor.item)
             .any(|dim| !matches!(dim, Dim::Fixed(_)))
     }
+}
+
+fn narrow(
+    tensors: &mut [TensorInfo],
+    kind: &str,
+    (name, data_type, dims): (&str, i32, &[i64]),
+    model: &str,
+    batched: bool,
+) -> Result<(), Error> {
+    let allowed = tensors
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tensor = tensors.iter_mut().find(|t| t.name == name).ok_or_else(|| {
+        format!("unexpected inference {kind} '{name}', allowed {kind}s are: {allowed}")
+    })?;
+
+    let expected = crate::grpc::proto::DataType::try_from(data_type)
+        .map_or("TYPE_INVALID", |t| t.as_str_name());
+    let provided = format!("TYPE_{}", tensor.datatype.as_str());
+    if expected != provided {
+        return Err(format!(
+            "unable to load model '{model}', configuration expects datatype {expected} for {kind} '{name}', model provides {provided}"
+        ));
+    }
+
+    let item = (tensor.item.len() == dims.len())
+        .then(|| {
+            tensor
+                .item
+                .iter()
+                .zip(dims)
+                .map(|(dim, &size)| dim.narrowed(size))
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+    let Some(item) = item else {
+        let shape = |dims: &[i64]| format!("{dims:?}").replace(' ', "");
+        let declared = tensor.declared(batched);
+        let configured = if batched {
+            let full: Vec<i64> = iter::once(-1).chain(dims.iter().copied()).collect();
+            format!(
+                "{} dimensions (an initial batch dimension because max_batch_size > 0 followed by the explicit tensor shape, making complete shape {})",
+                full.len(),
+                shape(&full)
+            )
+        } else {
+            format!("{} dimensions (shape {})", dims.len(), shape(dims))
+        };
+        return Err(format!(
+            "model '{model}', tensor '{name}': the model expects {} dimensions (shape {}) but the model configuration specifies {configured}",
+            declared.len(),
+            shape(&declared)
+        ));
+    };
+    tensor.item = item;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -457,6 +546,132 @@ mod tests {
             let mut info = ModelInfo::resnet();
             info.inputs[0].item[1] = Dim::Bounded { min: 16, max: 256 };
             assert!(info.has_dynamic_item_dims());
+        }
+    }
+
+    mod narrowed_by {
+        use crate::{
+            grpc::proto::{DataType as Proto, ModelConfig, ModelInput, ModelOutput},
+            model::{ModelInfo, TensorInfo},
+            tensor::{DataType, Dim},
+        };
+
+        fn model() -> ModelInfo {
+            let tensor = |name: &str, dims: &[i64]| {
+                TensorInfo::new(name.to_string(), DataType::Fp32, dims).unwrap()
+            };
+            ModelInfo {
+                inputs: vec![tensor("x", &[-1, -1, 4])],
+                outputs: vec![tensor("y", &[-1, -1]), tensor("z", &[-1, 2])],
+                batched: true,
+                max_batch: 8,
+            }
+        }
+
+        fn input(name: &str, data_type: Proto, dims: &[i64]) -> ModelInput {
+            ModelInput {
+                name: name.to_string(),
+                data_type: data_type as i32,
+                dims: dims.to_vec(),
+                ..Default::default()
+            }
+        }
+
+        fn narrowed(
+            inputs: Vec<ModelInput>,
+            outputs: Vec<ModelOutput>,
+        ) -> Result<ModelInfo, String> {
+            model().narrowed_by(&ModelConfig {
+                name: "m".to_string(),
+                input: inputs,
+                output: outputs,
+                ..Default::default()
+            })
+        }
+
+        #[test]
+        fn listed_dims_narrow_the_model_dims() {
+            let info = narrowed(vec![input("x", Proto::TypeFp32, &[224, -1])], vec![]).unwrap();
+
+            assert_eq!(info.inputs[0].item, [Dim::Fixed(224), Dim::Fixed(4)]);
+        }
+
+        #[test]
+        fn a_config_may_list_only_some_outputs() {
+            let output = ModelOutput {
+                name: "z".to_string(),
+                data_type: Proto::TypeFp32 as i32,
+                dims: vec![2],
+                ..Default::default()
+            };
+
+            let info = narrowed(vec![], vec![output]).unwrap();
+
+            assert_eq!(info.outputs, model().outputs);
+        }
+
+        #[test]
+        fn a_config_must_list_every_input() {
+            let mut info = model();
+            info.inputs.push(info.inputs[0].clone());
+            info.inputs[1].name = "w".to_string();
+            let config = ModelConfig {
+                name: "m".to_string(),
+                input: vec![input("x", Proto::TypeFp32, &[-1, 4])],
+                ..Default::default()
+            };
+
+            let error = info.narrowed_by(&config).unwrap_err();
+
+            assert_eq!(
+                error,
+                "unable to load model 'm', configuration expects 1 inputs, model provides 2"
+            );
+        }
+
+        #[test]
+        fn an_unknown_name_names_the_allowed_ones() {
+            let error = narrowed(
+                vec![],
+                vec![ModelOutput {
+                    name: "nope".to_string(),
+                    ..Default::default()
+                }],
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                error,
+                "unexpected inference output 'nope', allowed outputs are: y, z"
+            );
+        }
+
+        #[test]
+        fn another_data_type_fails_with_tritons_message() {
+            let error = narrowed(vec![input("x", Proto::TypeInt64, &[-1, 4])], vec![]).unwrap_err();
+
+            assert_eq!(
+                error,
+                "unable to load model 'm', configuration expects datatype TYPE_INT64 for input 'x', model provides TYPE_FP32"
+            );
+        }
+
+        #[test]
+        fn another_rank_fails_with_tritons_message() {
+            let error =
+                narrowed(vec![input("x", Proto::TypeFp32, &[-1, -1, 4])], vec![]).unwrap_err();
+
+            assert_eq!(
+                error,
+                "model 'm', tensor 'x': the model expects 3 dimensions (shape [-1,-1,4]) but the model configuration specifies 4 dimensions (an initial batch dimension because max_batch_size > 0 followed by the explicit tensor shape, making complete shape [-1,-1,-1,4])"
+            );
+        }
+
+        #[test]
+        fn a_conflicting_size_fails_the_load() {
+            let error = narrowed(vec![input("x", Proto::TypeFp32, &[-1, 5])], vec![]).unwrap_err();
+
+            assert!(error.contains("tensor 'x'"), "{error}");
         }
     }
 

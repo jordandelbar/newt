@@ -271,10 +271,7 @@ mod tests {
             // The config.pbtxt Triton itself served this model with.
             let dir = tmp_model("image_classifier", TRITON_CONFIG);
             let (cfg, ignored) = ModelConfig::read(&dir).unwrap();
-            assert!(
-                ignored.contains(&"input[0].dims".to_string()),
-                "{ignored:?}"
-            );
+            assert_eq!(ignored, ["instance_group[0].kind"]);
             assert_eq!(cfg.name, "image_classifier");
             assert_eq!(cfg.platform, "onnxruntime_onnx", "taken from backend");
             assert_eq!(cfg.max_batch_size, 16);

@@ -35,8 +35,16 @@ pub(crate) fn effective_config(
         } else {
             0
         },
-        input: info.inputs.iter().map(config_input).collect(),
-        output: info.outputs.iter().map(config_output).collect(),
+        input: if config.input.is_empty() {
+            info.inputs.iter().map(config_input).collect()
+        } else {
+            config.input.iter().map(listed_input).collect()
+        },
+        output: if config.output.is_empty() {
+            info.outputs.iter().map(config_output).collect()
+        } else {
+            config.output.iter().map(listed_output).collect()
+        },
         scheduling_choice: config_batching(settings),
         instance_group: vec![proto::ModelInstanceGroup {
             count: settings.instances as i32,
@@ -62,6 +70,24 @@ fn config_output(tensor: &TensorInfo) -> proto::ModelOutput {
         name: tensor.name.clone(),
         data_type: config_data_type(tensor.datatype),
         dims: tensor.declared(false),
+        ..Default::default()
+    }
+}
+
+fn listed_input(io: &proto::ModelInput) -> proto::ModelInput {
+    proto::ModelInput {
+        name: io.name.clone(),
+        data_type: io.data_type,
+        dims: io.dims.clone(),
+        ..Default::default()
+    }
+}
+
+fn listed_output(io: &proto::ModelOutput) -> proto::ModelOutput {
+    proto::ModelOutput {
+        name: io.name.clone(),
+        data_type: io.data_type,
+        dims: io.dims.clone(),
         ..Default::default()
     }
 }
@@ -215,6 +241,32 @@ mod tests {
                 version_policy {{ latest {{ num_versions: 1 }} }} {io} default_model_filename: "model.onnx"
                 instance_group: [ {{ count: 1 }} ]"#
             ),
+        );
+    }
+
+    #[test]
+    fn listed_tensors_show_as_written_and_unlisted_ones_come_from_the_model() {
+        let tensor = |name: &str, dims: &[i64]| {
+            TensorInfo::new(name.to_string(), DataType::Fp32, dims).unwrap()
+        };
+        // As narrowed by the listed input: [2, -1] against the model's [-1, 4].
+        let info = ModelInfo {
+            batched: true,
+            max_batch: 8,
+            inputs: vec![tensor("x", &[-1, 2, 4])],
+            outputs: vec![tensor("y", &[-1, 2, 4])],
+        };
+        check(
+            r#"name: "m" platform: "onnxruntime_onnx" max_batch_size: 8
+            input: [ { name: "x" data_type: TYPE_FP32 format: FORMAT_NCHW dims: [2, -1] } ]"#,
+            &info,
+            r#"name: "m" platform: "onnxruntime_onnx" backend: "onnxruntime"
+            version_policy { latest { num_versions: 1 } } max_batch_size: 8
+            input: [ { name: "x" data_type: TYPE_FP32 dims: [2, -1] } ]
+            output: [ { name: "y" data_type: TYPE_FP32 dims: [2, 4] } ]
+            dynamic_batching {}
+            default_model_filename: "model.onnx"
+            instance_group: [ { count: 1 } ]"#,
         );
     }
 

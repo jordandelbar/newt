@@ -190,8 +190,10 @@ async fn a_scalar_input_is_refused_at_load() {
 #[rstest]
 #[case::zero("max_batch_size: 0\n")]
 #[case::absent("")]
+// Listed dims stay as written when max_batch_size is autofilled, so they leave out the
+// batch dimension, as in Triton.
 #[case::only_inputs_listed(
-    "max_batch_size: 0\ninput [ { name: \"x\" data_type: TYPE_FP32 dims: [-1, 4] } ]\n"
+    "max_batch_size: 0\ninput [ { name: \"x\" data_type: TYPE_FP32 dims: [4] } ]\n"
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batchable_model_without_listed_inputs_and_outputs_batches_up_to_four(
@@ -233,4 +235,20 @@ async fn a_model_that_cannot_batch_is_refused_when_the_config_asks_for_batching(
         .expect("a model without a batch dimension on every output must not load");
 
     assert!(error.contains("failed to load"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_size_fixed_by_the_config_is_enforced_on_requests() {
+    let config = listed(&[2, -1], ("doubled", &[2, -1]), "");
+    let repo = repo_with("narrowed", onnx_doubling_model_shaped(&[-1, -1]), &config);
+    let server = start(repo, true).await.unwrap();
+
+    let fits = http(&server, "POST", "/v2/models/m/infer", &body(&[2, 4])).await;
+    let other = http(&server, "POST", "/v2/models/m/infer", &body(&[3, 4])).await;
+
+    assert_eq!(fits.0, 200, "{}", fits.1);
+    assert_eq!(other.0, 400, "{}", other.1);
+    let triton = "unexpected shape for input 'x' for model 'm'. Expected [2,-1], got [3,4].";
+    assert!(other.1.contains(triton), "{}", other.1);
+    server.shutdown().await;
 }
