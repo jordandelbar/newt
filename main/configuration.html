@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f1ec6394.js";
+            window.path_to_searchindex_js = "searchindex-5bf716ab.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-ea2ec8c7.js"></script>
@@ -198,6 +198,7 @@ that uses a feature it does not have.</p>
 <tr><td><code>instance_group[0].<wbr>count</code></td><td>How many <a href="glossary.html#instance">instances</a> of the model to load.</td></tr>
 <tr><td><code>cc_model_filenames</code></td><td>TensorRT only: which engine file to load for each GPU compute capability.</td></tr>
 <tr><td><code>default_model_filename</code></td><td>Which model file to load. See <a href="#model-files">below</a>.</td></tr>
+<tr><td><code>input</code>, <code>output</code></td><td>The <code>name</code>, <code>data_type</code> and <code>dims</code> of each tensor. See <a href="#inputs-and-outputs">below</a>.</td></tr>
 <tr><td><code>version_policy.<wbr>latest.<wbr>num_versions</code></td><td>Accepted at 1 only.</td></tr>
 </tbody>
 </table>
@@ -231,9 +232,23 @@ other case, 0 means the model takes no batches.</p>
 enters the queue, with Triton’s message: <code>inference request batch-size must be &lt;= 4 for 'resnet'</code>. HTTP answers 400, gRPC <code>INVALID_ARGUMENT</code>.</p>
 <h2 id="inputs-and-outputs"><a class="header" href="#inputs-and-outputs">Inputs and outputs</a></h2>
 <p>Newt reads input and output names, types and shapes from the model file itself, so
-<code>input</code> and <code>output</code> blocks are optional. Whether they are listed still matters:
-without a <code>dynamic_batching</code> block, an ONNX model that lists them runs each request
-alone, and one that does not gets a delay of 0.</p>
+<code>input</code> and <code>output</code> blocks are optional. When the config lists them, newt checks them
+against the model and refuses to load the model if they disagree:</p>
+<ul>
+<li>Each <code>name</code> must be a tensor of the model.</li>
+<li>Each <code>data_type</code> must be the model’s type.</li>
+<li><code>dims</code> must have as many dimensions as the model, without the batch when
+<code>max_batch_size</code> is above 0. Two fixed sizes must be equal, and <code>-1</code> on either side
+accepts the other.</li>
+<li>A config that lists inputs must list all of them. It may list only some outputs.</li>
+</ul>
+<p>When the config fixes a size that the model leaves open, newt keeps the config’s size.
+With <code>dims: [2, -1]</code> on a model of shape <code>[-1, -1, 4]</code>, a request of shape <code>[1, 3, 4]</code>
+is refused with the message: <code>unexpected shape for input 'x' for model 'm'. Expected [-1,2,4], got [1,3,4].</code> HTTP answers 400, gRPC <code>INVALID_ARGUMENT</code>. For a
+TensorRT engine, the config’s size must also fit the engine’s profile.</p>
+<p>Whether <code>input</code> and <code>output</code> are listed also matters for batching: without a
+<code>dynamic_batching</code> block, an ONNX model that lists them runs each request alone, and
+one that does not gets a delay of 0.</p>
 <h2 id="refused"><a class="header" href="#refused">Refused</a></h2>
 <p>A model whose config uses any of these does not load:</p>
 <ul>
