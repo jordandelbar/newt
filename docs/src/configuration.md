@@ -6,30 +6,42 @@ that uses a feature it does not have.
 
 ## Supported fields
 
-| Field | What it does |
-|---|---|
-| `name` | The model's name. Optional, but it must match the folder name when set. |
-| `platform` | `onnxruntime_onnx` or `tensorrt_plan`. |
-| `backend` | `onnxruntime` or `tensorrt`, Triton's other way to pick the platform. Set one or the other, or both if they agree. |
-| `max_batch_size` | Most [rows](glossary.md#row) in one [batch](glossary.md#batch). See [below](#max_batch_size) when it is 0 or missing. |
-| <code>dynamic_batching.<wbr>max_queue_delay_microseconds</code> | How long a batch may wait for more requests: the [delay](glossary.md#delay). |
-| <code>dynamic_batching.<wbr>default_queue_policy.<wbr>max_queue_size</code> | Most requests waiting at once. 0 or missing means no limit. |
-| <code>dynamic_batching.<wbr>default_queue_policy.<wbr>default_timeout_microseconds</code> | How long a client waits before a 504: the [timeout](glossary.md#timeout). 0 or missing means no timeout. |
-| <code>instance_group[0].<wbr>count</code> | How many [instances](glossary.md#instance) of the model to load. |
-| `cc_model_filenames` | TensorRT only: which engine file to load for each GPU compute capability. |
-| <code>version_policy.<wbr>latest.<wbr>num_versions</code> | Accepted at 1 only. |
+| Field                                                                                     | What it does                                                                                                          |
+| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `name`                                                                                    | The model's name. Optional, but it must match the folder name when set.                                               |
+| `platform`                                                                                | `onnxruntime_onnx` or `tensorrt_plan`.                                                                                |
+| `backend`                                                                                 | `onnxruntime` or `tensorrt`, Triton's other way to pick the platform. Set one or the other, or both if they agree.    |
+| `max_batch_size`                                                                          | Most [rows](glossary.md#row) in one [batch](glossary.md#batch). See [below](#max_batch_size) when it is 0 or missing. |
+| <code>dynamic_batching.<wbr>max_queue_delay_microseconds</code>                           | How long a batch may wait for more requests: the [delay](glossary.md#delay).                                          |
+| <code>dynamic_batching.<wbr>default_queue_policy.<wbr>max_queue_size</code>               | Most requests waiting at once. 0 or missing means no limit.                                                           |
+| <code>dynamic_batching.<wbr>default_queue_policy.<wbr>default_timeout_microseconds</code> | How long a client waits before a 504: the [timeout](glossary.md#timeout). 0 or missing means no timeout.              |
+| <code>instance_group[0].<wbr>count</code>                                                 | How many [instances](glossary.md#instance) of the model to load.                                                      |
+| `cc_model_filenames`                                                                      | TensorRT only: which engine file to load for each GPU compute capability.                                             |
+| `default_model_filename`                                                                  | Which model file to load. See [below](#model-files).                                                                  |
+| <code>version_policy.<wbr>latest.<wbr>num_versions</code>                                 | Accepted at 1 only.                                                                                                   |
 
 [How batching works](batching.md) explains how the `dynamic_batching` fields shape
 batches.
 
 ## Model files
 
-An ONNX model must be named `model.onnx`, inside its version folder. A TensorRT model
-lists its engine files in `cc_model_filenames`, one per GPU compute capability:
+Newt looks for the model file in the version folder, in the same order as Triton:
+
+1. For TensorRT, the file `cc_model_filenames` gives for the GPU's compute capability.
+2. `default_model_filename`.
+3. `model.onnx` for ONNX, `model.plan` for TensorRT.
+
+If that file is missing, the model fails to load. Newt does not try the next one.
+
+A TensorRT engine only runs on the kind of GPU it was built for. To serve one
+repository on several kinds of GPU, list one engine per compute capability:
 
 ```protobuf
-cc_model_filenames [ { key: "7.5" value: "sm_75.fp16.engine" } ]
+cc_model_filenames [ { key: "7.5" value: "sm_75.fp16.engine" }, { key: "8.9" value: "sm_89.fp16.engine" } ]
 ```
+
+Newt reads the compute capability of the first GPU only. ONNX models ignore
+`cc_model_filenames`, since an ONNX file runs on any GPU.
 
 Newt serves the highest-numbered version folder and ignores the others.
 

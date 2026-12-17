@@ -16,10 +16,10 @@ pub(crate) fn effective_config(
     settings: &Settings,
     info: &ModelInfo,
 ) -> ModelConfig {
-    let backend = match config.platform.as_str() {
-        "onnxruntime_onnx" => "onnxruntime",
-        "tensorrt_plan" => "tensorrt",
-        _ => &config.backend,
+    let (backend, default_file) = match config.platform.as_str() {
+        "onnxruntime_onnx" => ("onnxruntime", "model.onnx"),
+        "tensorrt_plan" => ("tensorrt", "model.plan"),
+        _ => (config.backend.as_str(), ""),
     };
     ModelConfig {
         name: config.name.clone(),
@@ -42,6 +42,7 @@ pub(crate) fn effective_config(
             count: settings.instances as i32,
             ..Default::default()
         }],
+        default_model_filename: crate::backend::model_file(config, None, default_file).to_string(),
         cc_model_filenames: config.cc_model_filenames.clone(),
         ..Default::default()
     }
@@ -150,7 +151,7 @@ mod tests {
             &ModelInfo::resnet(),
             &format!(
                 r#"name: "resnet" platform: "onnxruntime_onnx" backend: "onnxruntime"
-                version_policy {{ latest {{ num_versions: 1 }} }}
+                version_policy {{ latest {{ num_versions: 1 }} }} default_model_filename: "model.onnx"
                 max_batch_size: 8 {RESNET_IO}
                 instance_group: [ {{ count: 1 }} ]"#
             ),
@@ -164,7 +165,7 @@ mod tests {
             &ModelInfo::resnet(),
             &format!(
                 r#"name: "m" platform: "onnxruntime_onnx" backend: "onnxruntime"
-                version_policy {{ latest {{ num_versions: 1 }} }}
+                version_policy {{ latest {{ num_versions: 1 }} }} default_model_filename: "model.onnx"
                 max_batch_size: 8 {RESNET_IO}
                 dynamic_batching {{}}
                 instance_group: [ {{ count: 1 }} ]"#
@@ -183,7 +184,7 @@ mod tests {
             &info,
             &format!(
                 r#"name: "m" platform: "onnxruntime_onnx" backend: "onnxruntime"
-                version_policy {{ latest {{ num_versions: 1 }} }}
+                version_policy {{ latest {{ num_versions: 1 }} }} default_model_filename: "model.onnx"
                 max_batch_size: 4 {RESNET_IO}
                 dynamic_batching {{}}
                 instance_group: [ {{ count: 1 }} ]"#
@@ -211,7 +212,7 @@ mod tests {
             &info,
             &format!(
                 r#"name: "m" platform: "onnxruntime_onnx" backend: "onnxruntime"
-                version_policy {{ latest {{ num_versions: 1 }} }} {io}
+                version_policy {{ latest {{ num_versions: 1 }} }} {io} default_model_filename: "model.onnx"
                 instance_group: [ {{ count: 1 }} ]"#
             ),
         );
@@ -222,14 +223,13 @@ mod tests {
         check(
             &format!(
                 r#"name: "m" platform: "onnxruntime_onnx" max_batch_size: 8 {RESNET_IO}
-                default_model_filename: "other.onnx"
                 optimization {{ priority: PRIORITY_MAX }}
                 instance_group: [ {{ count: 2 }}, {{ count: 1 kind: KIND_CPU }} ]"#
             ),
             &ModelInfo::resnet(),
             &format!(
                 r#"name: "m" platform: "onnxruntime_onnx" backend: "onnxruntime"
-                version_policy {{ latest {{ num_versions: 1 }} }}
+                version_policy {{ latest {{ num_versions: 1 }} }} default_model_filename: "model.onnx"
                 max_batch_size: 8 {RESNET_IO}
                 instance_group: [ {{ count: 2 }} ]"#
             ),
@@ -250,7 +250,7 @@ mod tests {
             &ModelInfo::resnet(),
             &format!(
                 r#"name: "m" platform: "onnxruntime_onnx" backend: "onnxruntime"
-                version_policy {{ latest {{ num_versions: 1 }} }}
+                version_policy {{ latest {{ num_versions: 1 }} }} default_model_filename: "model.onnx"
                 max_batch_size: 8 {RESNET_IO}
                 dynamic_batching {{
                   max_queue_delay_microseconds: 100
@@ -274,7 +274,7 @@ mod tests {
             &ModelInfo::resnet(),
             &format!(
                 r#"name: "m" platform: "onnxruntime_onnx" backend: "onnxruntime"
-                version_policy {{ latest {{ num_versions: 1 }} }}
+                version_policy {{ latest {{ num_versions: 1 }} }} default_model_filename: "model.onnx"
                 max_batch_size: 8 {RESNET_IO}
                 dynamic_batching {{ max_queue_delay_microseconds: 100 }}
                 instance_group: [ {{ count: 1 }} ]"#
@@ -283,11 +283,12 @@ mod tests {
     }
 
     #[test]
-    fn tensorrt_keeps_its_engine_files_and_batches_dynamically() {
+    fn tensorrt_keeps_its_model_files_and_batches_dynamically() {
         check(
             &format!(
                 r#"name: "m" backend: "tensorrt" platform: "tensorrt_plan" max_batch_size: 8
                 {RESNET_IO}
+                default_model_filename: "b.plan"
                 cc_model_filenames {{ key: "7.5" value: "a.plan" }}"#
             ),
             &ModelInfo::resnet(),
@@ -297,6 +298,7 @@ mod tests {
                 max_batch_size: 8 {RESNET_IO}
                 dynamic_batching {{}}
                 instance_group: [ {{ count: 1 }} ]
+                default_model_filename: "b.plan"
                 cc_model_filenames {{ key: "7.5" value: "a.plan" }}"#
             ),
         );
