@@ -46,4 +46,6 @@ works, and the `config.pbtxt` fields newt reads.
 - ONNX Runtime on CUDA by default (ort-cuda)
 - ORT on CPU
 - tract (pure Rust)
-- TensorRT (tensorrt)
+- TensorRT (tensorrt), for engines built with TensorRT 10.14.1, the version in
+  Triton 25.12 and 26.01. Any other version doesn't load: serve the ONNX model
+  with ort-cuda instead.
