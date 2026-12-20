@@ -39,6 +39,7 @@ mod ffi {
         fn wait(e: &TrtEngine, slot: u32) -> Result<()>;
         fn tensor_desc(e: &TrtEngine, index: i32) -> Result<TensorDesc>;
         fn compute_capability() -> Result<String>;
+        fn tensorrt_version() -> String;
     }
 }
 
@@ -55,7 +56,8 @@ pub struct TensorrtInstance {
 impl TensorrtInstance {
     pub fn load(engine_path: &str, config: &ModelConfig) -> Result<Self, Error> {
         let bytes = std::fs::read(engine_path).map_err(|e| e.to_string())?;
-        let engine = ffi::load_engine(&bytes).map_err(|e| explain_load_error(e.what()))?;
+        let engine = ffi::load_engine(&bytes)
+            .map_err(|e| explain_load_error(e.what(), &ffi::tensorrt_version()))?;
         let max_batch = ffi::max_batch(&engine) as usize;
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
@@ -190,13 +192,20 @@ pub fn compute_capability() -> Result<String, Error> {
     ffi::compute_capability().map_err(|e| e.to_string())
 }
 
-fn explain_load_error(message: &str) -> Error {
-    if cfg!(feature = "tensorrt-full") || message != "cannot deserialize engine" {
+fn explain_load_error(message: &str, version: &str) -> Error {
+    if message != "cannot deserialize engine" {
         return message.to_string();
     }
-    format!(
-        "{message}: the lean TensorRT runtime may lack what this engine needs, try the tensorrt-full image"
-    )
+    if cfg!(feature = "tensorrt-full") {
+        format!(
+            "{message}: this image runs TensorRT {version}, build the engine with TensorRT {version}"
+        )
+    } else {
+        format!(
+            "{message}: this image runs the lean TensorRT {version} runtime, build the engine with TensorRT {version} \
+             and --versionCompatible --excludeLeanRuntime (without those flags, use the tensorrt-full image)"
+        )
+    }
 }
 
 #[cfg(all(test, feature = "ort-cuda"))]
@@ -219,28 +228,36 @@ mod tests {
 
     #[cfg(not(feature = "tensorrt-full"))]
     #[test]
-    fn a_lean_build_points_to_the_full_image_when_an_engine_cannot_be_deserialized() {
+    fn a_lean_build_says_how_to_build_an_engine_it_can_deserialize() {
         assert_eq!(
-            explain_load_error("cannot deserialize engine"),
-            "cannot deserialize engine: the lean TensorRT runtime may lack what this engine needs, try the tensorrt-full image"
+            explain_load_error("cannot deserialize engine", "10.14.1"),
+            "cannot deserialize engine: this image runs the lean TensorRT 10.14.1 runtime, build the engine with TensorRT 10.14.1 \
+             and --versionCompatible --excludeLeanRuntime (without those flags, use the tensorrt-full image)"
         );
     }
 
     #[cfg(feature = "tensorrt-full")]
     #[test]
-    fn a_full_build_keeps_the_deserialization_error() {
+    fn a_full_build_names_the_tensorrt_version_to_build_with() {
         assert_eq!(
-            explain_load_error("cannot deserialize engine"),
-            "cannot deserialize engine"
+            explain_load_error("cannot deserialize engine", "10.14.1"),
+            "cannot deserialize engine: this image runs TensorRT 10.14.1, build the engine with TensorRT 10.14.1"
         );
     }
 
     #[test]
     fn other_load_errors_are_kept() {
         assert_eq!(
-            explain_load_error("cannot create context"),
+            explain_load_error("cannot create context", "10.14.1"),
             "cannot create context"
         );
+    }
+
+    #[test]
+    fn the_version_is_the_one_newt_was_built_against() {
+        let version = ffi::tensorrt_version();
+        assert_eq!(version.split('.').count(), 3, "{version}");
+        assert!(version.starts_with("10."), "{version}");
     }
 
     fn images() -> Vec<Vec<f32>> {
