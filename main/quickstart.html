@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5bf716ab.js";
+            window.path_to_searchindex_js = "searchindex-e5e470b9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-ea2ec8c7.js"></script>
@@ -191,7 +191,8 @@ Each model has its own folder with a <code>config.pbtxt</code> and one numbered 
 <a href="https://github.com/onnx/models">ONNX Model Zoo</a> (Apache-2.0, 14 MB). Download it into
 that layout:</p>
 <pre><code class="language-sh">mkdir -p model_repository/mobilenet/1
-curl -L -o model_repository/mobilenet/1/model.onnx \
+</code></pre>
+<pre><code class="language-sh">curl -L -o model_repository/mobilenet/1/model.onnx \
   https://github.com/onnx/models/raw/4c46cd00fbdb7cd30b6c1c17ab54f2e1f4f7b177/validated/vision/classification/mobilenet/model/mobilenetv2-12.onnx
 </code></pre>
 <p>Then save this as <code>model_repository/mobilenet/config.pbtxt</code>:</p>
@@ -215,16 +216,20 @@ dynamic_batching {
 <tr><td><code>main-ort-cpu</code></td><td>CPU, with ONNX Runtime</td><td><code>model.onnx</code></td></tr>
 <tr><td><code>main-tract</code></td><td>CPU, with tract</td><td><code>model.onnx</code></td></tr>
 <tr><td><code>main-ort-cuda</code></td><td>NVIDIA GPU, with ONNX Runtime</td><td><code>model.onnx</code></td></tr>
-<tr><td><code>main-tensorrt</code></td><td>NVIDIA GPU, with TensorRT</td><td>TensorRT engine</td></tr>
-<tr><td><code>main-tensorrt-full</code></td><td>NVIDIA GPU, with TensorRT</td><td>TensorRT engine</td></tr>
+<tr><td><code>main-tensorrt</code></td><td>NVIDIA GPU, with TensorRT</td><td><code>model.plan</code></td></tr>
+<tr><td><code>main-tensorrt-full</code></td><td>NVIDIA GPU, with TensorRT</td><td><code>model.plan</code></td></tr>
 </tbody>
 </table>
 </div>
 <p><code>main-</code> images follow the <code>main</code> branch. Releases are tagged by version instead, for
 example <code>0.1.0-ort-cpu</code>.</p>
-<p>The two TensorRT images differ in the runtime they ship. <code>tensorrt</code> uses NVIDIA’s lean
-runtime, which is smaller but only loads engines built for it. If newt fails to load
-your engine, use <code>tensorrt-full</code>.</p>
+<p>On a GPU, start with <code>ort-cuda</code>: it reads <code>model.onnx</code> as it is, so there is no
+TensorRT version to match. The TensorRT images are for engines you already have, or to
+squeeze out more speed. They only load engines built with TensorRT 10.14.1, and the two
+differ in the runtime they ship. <code>tensorrt</code> uses NVIDIA’s lean runtime, which is smaller
+but only loads version compatible engines. <code>tensorrt-full</code> loads any engine built with
+10.14.1. <a href="#serve-it-with-tensorrt">Serve it with TensorRT</a> shows how to switch once the
+rest works.</p>
 <h2 id="run"><a class="header" href="#run">Run</a></h2>
 <p>Put this <code>compose.yaml</code> next to your <code>model_repository</code> folder:</p>
 <pre><code class="language-yaml">services:
@@ -280,9 +285,8 @@ curl -LO https://github.com/onnx/models/raw/4c46cd00fbdb7cd30b6c1c17ab54f2e1f4f7
 <p>The script resizes the photo, sends it to newt and prints the three most likely
 classes. It needs numpy and Pillow, installed here in a virtual environment:</p>
 <pre><code class="language-sh">python3 -m venv .venv
-. .venv/bin/activate
-pip install numpy pillow
-python predict.py newt.jpg
+.venv/bin/pip install numpy pillow
+.venv/bin/python predict.py newt.jpg
 </code></pre>
 <pre><code class="language-text"> 63.3%  common newt, Triturus vulgaris
  10.6%  eft
@@ -307,6 +311,57 @@ output = json.load(response)["outputs"][0]
 </code></pre>
 <p>Photo: <em>Lissotriton vulgaris (Smooth newt), Arnhem, the Netherlands</em>, by
 Bj.schoenmakers, <a href="https://commons.wikimedia.org/wiki/File:Lissotriton_vulgaris_(Smooth_newt),_Arnhem,_the_Netherlands.jpg">CC0</a>.</p>
+<h2 id="serve-it-with-tensorrt"><a class="header" href="#serve-it-with-tensorrt">Serve it with TensorRT</a></h2>
+<p>The TensorRT images don’t read <code>model.onnx</code>: they load an engine, built from it for
+your GPU with TensorRT 10.14.1, the version newt ships. An engine built with any other
+version, older or newer, doesn’t load.</p>
+<p>If you already serve the engine with Triton 25.12 or 26.01, it was built with TensorRT
+10.14.1: copy its <code>model.plan</code> and use the <code>tensorrt-full</code> image. Otherwise, build one:</p>
+<p>Download the build script next to <code>model_repository</code>:</p>
+<pre><code class="language-sh">curl -LO https://raw.githubusercontent.com/jordandelbar/newt/main/docs/examples/build-engine.sh
+</code></pre>
+<p>Then run it:</p>
+<pre><code class="language-sh">sh build-engine.sh
+</code></pre>
+<p>It builds <code>model_repository/mobilenet/1/model.plan</code> in a CUDA container, so you don’t
+need TensorRT installed, only the NVIDIA Container Toolkit. This is what it runs:</p>
+<pre><code class="language-sh">#!/bin/sh
+# Builds model_repository/mobilenet/1/model.plan for newt's TensorRT images
+# (TensorRT 10.14.1, CUDA 13.0). The engine is version compatible, so the
+# lean runtime in the `tensorrt` image can load it.
+set -eu
+
+docker run --rm --gpus all \
+  -v "$PWD/model_repository/mobilenet/1:/m" \
+  nvidia/cuda:13.0.2-base-ubuntu24.04 \
+  bash -c '
+    set -eu
+    v=10.14.1.48-1+cuda13.0
+    apt-get update
+    apt-get install -y --no-install-recommends \
+      libnvinfer-bin=$v libnvinfer10=$v libnvinfer-lean10=$v \
+      libnvinfer-plugin10=$v libnvinfer-vc-plugin10=$v \
+      libnvinfer-dispatch10=$v libnvonnxparsers10=$v
+    /usr/src/tensorrt/bin/trtexec \
+      --onnx=/m/model.onnx \
+      --minShapes=input:1x3x224x224 \
+      --optShapes=input:8x3x224x224 \
+      --maxShapes=input:8x3x224x224 \
+      --versionCompatible --excludeLeanRuntime \
+      --saveEngine=/m/model.plan
+  '
+</code></pre>
+<p>The engine is built for batches of 1 to 8 rows, to match <code>max_batch_size: 8</code>, and it
+only runs on GPUs of the same kind as the one that built it.</p>
+<p>In <code>config.pbtxt</code>, set the platform to TensorRT:</p>
+<pre><code class="language-protobuf">platform: "tensorrt_plan"
+</code></pre>
+<p>Then switch the image in <code>compose.yaml</code> to <code>main-tensorrt</code>, keeping the GPU reservation,
+and start it again:</p>
+<pre><code class="language-sh">docker compose up
+</code></pre>
+<p><code>.venv/bin/python predict.py newt.jpg</code> should print the same classes as before, with close
+percentages.</p>
 
                     </main>
 
