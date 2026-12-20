@@ -48,6 +48,8 @@ pub(crate) enum InferError {
     ModelNotReady(String),
     #[error("model {name} failed to load: {reason}")]
     ModelFailed { name: String, reason: String },
+    #[error("newt is shutting down")]
+    ShuttingDown,
 }
 
 impl InferError {
@@ -62,7 +64,8 @@ impl InferError {
             | InferError::QueueFull
             | InferError::Timeout
             | InferError::ModelNotReady(_)
-            | InferError::ModelFailed { .. } => {
+            | InferError::ModelFailed { .. }
+            | InferError::ShuttingDown => {
                 tracing::warn!(model = %model, error = %self, "request rejected");
             }
         }

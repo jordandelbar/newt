@@ -1,10 +1,18 @@
-use std::{collections::HashMap, sync::RwLock};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::{
     engine::InferError,
     model::{Model, Pipeline},
-    repository::Repository,
+    repository::{ModelEntry, Repository},
 };
+
+type StartModel = Box<dyn Fn(ModelEntry) -> (Model, Pipeline) + Send + Sync>;
 
 #[derive(serde::Serialize)]
 pub(crate) struct IndexEntry {
@@ -21,14 +29,20 @@ struct LoadedModel {
 
 pub(crate) struct Models {
     repository: Repository,
+    start: StartModel,
     loaded: RwLock<HashMap<String, LoadedModel>>,
+    ops: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    closed: AtomicBool,
 }
 
 impl Models {
     pub(crate) fn new(repository: Repository) -> Self {
         Self {
             repository,
+            start: Box::new(Model::start),
             loaded: RwLock::default(),
+            ops: Default::default(),
+            closed: Default::default(),
         }
     }
 
@@ -59,7 +73,6 @@ impl Models {
         }
     }
 
-    /// Every model has finished loading, successfully or not.
     pub(crate) fn all_ready(&self) -> bool {
         self.loaded
             .read()
@@ -72,8 +85,16 @@ impl Models {
         &self.repository
     }
 
-    pub(crate) async fn load(&self, name: &str) -> Result<(), String> {
-        let entry = self.repository.entry(name)?;
+    pub(crate) async fn load(&self, name: &str) -> Result<(), InferError> {
+        let lock = self.op_lock(name);
+        let _guard = lock.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(InferError::ShuttingDown);
+        }
+        let entry = self
+            .repository
+            .entry(name)
+            .map_err(InferError::BadRequest)?;
         if !entry.ignored.is_empty() {
             tracing::warn!(
                 model = %name,
@@ -81,7 +102,7 @@ impl Models {
                 "config.pbtxt sets fields newt ignores"
             );
         }
-        let (model, pipeline) = Model::start(entry);
+        let (model, pipeline) = (self.start)(entry);
 
         let info = model.info.clone();
         let outcome = tokio::task::spawn_blocking(move || info.wait().clone().map(|_| ()))
@@ -109,7 +130,16 @@ impl Models {
             drop(leftover.model);
             leftover.pipeline.join().await;
         }
-        outcome
+        outcome.map_err(InferError::BadRequest)
+    }
+
+    fn op_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.ops
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_default()
+            .clone()
     }
 
     pub(crate) fn index(&self) -> Result<Vec<IndexEntry>, String> {
@@ -147,6 +177,8 @@ impl Models {
     }
 
     pub(crate) async fn unload(&self, name: &str) -> Result<(), String> {
+        let lock = self.op_lock(name);
+        let _guard = lock.lock().await;
         let loaded_model = self.loaded.write().unwrap().remove(name);
         match loaded_model {
             Some(loaded_model) => {
@@ -163,6 +195,11 @@ impl Models {
     }
 
     pub(crate) async fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let locks: Vec<_> = self.ops.lock().unwrap().values().cloned().collect();
+        for lock in locks {
+            let _ = lock.lock().await;
+        }
         let drained: Vec<_> = self.loaded.write().unwrap().drain().collect();
         for (name, loaded) in drained {
             // A model that failed to load stays in the map so index can report it; don't call that an unload.
@@ -172,6 +209,15 @@ impl Models {
             if served {
                 tracing::info!(model = %name, "model unloaded");
             }
+        }
+    }
+
+    /// Loads go through `start` instead of `Model::start`, so a test controls when they finish.
+    #[cfg(test)]
+    pub(crate) fn with_start(repository: Repository, start: StartModel) -> Self {
+        Self {
+            start,
+            ..Self::new(repository)
         }
     }
 
@@ -191,8 +237,18 @@ impl Models {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{Arc, Mutex, OnceLock},
+        time::Duration,
+    };
+
     use super::Models;
-    use crate::{engine::InferError, model::Model, test_util::Load};
+    use crate::{
+        engine::InferError,
+        model::{Model, ModelInfo, Pipeline},
+        repository::Repository,
+        test_util::Load,
+    };
 
     fn models() -> Models {
         let (resnet, _jobs) = Model::stub("resnet", Load::Loading);
@@ -238,5 +294,132 @@ mod tests {
     async fn non_numeric_version_is_a_bad_request() {
         let error = models().find("resnet", "abc").err().unwrap();
         assert!(matches!(error, InferError::BadRequest(_)), "{error:?}");
+    }
+
+    type Pending = Arc<Mutex<Vec<Arc<OnceLock<Result<ModelInfo, String>>>>>>;
+
+    /// A repository holding `resnet`, and models whose loads only finish when the
+    /// test sets the load state the start pushed onto `pending`.
+    fn held_loads(test: &str) -> (Arc<Models>, Pending) {
+        let repo = std::env::temp_dir()
+            .join(format!("newt-tests-{}", std::process::id()))
+            .join("registry")
+            .join(test);
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join("resnet/1")).unwrap();
+        std::fs::write(repo.join("resnet/config.pbtxt"), "max_batch_size: 8\n").unwrap();
+
+        let pending = Pending::default();
+        let started = pending.clone();
+        let models = Models::with_start(
+            Repository::new(repo),
+            Box::new(move |entry| {
+                let (model, _jobs) = Model::stub(&entry.config.name, Load::Loading);
+                started.lock().unwrap().push(model.info.clone());
+                (model, Pipeline::stub())
+            }),
+        );
+        (Arc::new(models), pending)
+    }
+
+    async fn started(pending: &Pending, count: usize) {
+        while pending.lock().unwrap().len() < count {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn finish(pending: &Pending, index: usize) {
+        let _ = pending.lock().unwrap()[index].set(Ok(ModelInfo::resnet()));
+    }
+
+    /// #54: an unload sent while a reload is still loading must not be undone when
+    /// that reload finishes.
+    #[tokio::test]
+    async fn an_unload_is_not_undone_by_a_reload_still_loading() {
+        let (models, pending) = held_loads("unload_during_reload");
+        let first = tokio::spawn({
+            let models = models.clone();
+            async move { models.load("resnet").await }
+        });
+        started(&pending, 1).await;
+        finish(&pending, 0);
+        first.await.unwrap().unwrap();
+
+        let reload = tokio::spawn({
+            let models = models.clone();
+            async move { models.load("resnet").await }
+        });
+        started(&pending, 2).await;
+        let mut unload = tokio::spawn({
+            let models = models.clone();
+            async move { models.unload("resnet").await }
+        });
+        // Give the unload its chance to overtake the reload (it may also wait for it).
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut unload).await;
+        finish(&pending, 1);
+        reload.await.unwrap().unwrap();
+        match early {
+            Ok(unloaded) => unloaded.unwrap().unwrap(),
+            Err(_) => unload.await.unwrap().unwrap(),
+        }
+
+        let error = models.find("resnet", "").err();
+        assert!(
+            matches!(error, Some(InferError::UnknownModel(_))),
+            "resnet should stay unloaded, got {error:?}"
+        );
+    }
+
+    /// A load that started before shutdown finishes first, then shutdown drains it.
+    #[tokio::test]
+    async fn shutdown_waits_for_a_load_still_loading() {
+        let (models, pending) = held_loads("shutdown_during_load");
+        let load = tokio::spawn({
+            let models = models.clone();
+            async move { models.load("resnet").await }
+        });
+        started(&pending, 1).await;
+        let mut shutdown = tokio::spawn({
+            let models = models.clone();
+            async move { models.shutdown().await }
+        });
+        // Give shutdown its chance to finish before the load does (it should wait).
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut shutdown).await;
+        finish(&pending, 0);
+        load.await.unwrap().unwrap();
+        if early.is_err() {
+            shutdown.await.unwrap();
+        }
+
+        let error = models.find("resnet", "").err();
+        assert!(
+            matches!(error, Some(InferError::UnknownModel(_))),
+            "shutdown should leave nothing loaded, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_load_after_shutdown_is_refused() {
+        let (models, pending) = held_loads("load_after_shutdown");
+        models.shutdown().await;
+
+        let mut load = tokio::spawn({
+            let models = models.clone();
+            async move { models.load("resnet").await }
+        });
+        let refused = tokio::time::timeout(Duration::from_millis(100), &mut load).await;
+        if refused.is_err() {
+            // Release the stub load so the test runtime can stop, then fail.
+            finish(&pending, 0);
+            let _ = load.await;
+            panic!("a load after shutdown should be refused, not started");
+        }
+        let error = refused.unwrap().unwrap().err();
+        assert!(
+            matches!(error, Some(InferError::ShuttingDown)),
+            "got {error:?}"
+        );
+        assert!(pending.lock().unwrap().is_empty(), "nothing should start");
+        assert!(models.find("resnet", "").is_err());
     }
 }

@@ -191,6 +191,7 @@ impl From<InferError> for Status {
             }
             InferError::QueueFull => Status::unavailable(message),
             InferError::WorkerUnavailable => Status::unavailable(message),
+            InferError::ShuttingDown => Status::unavailable(message),
             InferError::Timeout => Status::deadline_exceeded(message),
             InferError::Worker(_) => Status::internal(message),
             InferError::ModelNotReady(_) | InferError::ModelFailed { .. } => {
