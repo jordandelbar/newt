@@ -1701,3 +1701,15 @@ mod multiple_outputs {
         assert_eq!(from_le_bytes(&body[header_len..]), marker("probs"));
     }
 }
+
+mod errors {
+    use axum::{http::StatusCode, response::IntoResponse};
+
+    use crate::engine::InferError;
+
+    #[test]
+    fn shutting_down_is_503() {
+        let response = InferError::ShuttingDown.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+}

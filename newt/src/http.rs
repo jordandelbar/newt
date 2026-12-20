@@ -233,6 +233,7 @@ impl IntoResponse for InferError {
             InferError::ModelNotReady(_) | InferError::ModelFailed { .. } => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
+            InferError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
         };
         (status, Json(ErrorBody { error })).into_response()
     }
@@ -289,11 +290,7 @@ pub(crate) async fn repository_load(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, InferError> {
-    state
-        .models
-        .load(&name)
-        .await
-        .map_err(InferError::BadRequest)?;
+    state.models.load(&name).await?;
     Ok(StatusCode::OK)
 }
 
