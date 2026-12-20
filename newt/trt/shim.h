@@ -57,3 +57,4 @@ struct TensorDesc;
 TensorDesc tensor_desc(const TrtEngine& e, int32_t index);
 
 rust::String compute_capability();
+rust::String tensorrt_version();

@@ -250,3 +250,8 @@ rust::String compute_capability() {
     check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0));
     return rust::String(std::to_string(major) + "." + std::to_string(minor));
 }
+
+rust::String tensorrt_version() {
+    return rust::String(std::to_string(NV_TENSORRT_MAJOR) + "." + std::to_string(NV_TENSORRT_MINOR) + "." +
+                        std::to_string(NV_TENSORRT_PATCH));
+}
