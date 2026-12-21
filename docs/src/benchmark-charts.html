@@ -18,7 +18,7 @@
                 --panel: light-dark(#f5f5f4, #151515);
                 --newt: light-dark(#b84400, #e76624);
                 --triton: light-dark(#257de0, #338ced);
-                --triton-old: light-dark(#008f73, #00a888);
+                --triton-ort: light-dark(#008f73, #00a888);
             }
             :root[data-theme="light"] { color-scheme: light; }
             :root[data-theme="dark"] { color-scheme: dark; }
@@ -76,12 +76,11 @@
             const SERVERS = [
                 { key: "newt", name: "newt", color: "newt", shape: "circle" },
                 { key: "triton", name: "Triton 26.11", color: "triton", shape: "square" },
-                { key: "triton-pinned16", name: "Triton 26.11, 16 MB pinned pool", color: "triton", shape: "triangle", dash: "5 3" },
-                { key: "triton-old", name: "Triton 25.10", color: "triton-old", shape: "diamond" },
+                { key: "triton-ort132", name: "Triton 26.11 on onnxruntime 1.32", color: "triton-ort", shape: "diamond" },
             ];
             const PASSES = [
                 { key: "nobatch", name: "No batching", note: "max_batch_size: 1: every request runs on its own." },
-                { key: "batch2ms", name: "Dynamic batching", note: "max_batch_size: 32, max_queue_delay_microseconds: 2000." },
+                { key: "batch8", name: "Dynamic batching", note: "max_batch_size: 8, max_queue_delay_microseconds: 2000." },
             ];
             const METRICS = [
                 { key: "rate", name: "Throughput", unit: "inferences/s, higher is better", fmt: v => v.toFixed(0) },
@@ -172,20 +171,16 @@
                 SERVERS.forEach((s, i) => {
                     const v = values[s.key], w = Math.max(2, (v / max) * (BW - l - r)), y0 = i * row + 4;
                     svg += `<text x="${l - 8}" y="${y0 + 15}" text-anchor="end" style="fill:var(--ink);font-size:12px">${s.short}</text>`;
-                    svg += `<path d="M${l},${y0} h${Math.max(0, w - 4)} a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h${-Math.max(0, w - 4)} z" fill="${s.dash ? `url(#hatch-${s.color})` : `var(--${s.color})`}"><title>${s.name}: ${fmt(v)} ${unit}</title></path>`;
+                    svg += `<path d="M${l},${y0} h${Math.max(0, w - 4)} a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h${-Math.max(0, w - 4)} z" fill="var(--${s.color})"><title>${s.name}: ${fmt(v)} ${unit}</title></path>`;
                     svg += `<text x="${l + w + 6}" y="${y0 + 15}" style="fill:var(--ink);font-size:13px">${fmt(v)}</text>`;
                 });
                 const el = document.createElement("div");
                 el.className = "chart";
-                el.innerHTML = `<p class="title">${title}</p><p class="unit">${unit}</p><svg viewBox="0 0 ${BW} ${h}" role="img" aria-label="${title}">${HATCH}${svg}</svg>`;
+                el.innerHTML = `<p class="title">${title}</p><p class="unit">${unit}</p><svg viewBox="0 0 ${BW} ${h}" role="img" aria-label="${title}">${svg}</svg>`;
                 return el;
             }
 
-            // The pinned pool variant shares Triton's color, hatched like its dashed line.
-            const HATCH = SERVERS.filter(s => s.dash).map(s =>
-                `<defs><pattern id="hatch-${s.color}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">` +
-                `<rect width="6" height="6" fill="var(--${s.color})" opacity="0.35"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--${s.color})" stroke-width="4"/></pattern></defs>`).join("");
-            const SHORT = { newt: "newt", triton: "Triton 26.11", "triton-pinned16": "Triton 26.11 pinned", "triton-old": "Triton 25.10" };
+            const SHORT = { newt: "newt", triton: "Triton 26.11", "triton-ort132": "Triton, ORT 1.32" };
             SERVERS.forEach(s => { s.short = SHORT[s.key]; });
 
             function drawFootprint() {
