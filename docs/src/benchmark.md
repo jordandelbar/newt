@@ -3,16 +3,21 @@
 How newt and Triton compare when they serve the same model on the same GPU, with and
 without dynamic batching: throughput, latency, CPU and memory.
 
+In short: newt and Triton serve this model at the same speed. Newt uses about half the
+memory, starts in half the time, and its image is a tenth of the size. Triton 26.11 as
+NVIDIA ships it slows down under dynamic batching. The cause is the onnxruntime release it
+bundles: with onnxruntime 1.32, Triton keeps up with newt.
+
 ## Setup
 
 The machine is a Scaleway `L4-1-24G` instance, with an NVIDIA L4 (24 GB) and 8 vCPU of an
 AMD EPYC 7413. Each server runs alone, pinned to 4 of those vCPU:
 
-- newt `ort-cuda`, on onnxruntime 1.32;
-- Triton `26.11-py3` with its onnxruntime backend, on onnxruntime 1.31.1;
-- the same Triton started with `--pinned-memory-pool-byte-size=16777216`, which shrinks
-  its pinned memory pool from 256 MB to 16 MB;
-- Triton `25.10-py3`, on onnxruntime 1.23.1.
+- newt `ort-cuda`, on onnxruntime 1.32.0 and cuDNN 9.20;
+- Triton `26.11-py3` with its onnxruntime backend, on onnxruntime 1.31.1 and cuDNN 9.28;
+- the same Triton with its onnxruntime backend
+  [built from source](https://github.com/jordandelbar/newt-bench/tree/3efdb39be880720f8321b715dffb634d0ffbb336/triton-ort) against onnxruntime 1.32.0, the release newt
+  links. The image and its cuDNN stay the same.
 
 The model is ResNet50 v1 (ONNX, FP32, input `1x3x224x224`) with one GPU instance.
 Every server keeps onnxruntime's default, which allows TF32 on this GPU.
@@ -24,16 +29,13 @@ and HTTP, and measures each step until three 5 s windows agree within 10%.
 Every server gets the same `config.pbtxt`, in two versions:
 
 - no batching, `max_batch_size: 1`: every request runs on its own;
-- dynamic batching, `max_batch_size: 32` and `max_queue_delay_microseconds: 2000`.
+- dynamic batching, `max_batch_size: 8` and `max_queue_delay_microseconds: 2000`.
 
 The whole sequence runs twice, the second time in reverse order. At the end, every server
-gets the same input and returns class 905; the outputs differ from newt's by at most 0.004.
+gets the same input and returns class 905; the outputs differ from newt's by at most 0.003.
 
-The scripts are in
-[newt-bench](https://github.com/jordandelbar/newt-bench/tree/9db5755b7c60504711a0c18c86f42030a208838e).
-The newt image was built from the code of commit
-[`6747b5a0`](https://github.com/jordandelbar/newt/commit/6747b5a09ac55f43148b15739a8df4a42d6f1341),
-recorded in the data as `83abab41` before it was merged.
+The scripts are in [newt-bench](https://github.com/jordandelbar/newt-bench/tree/3efdb39be880720f8321b715dffb634d0ffbb336). The newt image was built from commit
+[`49b0a3df`](https://github.com/jordandelbar/newt/commit/49b0a3dfbeef56c83762e1e6d392fc1ba6209aae).
 
 ## Results
 
@@ -60,21 +62,54 @@ Hover a chart to read its values. The tables below give the throughput, and
 }
 </script>
 
-Newt idles at about 530 MiB of memory and 0.1% of a core, Triton 26.11 at about 1120 MiB
-and 0.8%. Under load, newt peaks at 950 to 1300 MiB and Triton at 1700 to 1830 MiB. The
-smaller pinned memory pool saves Triton about 250 MiB. The newt image is 3.2 GB against
-26.8 GB for Triton's `py3` image, which ships several backends.
-
-Without batching, the GPU is the limit. Every server reaches it at about 480 to 490
+Without batching, the GPU is the limit. Every server reaches it at 480 to 515
 inferences/s, with the same latency.
 
-With dynamic batching, newt climbs to about 950 to 1000 inferences/s at concurrency 16.
-The Tritons keep up until concurrency 2 to 4, then fall below 250 inferences/s and stay
-there until concurrency 64, in both rounds. The drop does not always start at the same
-point: in round 1, Triton 26.11 still served 798 inferences/s at concurrency 8 over gRPC.
-Triton 25.10 also peaks at 4.4 GB of GPU memory under batching, against 1.3 GB for 26.11.
+With dynamic batching, newt and Triton on onnxruntime 1.32 climb together to about 1000
+inferences/s from concurrency 16, with similar p99 latency. Newt is about 3% ahead over
+gRPC, and they are even over HTTP.
+
+Triton 26.11 as shipped keeps up until concurrency 4, then drops to about 68 inferences/s
+at concurrency 8, with a p99 latency above 120 ms. At concurrency 32 and 64 it is back
+near 1000. Concurrency 16 is unstable: one HTTP measurement never settled.
+
+Newt idles at about 500 to 540 MiB of memory and 0.1% of a core, Triton at about 1100 MiB
+and 0.7%. Under load, newt peaks at 940 to 1260 MiB and Triton at 1690 to 2030 MiB. On
+the GPU, newt peaks at 514 MiB and Triton at about 800 MiB. Newt is ready 0.9 s after it
+starts, Triton after 1.9 s. The newt image is 3.2 GB against 26.8 GB for Triton's `py3`
+image, which ships several backends.
 
 CPU per inference is the CPU time a server used divided by the inferences it served.
+
+### Why Triton 26.11 slows down under batching
+
+With dynamic batching, consecutive batches often have different sizes. onnxruntime 1.31
+keeps one cuDNN plan per convolution, for the last input shape it saw, so every change of
+batch size rebuilds the plans of all 53 convolutions of ResNet50
+([onnxruntime#33769](https://github.com/microsoft/onnxruntime/issues/33769)). A slower
+batch leaves the queue uneven, so the next batch has another size and pays again. When
+the queue is always full, at concurrency 32 and 64, every batch has 8 requests and the
+cost disappears.
+
+onnxruntime 1.32 keeps the last 8 plans per convolution
+([onnxruntime#33123](https://github.com/microsoft/onnxruntime/pull/33123)). On an RTX 2060,
+a loop over ResNet50 that alternates between two batch sizes takes 44 ms per run on 1.31
+and 5 ms on 1.32.
+
+### Why batches stop at 8
+
+Above 8 batch sizes, onnxruntime 1.32's cache keeps evicting plans, and both servers rebuild
+them ([onnxruntime#34590](https://github.com/microsoft/onnxruntime/issues/34590)). How much
+that costs depends on cuDNN: cycling through 9 to 16 batch sizes takes 16 to 19 ms per run
+with cuDNN 9.20 (newt) and 49 ms with cuDNN 9.28 (Triton 26.11), against 9.5 ms when all
+sizes fit the cache. In a [previous run](https://github.com/jordandelbar/newt-bench/tree/d1d86d3c8abcb916561fe1cd31d04840b4205188) with `max_batch_size: 32`, from
+concurrency 32 newt fell from about 1000 to 740 inferences/s and Triton on onnxruntime
+1.32 to 375 to 600. With at most 8 batch sizes, both stay inside the cache, and the
+result no longer depends on the cuDNN version each image ships.
+
+The same run also measured Triton with `--pinned-memory-pool-byte-size=16777216`: a 16 MB
+pinned memory pool instead of 256 MB saves Triton about 240 MiB of memory and does not
+change its throughput.
 
 ### Limits
 
@@ -84,74 +119,66 @@ other backends, TensorRT among them, are not measured yet.
 
 ## Raw numbers
 
-Run `20261215T164842Z`.
+Run `20261221T200535Z`. Inferences/s, round 1 / round 2.
 
 ### No batching, gRPC
 
-Inferences/s, round 1 / round 2.
-
-| Concurrency | newt      | Triton 26.11 | Triton 26.11 pinned | Triton 25.10 |
-| ----------- | --------- | ------------ | ------------------- | ------------ |
-| 1           | 406 / 408 | 425 / 424    | 422 / 423           | 429 / 425    |
-| 2           | 485 / 485 | 480 / 479    | 482 / 482           | 485 / 482    |
-| 4           | 486 / 484 | 483 / 481    | 482 / 482           | 488 / 484    |
-| 8           | 484 / 484 | 484 / 484    | 480 / 476           | 486 / 481    |
-| 16          | 484 / 482 | 484 / 482    | 483 / 480           | 487 / 479    |
-| 32          | 482 / 482 | 484 / 480    | 481 / 481           | 489 / 483    |
-| 64          | 483 / 482 | 483 / 479    | 481 / 480           | 488 / 481    |
+| Concurrency | newt      | Triton 26.11 | Triton, onnxruntime 1.32 |
+| ----------- | --------- | ------------ | ------------------------ |
+| 1           | 410 / 413 | 429 / 424    | 438 / 434                |
+| 2           | 489 / 490 | 487 / 488    | 505 / 497                |
+| 4           | 491 / 490 | 478 / 483    | 503 / 498                |
+| 8           | 492 / 493 | 484 / 487    | 502 / 499                |
+| 16          | 491 / 490 | 492 / 484    | 502 / 498                |
+| 32          | 490 / 490 | 486 / 486    | 500 / 500                |
+| 64          | 491 / 491 | 482 / 490    | 500 / 498                |
 
 ### No batching, HTTP
 
-Inferences/s, round 1 / round 2.
-
-| Concurrency | newt      | Triton 26.11 | Triton 26.11 pinned | Triton 25.10 |
-| ----------- | --------- | ------------ | ------------------- | ------------ |
-| 1           | 447 / 441 | 391 / 393    | 392 / 391           | 392 / 393    |
-| 2           | 486 / 480 | 498 / 494    | 493 / 490           | 495 / 488    |
-| 4           | 484 / 479 | 494 / 497    | 492 / 490           | 493 / 489    |
-| 8           | 486 / 479 | 495 / 486    | 495 / 489           | 491 / 495    |
-| 16          | 483 / 478 | 484 / 484    | 492 / 483           | 479 / 484    |
-| 32          | 482 / 478 | 493 / 486    | 490 / 490           | 486 / 488    |
-| 64          | 481 / 480 | 494 / 481    | 488 / 490           | 494 / 490    |
+| Concurrency | newt      | Triton 26.11 | Triton, onnxruntime 1.32 |
+| ----------- | --------- | ------------ | ------------------------ |
+| 1           | 448 / 442 | 390 / 384    | 399 / 398                |
+| 2           | 490 / 486 | 497 / 498    | 516 / 514                |
+| 4           | 488 / 486 | 461 / 500    | 514 / 512                |
+| 8           | 488 / 485 | 488 / 498    | 512 / 506                |
+| 16          | 487 / 485 | 501 / 499    | 503 / 511                |
+| 32          | 487 / 486 | 500 / 480    | 503 / 506                |
+| 64          | 486 / 486 | 501 / 493    | 513 / 509                |
 
 ### Dynamic batching, gRPC
 
-Inferences/s, round 1 / round 2.
-
-| Concurrency | newt      | Triton 26.11 | Triton 26.11 pinned | Triton 25.10 |
-| ----------- | --------- | ------------ | ------------------- | ------------ |
-| 1           | 223 / 224 | 225 / 225    | 225 / 225           | 225 / 227    |
-| 2           | 377 / 377 | 388 / 385    | 388 / 389           | 384 / 386    |
-| 4           | 600 / 601 | 596 / 597    | 597 / 596           | 635 / 631    |
-| 8           | 860 / 819 | 798 / 64     | 68 / 68             | 82 / 81      |
-| 16          | 953 / 983 | 122 / 126    | 124 / 127           | 160 / 156    |
-| 32          | 821 / 868 | 197 / 190    | 231 / 192           | 243 / 236    |
-| 64          | 736 / 735 | 402 / 390    | 533 / 521           | 494 / 486    |
+| Concurrency | newt        | Triton 26.11 | Triton, onnxruntime 1.32 |
+| ----------- | ----------- | ------------ | ------------------------ |
+| 1           | 224 / 224   | 225 / 225    | 228 / 229                |
+| 2           | 378 / 378   | 391 / 388    | 390 / 388                |
+| 4           | 602 / 602   | 596 / 597    | 607 / 603                |
+| 8           | 903 / 846   | 66 / 67      | 842 / 892                |
+| 16          | 1014 / 1009 | 960 / 932    | 976 / 981                |
+| 32          | 1006 / 1004 | 952 / 954    | 967 / 970                |
+| 64          | 1002 / 1002 | 955 / 950    | 967 / 969                |
 
 ### Dynamic batching, HTTP
 
-Inferences/s, round 1 / round 2.
-
-| Concurrency | newt       | Triton 26.11 | Triton 26.11 pinned | Triton 25.10 |
-| ----------- | ---------- | ------------ | ------------------- | ------------ |
-| 1           | 234 / 233  | 212 / 212    | 215 / 215           | 214 / 216    |
-| 2           | 405 / 403  | 352 / 375    | 375 / 348           | 373 / 372    |
-| 4           | 631 / 632  | 575 / 34     | 551 / 36            | 615 / 599    |
-| 8           | 839 / 841  | 70 / 68      | 69 / 70             | 81 / 82      |
-| 16          | 948 / 1013 | 104 / 100    | 106 / 134           | 120 / 122    |
-| 32          | 883 / 861  | 190 / 178    | 188 / 186           | 226 / 222    |
-| 64          | 740 / 742  | 405 / 386    | 382 / 394           | 479 / 494    |
+| Concurrency | newt        | Triton 26.11 | Triton, onnxruntime 1.32 |
+| ----------- | ----------- | ------------ | ------------------------ |
+| 1           | 232 / 234   | 215 / 211    | 216 / 218                |
+| 2           | 405 / 403   | 374 / 379    | 376 / 375                |
+| 4           | 630 / 632   | 580 / 579    | 587 / 561                |
+| 8           | 944 / 944   | 68 / 69      | 803 / 832                |
+| 16          | 1018 / 1018 | - / 142      | 1003 / 1016              |
+| 32          | 1009 / 1010 | 1004 / 1004  | 1012 / 1014              |
+| 64          | 1010 / 1009 | 992 / 994    | 1012 / 1012              |
 
 ### Footprint
 
 Ranges over both rounds and both configurations.
 
-|                                     | newt        | Triton 26.11 | Triton 26.11 pinned | Triton 25.10 |
-| ----------------------------------- | ----------- | ------------ | ------------------- | ------------ |
-| Memory at idle, MiB                 | 512 to 541  | 1110 to 1132 | 852 to 892          | 903 to 923   |
-| Peak memory, MiB                    | 950 to 1304 | 1708 to 1832 | 1465 to 1625        | 2101 to 2277 |
-| CPU at idle, % of a core            | 0.1         | 0.7 to 0.8   | 0.7 to 0.9          | 0.2          |
-| Startup until the model is ready, s | 0.9 to 1.5  | 1.9          | 1.7                 | 1.4 to 1.8   |
-| GPU memory at idle, MiB             | 318         | 402          | 402                 | 398 to 400   |
-| Peak GPU memory, MiB                | 380 to 1488 | 540 to 1310  | 540 to 1310         | 430 to 4400  |
-| Image size, uncompressed, GB        | 3.2         | 26.8         | 26.8                | 19.9         |
+|                                     | newt        | Triton 26.11 | Triton, onnxruntime 1.32 |
+| ----------------------------------- | ----------- | ------------ | ------------------------ |
+| Memory at idle, MiB                 | 496 to 541  | 1110 to 1132 | 1096 to 1097             |
+| Peak memory, MiB                    | 938 to 1258 | 1703 to 1802 | 1687 to 2031             |
+| CPU at idle, % of a core            | 0.1 to 0.2  | 0.7 to 0.8   | 0.7 to 0.8               |
+| Startup until the model is ready, s | 0.9 to 1.0  | 1.9          | 1.9                      |
+| GPU memory at idle, MiB             | 318         | 402          | 398                      |
+| Peak GPU memory, MiB                | 380 to 514  | 540 to 798   | 408 to 794               |
+| Image size, uncompressed, GB        | 3.2         | 26.8         | 26.8                     |
