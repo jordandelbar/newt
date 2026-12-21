@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e5e470b9.js";
+            window.path_to_searchindex_js = "searchindex-7c90e815.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-ea2ec8c7.js"></script>
@@ -543,15 +543,19 @@ one that does not gets a delay of 0.</p>
 <h1 id="benchmark"><a class="header" href="#benchmark">Benchmark</a></h1>
 <p>How newt and Triton compare when they serve the same model on the same GPU, with and
 without dynamic batching: throughput, latency, CPU and memory.</p>
+<p>In short: newt and Triton serve this model at the same speed. Newt uses about half the
+memory, starts in half the time, and its image is a tenth of the size. Triton 26.11 as
+NVIDIA ships it slows down under dynamic batching. The cause is the onnxruntime release it
+bundles: with onnxruntime 1.32, Triton keeps up with newt.</p>
 <h2 id="setup"><a class="header" href="#setup">Setup</a></h2>
 <p>The machine is a Scaleway <code>L4-1-24G</code> instance, with an NVIDIA L4 (24 GB) and 8 vCPU of an
 AMD EPYC 7413. Each server runs alone, pinned to 4 of those vCPU:</p>
 <ul>
-<li>newt <code>ort-cuda</code>, on onnxruntime 1.32;</li>
-<li>Triton <code>26.11-py3</code> with its onnxruntime backend, on onnxruntime 1.31.1;</li>
-<li>the same Triton started with <code>--pinned-memory-pool-byte-size=16777216</code>, which shrinks
-its pinned memory pool from 256 MB to 16 MB;</li>
-<li>Triton <code>25.10-py3</code>, on onnxruntime 1.23.1.</li>
+<li>newt <code>ort-cuda</code>, on onnxruntime 1.32.0 and cuDNN 9.20;</li>
+<li>Triton <code>26.11-py3</code> with its onnxruntime backend, on onnxruntime 1.31.1 and cuDNN 9.28;</li>
+<li>the same Triton with its onnxruntime backend
+<a href="https://github.com/jordandelbar/newt-bench/tree/3efdb39be880720f8321b715dffb634d0ffbb336/triton-ort">built from source</a> against onnxruntime 1.32.0, the release newt
+links. The image and its cuDNN stay the same.</li>
 </ul>
 <p>The model is ResNet50 v1 (ONNX, FP32, input <code>1x3x224x224</code>) with one GPU instance.
 Every server keeps onnxruntime’s default, which allows TF32 on this GPU.</p>
@@ -561,15 +565,12 @@ and HTTP, and measures each step until three 5 s windows agree within 10%.</p>
 <p>Every server gets the same <code>config.pbtxt</code>, in two versions:</p>
 <ul>
 <li>no batching, <code>max_batch_size: 1</code>: every request runs on its own;</li>
-<li>dynamic batching, <code>max_batch_size: 32</code> and <code>max_queue_delay_microseconds: 2000</code>.</li>
+<li>dynamic batching, <code>max_batch_size: 8</code> and <code>max_queue_delay_microseconds: 2000</code>.</li>
 </ul>
 <p>The whole sequence runs twice, the second time in reverse order. At the end, every server
-gets the same input and returns class 905; the outputs differ from newt’s by at most 0.004.</p>
-<p>The scripts are in
-<a href="https://github.com/jordandelbar/newt-bench/tree/9db5755b7c60504711a0c18c86f42030a208838e">newt-bench</a>.
-The newt image was built from the code of commit
-<a href="https://github.com/jordandelbar/newt/commit/6747b5a09ac55f43148b15739a8df4a42d6f1341"><code>6747b5a0</code></a>,
-recorded in the data as <code>83abab41</code> before it was merged.</p>
+gets the same input and returns class 905; the outputs differ from newt’s by at most 0.003.</p>
+<p>The scripts are in <a href="https://github.com/jordandelbar/newt-bench/tree/3efdb39be880720f8321b715dffb634d0ffbb336">newt-bench</a>. The newt image was built from commit
+<a href="https://github.com/jordandelbar/newt/commit/49b0a3dfbeef56c83762e1e6d392fc1ba6209aae"><code>49b0a3df</code></a>.</p>
 <h2 id="results"><a class="header" href="#results">Results</a></h2>
 <p>Hover a chart to read its values. The tables below give the throughput, and
 <a href="benchmark-data.js">benchmark-data.js</a> has every measured value.</p>
@@ -590,93 +591,115 @@ recorded in the data as <code>83abab41</code> before it was merged.</p>
   new MutationObserver(sync).observe(document.documentElement, { attributeFilter: ["class"] });
 }
 </script>
-<p>Newt idles at about 530 MiB of memory and 0.1% of a core, Triton 26.11 at about 1120 MiB
-and 0.8%. Under load, newt peaks at 950 to 1300 MiB and Triton at 1700 to 1830 MiB. The
-smaller pinned memory pool saves Triton about 250 MiB. The newt image is 3.2 GB against
-26.8 GB for Triton’s <code>py3</code> image, which ships several backends.</p>
-<p>Without batching, the GPU is the limit. Every server reaches it at about 480 to 490
+<p>Without batching, the GPU is the limit. Every server reaches it at 480 to 515
 inferences/s, with the same latency.</p>
-<p>With dynamic batching, newt climbs to about 950 to 1000 inferences/s at concurrency 16.
-The Tritons keep up until concurrency 2 to 4, then fall below 250 inferences/s and stay
-there until concurrency 64, in both rounds. The drop does not always start at the same
-point: in round 1, Triton 26.11 still served 798 inferences/s at concurrency 8 over gRPC.
-Triton 25.10 also peaks at 4.4 GB of GPU memory under batching, against 1.3 GB for 26.11.</p>
+<p>With dynamic batching, newt and Triton on onnxruntime 1.32 climb together to about 1000
+inferences/s from concurrency 16, with similar p99 latency. Newt is about 3% ahead over
+gRPC, and they are even over HTTP.</p>
+<p>Triton 26.11 as shipped keeps up until concurrency 4, then drops to about 68 inferences/s
+at concurrency 8, with a p99 latency above 120 ms. At concurrency 32 and 64 it is back
+near 1000. Concurrency 16 is unstable: one HTTP measurement never settled.</p>
+<p>Newt idles at about 500 to 540 MiB of memory and 0.1% of a core, Triton at about 1100 MiB
+and 0.7%. Under load, newt peaks at 940 to 1260 MiB and Triton at 1690 to 2030 MiB. On
+the GPU, newt peaks at 514 MiB and Triton at about 800 MiB. Newt is ready 0.9 s after it
+starts, Triton after 1.9 s. The newt image is 3.2 GB against 26.8 GB for Triton’s <code>py3</code>
+image, which ships several backends.</p>
 <p>CPU per inference is the CPU time a server used divided by the inferences it served.</p>
+<h3 id="why-triton-2611-slows-down-under-batching"><a class="header" href="#why-triton-2611-slows-down-under-batching">Why Triton 26.11 slows down under batching</a></h3>
+<p>With dynamic batching, consecutive batches often have different sizes. onnxruntime 1.31
+keeps one cuDNN plan per convolution, for the last input shape it saw, so every change of
+batch size rebuilds the plans of all 53 convolutions of ResNet50
+(<a href="https://github.com/microsoft/onnxruntime/issues/33769">onnxruntime#33769</a>). A slower
+batch leaves the queue uneven, so the next batch has another size and pays again. When
+the queue is always full, at concurrency 32 and 64, every batch has 8 requests and the
+cost disappears.</p>
+<p>onnxruntime 1.32 keeps the last 8 plans per convolution
+(<a href="https://github.com/microsoft/onnxruntime/pull/33123">onnxruntime#33123</a>). On an RTX 2060,
+a loop over ResNet50 that alternates between two batch sizes takes 44 ms per run on 1.31
+and 5 ms on 1.32.</p>
+<h3 id="why-batches-stop-at-8"><a class="header" href="#why-batches-stop-at-8">Why batches stop at 8</a></h3>
+<p>Above 8 batch sizes, onnxruntime 1.32’s cache keeps evicting plans, and both servers rebuild
+them (<a href="https://github.com/microsoft/onnxruntime/issues/34590">onnxruntime#34590</a>). How much
+that costs depends on cuDNN: cycling through 9 to 16 batch sizes takes 16 to 19 ms per run
+with cuDNN 9.20 (newt) and 49 ms with cuDNN 9.28 (Triton 26.11), against 9.5 ms when all
+sizes fit the cache. In a <a href="https://github.com/jordandelbar/newt-bench/tree/d1d86d3c8abcb916561fe1cd31d04840b4205188">previous run</a> with <code>max_batch_size: 32</code>, from
+concurrency 32 newt fell from about 1000 to 740 inferences/s and Triton on onnxruntime
+1.32 to 375 to 600. With at most 8 batch sizes, both stay inside the cache, and the
+result no longer depends on the cuDNN version each image ships.</p>
+<p>The same run also measured Triton with <code>--pinned-memory-pool-byte-size=16777216</code>: a 16 MB
+pinned memory pool instead of 256 MB saves Triton about 240 MiB of memory and does not
+change its throughput.</p>
 <h3 id="limits"><a class="header" href="#limits">Limits</a></h3>
 <p>The benchmark uses one model, one GPU and fixed concurrency steps, with the client on the
 same machine. Other models, other GPUs or a real network can change the numbers. Triton’s
 other backends, TensorRT among them, are not measured yet.</p>
 <h2 id="raw-numbers"><a class="header" href="#raw-numbers">Raw numbers</a></h2>
-<p>Run <code>20261215T164842Z</code>.</p>
+<p>Run <code>20261221T200535Z</code>. Inferences/s, round 1 / round 2.</p>
 <h3 id="no-batching-grpc"><a class="header" href="#no-batching-grpc">No batching, gRPC</a></h3>
-<p>Inferences/s, round 1 / round 2.</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Concurrency</th><th>newt</th><th>Triton 26.11</th><th>Triton 26.11 pinned</th><th>Triton 25.10</th></tr>
+<tr><th>Concurrency</th><th>newt</th><th>Triton 26.11</th><th>Triton, onnxruntime 1.32</th></tr>
 </thead>
 <tbody>
-<tr><td>1</td><td>406 / 408</td><td>425 / 424</td><td>422 / 423</td><td>429 / 425</td></tr>
-<tr><td>2</td><td>485 / 485</td><td>480 / 479</td><td>482 / 482</td><td>485 / 482</td></tr>
-<tr><td>4</td><td>486 / 484</td><td>483 / 481</td><td>482 / 482</td><td>488 / 484</td></tr>
-<tr><td>8</td><td>484 / 484</td><td>484 / 484</td><td>480 / 476</td><td>486 / 481</td></tr>
-<tr><td>16</td><td>484 / 482</td><td>484 / 482</td><td>483 / 480</td><td>487 / 479</td></tr>
-<tr><td>32</td><td>482 / 482</td><td>484 / 480</td><td>481 / 481</td><td>489 / 483</td></tr>
-<tr><td>64</td><td>483 / 482</td><td>483 / 479</td><td>481 / 480</td><td>488 / 481</td></tr>
+<tr><td>1</td><td>410 / 413</td><td>429 / 424</td><td>438 / 434</td></tr>
+<tr><td>2</td><td>489 / 490</td><td>487 / 488</td><td>505 / 497</td></tr>
+<tr><td>4</td><td>491 / 490</td><td>478 / 483</td><td>503 / 498</td></tr>
+<tr><td>8</td><td>492 / 493</td><td>484 / 487</td><td>502 / 499</td></tr>
+<tr><td>16</td><td>491 / 490</td><td>492 / 484</td><td>502 / 498</td></tr>
+<tr><td>32</td><td>490 / 490</td><td>486 / 486</td><td>500 / 500</td></tr>
+<tr><td>64</td><td>491 / 491</td><td>482 / 490</td><td>500 / 498</td></tr>
 </tbody>
 </table>
 </div>
 <h3 id="no-batching-http"><a class="header" href="#no-batching-http">No batching, HTTP</a></h3>
-<p>Inferences/s, round 1 / round 2.</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Concurrency</th><th>newt</th><th>Triton 26.11</th><th>Triton 26.11 pinned</th><th>Triton 25.10</th></tr>
+<tr><th>Concurrency</th><th>newt</th><th>Triton 26.11</th><th>Triton, onnxruntime 1.32</th></tr>
 </thead>
 <tbody>
-<tr><td>1</td><td>447 / 441</td><td>391 / 393</td><td>392 / 391</td><td>392 / 393</td></tr>
-<tr><td>2</td><td>486 / 480</td><td>498 / 494</td><td>493 / 490</td><td>495 / 488</td></tr>
-<tr><td>4</td><td>484 / 479</td><td>494 / 497</td><td>492 / 490</td><td>493 / 489</td></tr>
-<tr><td>8</td><td>486 / 479</td><td>495 / 486</td><td>495 / 489</td><td>491 / 495</td></tr>
-<tr><td>16</td><td>483 / 478</td><td>484 / 484</td><td>492 / 483</td><td>479 / 484</td></tr>
-<tr><td>32</td><td>482 / 478</td><td>493 / 486</td><td>490 / 490</td><td>486 / 488</td></tr>
-<tr><td>64</td><td>481 / 480</td><td>494 / 481</td><td>488 / 490</td><td>494 / 490</td></tr>
+<tr><td>1</td><td>448 / 442</td><td>390 / 384</td><td>399 / 398</td></tr>
+<tr><td>2</td><td>490 / 486</td><td>497 / 498</td><td>516 / 514</td></tr>
+<tr><td>4</td><td>488 / 486</td><td>461 / 500</td><td>514 / 512</td></tr>
+<tr><td>8</td><td>488 / 485</td><td>488 / 498</td><td>512 / 506</td></tr>
+<tr><td>16</td><td>487 / 485</td><td>501 / 499</td><td>503 / 511</td></tr>
+<tr><td>32</td><td>487 / 486</td><td>500 / 480</td><td>503 / 506</td></tr>
+<tr><td>64</td><td>486 / 486</td><td>501 / 493</td><td>513 / 509</td></tr>
 </tbody>
 </table>
 </div>
 <h3 id="dynamic-batching-grpc"><a class="header" href="#dynamic-batching-grpc">Dynamic batching, gRPC</a></h3>
-<p>Inferences/s, round 1 / round 2.</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Concurrency</th><th>newt</th><th>Triton 26.11</th><th>Triton 26.11 pinned</th><th>Triton 25.10</th></tr>
+<tr><th>Concurrency</th><th>newt</th><th>Triton 26.11</th><th>Triton, onnxruntime 1.32</th></tr>
 </thead>
 <tbody>
-<tr><td>1</td><td>223 / 224</td><td>225 / 225</td><td>225 / 225</td><td>225 / 227</td></tr>
-<tr><td>2</td><td>377 / 377</td><td>388 / 385</td><td>388 / 389</td><td>384 / 386</td></tr>
-<tr><td>4</td><td>600 / 601</td><td>596 / 597</td><td>597 / 596</td><td>635 / 631</td></tr>
-<tr><td>8</td><td>860 / 819</td><td>798 / 64</td><td>68 / 68</td><td>82 / 81</td></tr>
-<tr><td>16</td><td>953 / 983</td><td>122 / 126</td><td>124 / 127</td><td>160 / 156</td></tr>
-<tr><td>32</td><td>821 / 868</td><td>197 / 190</td><td>231 / 192</td><td>243 / 236</td></tr>
-<tr><td>64</td><td>736 / 735</td><td>402 / 390</td><td>533 / 521</td><td>494 / 486</td></tr>
+<tr><td>1</td><td>224 / 224</td><td>225 / 225</td><td>228 / 229</td></tr>
+<tr><td>2</td><td>378 / 378</td><td>391 / 388</td><td>390 / 388</td></tr>
+<tr><td>4</td><td>602 / 602</td><td>596 / 597</td><td>607 / 603</td></tr>
+<tr><td>8</td><td>903 / 846</td><td>66 / 67</td><td>842 / 892</td></tr>
+<tr><td>16</td><td>1014 / 1009</td><td>960 / 932</td><td>976 / 981</td></tr>
+<tr><td>32</td><td>1006 / 1004</td><td>952 / 954</td><td>967 / 970</td></tr>
+<tr><td>64</td><td>1002 / 1002</td><td>955 / 950</td><td>967 / 969</td></tr>
 </tbody>
 </table>
 </div>
 <h3 id="dynamic-batching-http"><a class="header" href="#dynamic-batching-http">Dynamic batching, HTTP</a></h3>
-<p>Inferences/s, round 1 / round 2.</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Concurrency</th><th>newt</th><th>Triton 26.11</th><th>Triton 26.11 pinned</th><th>Triton 25.10</th></tr>
+<tr><th>Concurrency</th><th>newt</th><th>Triton 26.11</th><th>Triton, onnxruntime 1.32</th></tr>
 </thead>
 <tbody>
-<tr><td>1</td><td>234 / 233</td><td>212 / 212</td><td>215 / 215</td><td>214 / 216</td></tr>
-<tr><td>2</td><td>405 / 403</td><td>352 / 375</td><td>375 / 348</td><td>373 / 372</td></tr>
-<tr><td>4</td><td>631 / 632</td><td>575 / 34</td><td>551 / 36</td><td>615 / 599</td></tr>
-<tr><td>8</td><td>839 / 841</td><td>70 / 68</td><td>69 / 70</td><td>81 / 82</td></tr>
-<tr><td>16</td><td>948 / 1013</td><td>104 / 100</td><td>106 / 134</td><td>120 / 122</td></tr>
-<tr><td>32</td><td>883 / 861</td><td>190 / 178</td><td>188 / 186</td><td>226 / 222</td></tr>
-<tr><td>64</td><td>740 / 742</td><td>405 / 386</td><td>382 / 394</td><td>479 / 494</td></tr>
+<tr><td>1</td><td>232 / 234</td><td>215 / 211</td><td>216 / 218</td></tr>
+<tr><td>2</td><td>405 / 403</td><td>374 / 379</td><td>376 / 375</td></tr>
+<tr><td>4</td><td>630 / 632</td><td>580 / 579</td><td>587 / 561</td></tr>
+<tr><td>8</td><td>944 / 944</td><td>68 / 69</td><td>803 / 832</td></tr>
+<tr><td>16</td><td>1018 / 1018</td><td>- / 142</td><td>1003 / 1016</td></tr>
+<tr><td>32</td><td>1009 / 1010</td><td>1004 / 1004</td><td>1012 / 1014</td></tr>
+<tr><td>64</td><td>1010 / 1009</td><td>992 / 994</td><td>1012 / 1012</td></tr>
 </tbody>
 </table>
 </div>
@@ -685,16 +708,16 @@ other backends, TensorRT among them, are not measured yet.</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th></th><th>newt</th><th>Triton 26.11</th><th>Triton 26.11 pinned</th><th>Triton 25.10</th></tr>
+<tr><th></th><th>newt</th><th>Triton 26.11</th><th>Triton, onnxruntime 1.32</th></tr>
 </thead>
 <tbody>
-<tr><td>Memory at idle, MiB</td><td>512 to 541</td><td>1110 to 1132</td><td>852 to 892</td><td>903 to 923</td></tr>
-<tr><td>Peak memory, MiB</td><td>950 to 1304</td><td>1708 to 1832</td><td>1465 to 1625</td><td>2101 to 2277</td></tr>
-<tr><td>CPU at idle, % of a core</td><td>0.1</td><td>0.7 to 0.8</td><td>0.7 to 0.9</td><td>0.2</td></tr>
-<tr><td>Startup until the model is ready, s</td><td>0.9 to 1.5</td><td>1.9</td><td>1.7</td><td>1.4 to 1.8</td></tr>
-<tr><td>GPU memory at idle, MiB</td><td>318</td><td>402</td><td>402</td><td>398 to 400</td></tr>
-<tr><td>Peak GPU memory, MiB</td><td>380 to 1488</td><td>540 to 1310</td><td>540 to 1310</td><td>430 to 4400</td></tr>
-<tr><td>Image size, uncompressed, GB</td><td>3.2</td><td>26.8</td><td>26.8</td><td>19.9</td></tr>
+<tr><td>Memory at idle, MiB</td><td>496 to 541</td><td>1110 to 1132</td><td>1096 to 1097</td></tr>
+<tr><td>Peak memory, MiB</td><td>938 to 1258</td><td>1703 to 1802</td><td>1687 to 2031</td></tr>
+<tr><td>CPU at idle, % of a core</td><td>0.1 to 0.2</td><td>0.7 to 0.8</td><td>0.7 to 0.8</td></tr>
+<tr><td>Startup until the model is ready, s</td><td>0.9 to 1.0</td><td>1.9</td><td>1.9</td></tr>
+<tr><td>GPU memory at idle, MiB</td><td>318</td><td>402</td><td>398</td></tr>
+<tr><td>Peak GPU memory, MiB</td><td>380 to 514</td><td>540 to 798</td><td>408 to 794</td></tr>
+<tr><td>Image size, uncompressed, GB</td><td>3.2</td><td>26.8</td><td>26.8</td></tr>
 </tbody>
 </table>
 </div>
