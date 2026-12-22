@@ -1,10 +1,23 @@
+use std::io::IsTerminal as _;
+
 use newt::{Config, Server};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
+const BANNER: &str = r"
+  _  _            _
+ | \| |_____ __ _| |_
+ | .` / -_) V  V /  _|
+ |_|\_\___|\_/\_/ \__|
+";
+
 fn main() {
+    if std::io::stderr().is_terminal() {
+        eprintln!("{BANNER}");
+    }
+
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let arenas_capped = cap_malloc_arenas();
 
