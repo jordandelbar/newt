@@ -15,7 +15,7 @@ fn environment() -> ort::Result<ort::environment::Environment> {
 
 #[cfg(feature = "ort-cuda")]
 fn arena_strategy(info: &ModelInfo) -> ort::ep::ArenaExtendStrategy {
-    if info.has_dynamic_item_dims() {
+    if info.max_batch > 1 || info.has_dynamic_item_dims() {
         ort::ep::ArenaExtendStrategy::NextPowerOfTwo
     } else {
         ort::ep::ArenaExtendStrategy::SameAsRequested
@@ -139,15 +139,30 @@ mod tests {
 
         #[test]
         fn fixed_models_get_exactly_the_requested_blocks() {
+            let info = ModelInfo {
+                max_batch: 1,
+                ..ModelInfo::resnet()
+            };
             assert!(matches!(
-                arena_strategy(&ModelInfo::resnet()),
+                arena_strategy(&info),
                 ArenaExtendStrategy::SameAsRequested
             ));
         }
 
         #[test]
+        fn batched_models_grow_the_arena_by_powers_of_two() {
+            assert!(matches!(
+                arena_strategy(&ModelInfo::resnet()),
+                ArenaExtendStrategy::NextPowerOfTwo
+            ));
+        }
+
+        #[test]
         fn dynamic_models_grow_the_arena_by_powers_of_two() {
-            let mut info = ModelInfo::resnet();
+            let mut info = ModelInfo {
+                max_batch: 1,
+                ..ModelInfo::resnet()
+            };
             info.inputs[0].item[1] = crate::tensor::Dim::Any;
             assert!(matches!(
                 arena_strategy(&info),
